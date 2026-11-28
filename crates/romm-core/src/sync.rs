@@ -542,6 +542,14 @@ impl<'a> Syncer<'a> {
         let (mut ok, mut bad) = (0u32, 0u32);
         let sent_play_time = play.is_some();
         for op in &resp.operations {
+            // RomM before 5.3 ignores `rom_ids`: it answers with an operation for every save of the user's
+            // that this device hasn't synced, whichever game it belongs to. `apply` works on this game's
+            // files, so another game's download would be placed as this game's save. A server that honours
+            // `rom_ids` never sends one, and each game's own turn handles its own saves.
+            if op.rom_id != rom.rom_id {
+                tracing::debug!("ignoring {:?} for game {} (syncing {}): {}", op.action, op.rom_id, rom.rom_id, op.file_name);
+                continue;
+            }
             let cx = Cx { rom, env, id: &id, plan: plan.as_ref(), local: local.as_ref(), session_id: resp.session_id };
             match self.apply(op, &cx, &mut report).await {
                 Ok(()) => ok += 1,

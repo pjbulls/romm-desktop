@@ -90,6 +90,7 @@ fn retroarch_env(core: &str) -> EmuEnv {
         data_root: root.clone(),
         retroarch: Some(retroarch::layout(&root, Os::Linux, &PathCtx::default())),
         core: Some(core.into()),
+        xdg_config: None,
     }
 }
 

@@ -3289,3 +3289,89 @@ async fn a_refused_complete_with_no_play_time_in_it_is_not_blamed_on_the_scope()
     assert_eq!(rep.failed.len(), 1, "{rep:?}");
     assert!(rep.failed[0].starts_with("completing sync session: ") && !rep.failed[0].contains("roms.user.write"), "{:?}", rep.failed);
 }
+
+// ============================================================================================
+// A server that ignores `rom_ids` (RomM 4.9 to 5.2) answers a one-game negotiate with operations for the
+// user's other games too: everything it holds that this device hasn't synced
+// ============================================================================================
+
+/// An operation as the server words it for one game, `rom_id` and all (`op` is always for game 7).
+fn op_for(rom_id: i64, action: &str, save_id: i64, name: &str) -> Value {
+    json!({"action": action, "rom_id": rom_id, "save_id": save_id, "file_name": name, "slot": "autosave", "emulator": null})
+}
+
+#[tokio::test]
+async fn other_game_op_is_not_placed_as_this_games_save() {
+    let server = MockServer::start().await;
+    // Game 7 is synced, and the server offers game 8's save (Metroid).
+    mock_negotiate(&server, vec![op_for(8, "download", 99, "Metroid.srm")]).await;
+    mock_save_content(&server, 99, b"METROIDSAVE".to_vec()).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth)
+        .sync_rom(&rom("Zelda", "snes"), &env, None)
+        .await
+        .unwrap();
+
+    let zelda = t.path().join("ra/saves/Zelda.srm");
+    assert!(!zelda.exists(), "Zelda's save file was written from another game's save: {:?}", std::fs::read(&zelda));
+    assert!(reqs(&server, "GET", "/api/saves/99/content").await.is_empty(), "another game's save was downloaded");
+    assert!(rep.downloaded.is_empty(), "{:?}", rep.downloaded);
+    assert!(st.saves.is_empty(), "state now records a save for Zelda: {:?}", st.saves.keys().collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn other_game_op_does_not_replace_a_local_save() {
+    let server = MockServer::start().await;
+    // Zelda's own save is in sync (no_op); the server also offers game 8's save.
+    mock_negotiate(&server, vec![op("no_op", Some(5), "Zelda.srm"), op_for(8, "download", 99, "Metroid.srm")]).await;
+    mock_save_content(&server, 99, b"METROIDSAVE".to_vec()).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    std::fs::create_dir_all(t.path().join("ra/saves")).unwrap();
+    std::fs::write(t.path().join("ra/saves/Zelda.srm"), b"ZELDALOCAL").unwrap();
+
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth)
+        .sync_rom(&rom("Zelda", "snes"), &env, None)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(t.path().join("ra/saves/Zelda.srm")).unwrap(), b"ZELDALOCAL", "Zelda's save was replaced by Metroid's");
+    assert!(reqs(&server, "GET", "/api/saves/99/content").await.is_empty(), "another game's save was downloaded");
+    assert!(rep.downloaded.is_empty(), "{:?}", rep.downloaded);
+}
+
+#[tokio::test]
+async fn other_game_op_is_skipped_and_this_games_op_still_runs() {
+    let server = MockServer::start().await;
+    mock_negotiate(&server, vec![op_for(8, "download", 99, "Metroid.srm"), op("download", Some(98), "Zelda.srm")]).await;
+    mock_save_content(&server, 98, b"ZELDASERVER".to_vec()).await;
+    mock_save_content(&server, 99, b"METROIDSAVE".to_vec()).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth)
+        .sync_rom(&rom("Zelda", "snes"), &env, None)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read(t.path().join("ra/saves/Zelda.srm")).unwrap(), b"ZELDASERVER");
+    assert!(reqs(&server, "GET", "/api/saves/99/content").await.is_empty(), "another game's save was downloaded");
+    assert_eq!(rep.downloaded, ["Zelda.srm"]);
+    assert!(rep.is_clean(), "{rep:?}");
+    // The server only stores these counts; they should describe what was done for this game.
+    let done: Value = reqs(&server, "POST", "/api/sync/sessions/42/complete").await[0].body_json().unwrap();
+    assert_eq!(done["operations_completed"], 1);
+    assert_eq!(done["operations_failed"], 0);
+}
