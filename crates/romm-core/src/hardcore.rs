@@ -106,7 +106,7 @@ fn parse_bool(v: &str) -> Option<bool> {
 fn settings_files(env: &EmuEnv, rule: &HardcoreRule) -> Vec<PathBuf> {
     // Dolphin may keep its config apart from its data (XDG, Flatpak), in more than one place.
     if env.profile.id == "dolphin" {
-        return route::dolphin_config_candidates(&env.data_root, &rule.file);
+        return route::dolphin_config_candidates(&env.data_root, &rule.file, env.xdg_config.as_deref());
     }
     vec![env.data_root.join(&rule.file)]
 }
@@ -290,7 +290,7 @@ mod tests {
     }
 
     fn env(id: &str, root: &std::path::Path) -> EmuEnv {
-        EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None }
+        EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None, xdg_config: None }
     }
 
     #[test]
@@ -313,6 +313,37 @@ mod tests {
         std::fs::create_dir_all(t.path().join("Config")).unwrap();
         std::fs::write(t.path().join("Config/RetroAchievements.ini"), "[Achievements]\nEnabled = True\nHardcoreEnabled = True\n").unwrap();
         assert!(session_is_hardcore(&e));
+    }
+
+    #[test]
+    fn dolphin_hardcore_is_read_from_the_xdg_config_folder_when_the_data_folder_has_none() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("share/dolphin-emu");
+        std::fs::create_dir_all(&data).unwrap();
+        let xdg = t.path().join("config");
+        std::fs::create_dir_all(xdg.join("dolphin-emu")).unwrap();
+        let write = |dir: &std::path::Path, text: &str| std::fs::write(dir.join("RetroAchievements.ini"), text).unwrap();
+        write(&xdg.join("dolphin-emu"), "[Achievements]\nEnabled = True\nHardcoreEnabled = True\n");
+
+        let mut e = env("dolphin", &data);
+        assert!(!session_is_hardcore(&e), "no XDG folder is given, so none is looked in");
+        e.xdg_config = Some(xdg.clone());
+        assert!(session_is_hardcore(&e));
+
+        // The settings in Dolphin's own folder come first, so they decide.
+        std::fs::create_dir_all(data.join("Config")).unwrap();
+        write(&data.join("Config"), "[Achievements]\nEnabled = True\nHardcoreEnabled = False\n");
+        assert!(!session_is_hardcore(&e));
+    }
+
+    #[test]
+    fn an_emulator_with_no_settings_in_the_places_it_was_given_is_not_hardcore_whatever_the_machine_has() {
+        // Each emulator's settings are looked for under the folders the environment names and nowhere
+        // else, so a developer's own emulators, with hardcore on, can't change what a test sees.
+        let t = tempfile::tempdir().unwrap();
+        for id in ["ppsspp", "duckstation", "pcsx2", "dolphin", "retroarch"] {
+            assert!(!session_is_hardcore(&env(id, &t.path().join(id))), "{id}");
+        }
     }
 
     #[test]

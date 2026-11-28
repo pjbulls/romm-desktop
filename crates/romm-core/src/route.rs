@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::paths::PathCtx;
 use crate::profiles::{SaveMode, RETROARCH};
 use crate::retroarch;
 use crate::state::LocalRom;
@@ -54,6 +53,13 @@ pub struct Plan {
 
 /// Libretro cores Argosy routes through Sigil when they run under RetroArch, by Sigil platform.
 /// Cores not listed here (snes9x, genesis_plus_gx on Mega Drive, pcsx_rearmed, ...) travel raw.
+///
+/// It follows Argosy's `LIBRETRO_LAYOUTS` (SigilSaveHandler.kt), with gaps that are on purpose, and
+/// `tests/route_table_tests.rs` holds Argosy's table beside this one and fails on any difference that
+/// isn't named there: `armgba` is an Android core; `dolphin` (Wii), `ppsspp` (PSP) and `citra` (3DS) are
+/// not routed here yet, `citra` because Argosy keeps its saves in `<save folder>/Citra` and this app
+/// uses RetroArch's save folders as they are. A bump of Sigil, and of Argosy's table with it, is where
+/// this one is brought up to date: see `crates/sigil-sys/VENDOR.md`.
 const RETROARCH_UNIT_CORES: &[(&str, &[&str])] = &[
     ("gb", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual"]),
     ("gbc", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual"]),
@@ -62,6 +68,11 @@ const RETROARCH_UNIT_CORES: &[(&str, &[&str])] = &[
     ("segacd", &["genesis_plus_gx"]),
     ("saturn", &["mednafen_saturn", "kronos", "yabause", "yabasanshiro"]),
 ];
+
+/// The table itself, for the tests that hold it against Argosy's.
+pub fn unit_core_table() -> &'static [(&'static str, &'static [&'static str])] {
+    RETROARCH_UNIT_CORES
+}
 
 pub fn is_unit_core(sigil_platform: &str, core: &str) -> bool {
     RETROARCH_UNIT_CORES.iter().any(|(p, cores)| *p == sigil_platform && cores.contains(&core))
@@ -129,7 +140,7 @@ fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
     let root = env.data_root.clone();
     let (layout, options) = match (env.profile.id.as_str(), platform.as_str()) {
         ("ppsspp", "psp") => ("ppsspp_standalone", vec![]),
-        ("dolphin", "gamecube" | "wii") => ("dolphin_standalone", dolphin_options(&root)),
+        ("dolphin", "gamecube" | "wii") => ("dolphin_standalone", dolphin_options(&root, env.xdg_config.as_deref())),
         ("duckstation", "psx") => ("duckstation", duckstation_options(&root)),
         ("pcsx2", "ps2") => ("pcsx2_standalone", pcsx2_options(&root)),
         ("azahar", "3ds") => ("azahar", vec![]),
@@ -190,9 +201,10 @@ fn pcsx2_options(root: &Path) -> Vec<(String, String)> {
 }
 
 /// Where Dolphin keeps the config file `file` (`Dolphin.ini`, `RetroAchievements.ini`): in `Config/`
-/// of its user folder, or, on a Linux install that splits config from data (XDG, Flatpak), in the
-/// config folder beside the data one. Most likely first.
-pub fn dolphin_config_candidates(root: &Path, file: &str) -> Vec<PathBuf> {
+/// of its user folder, or, on a Linux install that splits config from data, in the config folder beside
+/// the data one (Flatpak) or in the user's XDG config folder (`xdg_config`, which the caller gives: it is
+/// not read from the environment here). Most likely first.
+pub fn dolphin_config_candidates(root: &Path, file: &str, xdg_config: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = vec![root.join("Config").join(file)];
     if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
         // .../data/dolphin-emu  ->  .../config/dolphin-emu   (Flatpak)
@@ -202,14 +214,14 @@ pub fn dolphin_config_candidates(root: &Path, file: &str) -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(cfg) = PathCtx::from_env().xdg_config {
+    if let Some(cfg) = xdg_config {
         candidates.push(cfg.join("dolphin-emu").join(file));
     }
     candidates
 }
 
-fn dolphin_options(root: &Path) -> Vec<(String, String)> {
-    let candidates = dolphin_config_candidates(root, "Dolphin.ini");
+fn dolphin_options(root: &Path, xdg_config: Option<&Path>) -> Vec<(String, String)> {
+    let candidates = dolphin_config_candidates(root, "Dolphin.ini", xdg_config);
     let Some(text) = candidates.iter().find_map(|p| read(p)) else { return vec![] };
     settings(
         &text,
@@ -272,7 +284,7 @@ mod tests {
 
     fn env(id: &str, root: &Path) -> EmuEnv {
         let retro = (id == "retroarch").then(|| retroarch::layout(root, Os::Linux, &PathCtx::default()));
-        EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: retro, core: None }
+        EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: retro, core: None, xdg_config: None }
     }
 
     fn unit_route(p: &Plan) -> &Route {
@@ -382,16 +394,70 @@ mod tests {
         let a = t.path().join("a");
         std::fs::create_dir_all(a.join("Config")).unwrap();
         std::fs::write(a.join("Config/Dolphin.ini"), "[Core]\nSlotA = 1\nMemoryCardSize = 2\nSlotB = 255\n").unwrap();
-        assert_eq!(dolphin_options(&a), [("SlotA".to_string(), "1".to_string()), ("MemoryCardSize".to_string(), "2".to_string())]);
+        assert_eq!(dolphin_options(&a, None), [("SlotA".to_string(), "1".to_string()), ("MemoryCardSize".to_string(), "2".to_string())]);
         // Flatpak: data and config are siblings.
         let data = t.path().join("app/data/dolphin-emu");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(t.path().join("app/config/dolphin-emu")).unwrap();
         std::fs::write(t.path().join("app/config/dolphin-emu/Dolphin.ini"), "[Core]\nSlotA = 8\n").unwrap();
-        assert_eq!(dolphin_options(&data), [("SlotA".to_string(), "8".to_string())]);
+        assert_eq!(dolphin_options(&data, None), [("SlotA".to_string(), "8".to_string())]);
         // A card type Dolphin doesn't offer (memory card disabled) is not passed.
         std::fs::write(a.join("Config/Dolphin.ini"), "[Core]\nSlotA = 255\n").unwrap();
-        assert!(dolphin_options(&a).is_empty());
+        assert!(dolphin_options(&a, None).is_empty());
+    }
+
+    #[test]
+    fn dolphin_config_is_looked_for_in_the_user_folder_then_beside_a_flatpak_data_folder_then_in_the_xdg_folder() {
+        let p = |s: &str| std::path::PathBuf::from(s);
+        // A Flatpak install: data and config are siblings under the app's folder, and XDG is given too.
+        let flatpak = p("/h/.var/app/org.DolphinEmu.dolphin-emu/data/dolphin-emu");
+        assert_eq!(
+            dolphin_config_candidates(&flatpak, "Dolphin.ini", Some(Path::new("/h/.config"))),
+            [
+                p("/h/.var/app/org.DolphinEmu.dolphin-emu/data/dolphin-emu/Config/Dolphin.ini"),
+                p("/h/.var/app/org.DolphinEmu.dolphin-emu/config/dolphin-emu/Dolphin.ini"),
+                p("/h/.config/dolphin-emu/Dolphin.ini"),
+            ]
+        );
+        // Any other data folder has no sibling config folder to look in; XDG is still last.
+        assert_eq!(
+            dolphin_config_candidates(Path::new("/h/.local/share/dolphin-emu"), "RetroAchievements.ini", Some(Path::new("/x"))),
+            [p("/h/.local/share/dolphin-emu/Config/RetroAchievements.ini"), p("/x/dolphin-emu/RetroAchievements.ini")]
+        );
+        // No XDG folder given: none is looked in, whatever the machine running this has set.
+        assert_eq!(dolphin_config_candidates(Path::new("/h/.dolphin-emu"), "Dolphin.ini", None), [p("/h/.dolphin-emu/Config/Dolphin.ini")]);
+    }
+
+    #[test]
+    fn dolphin_settings_are_found_in_the_xdg_config_folder_when_the_data_folder_has_none() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("share/dolphin-emu");
+        std::fs::create_dir_all(&data).unwrap();
+        let xdg = t.path().join("config");
+        std::fs::create_dir_all(xdg.join("dolphin-emu")).unwrap();
+        std::fs::write(xdg.join("dolphin-emu/Dolphin.ini"), "[Core]\nSlotA = 8\n").unwrap();
+        let slot_a = |v: &str| vec![("SlotA".to_string(), v.to_string())];
+
+        assert_eq!(dolphin_options(&data, Some(&xdg)), slot_a("8"));
+        assert!(dolphin_options(&data, None).is_empty(), "an XDG folder that isn't given isn't looked in");
+        // What the user folder holds wins over what XDG holds.
+        std::fs::create_dir_all(data.join("Config")).unwrap();
+        std::fs::write(data.join("Config/Dolphin.ini"), "[Core]\nSlotA = 1\n").unwrap();
+        assert_eq!(dolphin_options(&data, Some(&xdg)), slot_a("1"));
+    }
+
+    #[test]
+    fn a_dolphin_route_takes_its_settings_from_the_environments_xdg_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let xdg = t.path().join("config");
+        std::fs::create_dir_all(xdg.join("dolphin-emu")).unwrap();
+        std::fs::write(xdg.join("dolphin-emu/Dolphin.ini"), "[Core]\nSlotA = 8\nMemoryCardSize = 2\n").unwrap();
+        let mut e = env("dolphin", &t.path().join("share/dolphin-emu"));
+        let options = |e: &EmuEnv| standalone_route(e, &rom("Melee", "gamecube")).unwrap().options;
+
+        assert!(options(&e).is_empty());
+        e.xdg_config = Some(xdg);
+        assert_eq!(options(&e), [("SlotA".to_string(), "8".to_string()), ("MemoryCardSize".to_string(), "2".to_string())]);
     }
 
     #[test]

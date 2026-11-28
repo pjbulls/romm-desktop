@@ -32,7 +32,7 @@ const XUID: &str = "E0001234567890AB";
 // ------------------------------------------------------------------------------------------
 
 fn env(root: &Path) -> EmuEnv {
-    EmuEnv { profile: profiles::get("xenia").unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None }
+    EmuEnv { profile: profiles::get("xenia").unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None, xdg_config: None }
 }
 
 /// An extracted disc: `<dir>/<folder>/default.xex`, installed as a multi-file ROM is.

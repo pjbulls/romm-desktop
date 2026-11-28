@@ -17,6 +17,7 @@
 //! new enough gets the older one, as before, and one that can't be asked gets neither (`sync_rom`).
 
 use super::*;
+use crate::neutral;
 use crate::report::PendingConflict;
 use crate::state::{channel_key, ChannelRecord, DEFAULT_CHANNEL};
 
@@ -463,6 +464,11 @@ impl<'a> Syncer<'a> {
             ),
             _ => (native_shape(&bytes), FORMAT_NATIVE),
         };
+        // RomM judges a neutral unit's single file by the name it is uploaded under: see `neutral::upload_name`.
+        let part_name = match &local.kind {
+            LocalKind::Unit(u) => neutral::upload_name(&cx.rom.platform_slug, u.shape, &u.artifact, &local.file_name),
+            _ => local.file_name.clone(),
+        };
         let content = local_hashes(local).content;
         let (emulator, core) = if cx.env.profile.id == "retroarch" { ("retroarch".to_string(), cx.env.core.clone()) } else { (plan.label.clone(), None) };
         let mut manifest = Manifest {
@@ -482,7 +488,7 @@ impl<'a> Syncer<'a> {
         // The server keeps what it has been sent: a push whose save it already holds carries only the manifest.
         let mut send_save = view.current.as_ref().and_then(|s| s.save.as_ref()).and_then(|s| s.content_hash.as_deref()) != Some(content.as_str());
         for _ in 0..4 {
-            let part = send_save.then(|| (local.file_name.clone(), bytes.clone()));
+            let part = send_save.then(|| (part_name.clone(), bytes.clone()));
             match self.client.push_snapshot(self.device_id, &manifest, part).await? {
                 PushOutcome::Written { snapshot, .. } => return Ok(Pushed::Done(snapshot)),
                 PushOutcome::Conflict(c) => return Ok(Pushed::Moved(c)),

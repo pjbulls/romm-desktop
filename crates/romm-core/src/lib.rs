@@ -12,6 +12,7 @@ pub mod hardcore;
 pub mod launch;
 pub mod library;
 pub mod login;
+pub mod neutral;
 pub mod paths;
 pub mod platforms;
 pub mod profiles;

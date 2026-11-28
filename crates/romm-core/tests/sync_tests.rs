@@ -19,7 +19,7 @@ use romm_core::route;
 use romm_core::saves;
 use romm_core::state::{channel_key, save_key, ChannelRecord, LocalRom, State};
 use romm_core::sync::{saves_overview, ConflictPolicy, EmuEnv, SaveStatus, Syncer};
-use romm_core::unit::{self, Identity, Route};
+use romm_core::unit::{self, Identity, Route, Shape};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -33,11 +33,12 @@ fn retroarch_env(root: &Path, core: &str) -> EmuEnv {
         data_root: root.to_path_buf(),
         retroarch: Some(retroarch::layout(root, Os::Linux, &PathCtx::default())),
         core: Some(core.into()),
+        xdg_config: None,
     }
 }
 
 fn standalone_env(id: &str, root: &Path) -> EmuEnv {
-    EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None }
+    EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None, xdg_config: None }
 }
 
 /// A ROM that isn't on disk: fine for emulators whose saves are found by file name.
@@ -612,6 +613,8 @@ async fn a_claimed_save_whose_upload_fails_is_still_sent_next_time() {
 // PSP: the format this project got wrong
 // ============================================================================================
 
+// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
+#[cfg(unix)]
 #[tokio::test]
 async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
     let t = tempfile::tempdir().unwrap();
@@ -857,6 +860,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
+// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
+#[cfg(unix)]
 #[tokio::test]
 async fn offline_play_still_runs_and_the_save_is_sent_by_the_next_sync() {
     let t = tempfile::tempdir().unwrap();
@@ -1836,6 +1841,8 @@ async fn psp_save_from_a_hardcore_session_on_argosy_is_restored_and_agrees_with_
     assert!(reqs(&server, "POST", "/api/saves").await.is_empty());
 }
 
+// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_psp_hardcore_session_uploads_the_unit_with_argosys_marker_and_the_same_hash() {
     let t = tempfile::tempdir().unwrap();
@@ -2101,6 +2108,103 @@ async fn the_servers_ability_is_asked_once_not_per_game() {
         syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
     }
     assert_eq!(reqs(&server, "GET", "/api/heartbeat").await.len(), 1);
+}
+
+// -- the names RomM sees in a neutral unit that is pushed ---------------------------------------
+
+/// The `save` part of a push: the file name it is uploaded under, and its bytes.
+fn save_part(req: &Request) -> (String, Vec<u8>) {
+    let b = &req.body;
+    let find = |from: usize, pat: &[u8]| from + b[from..].windows(pat.len()).position(|w| w == pat).expect("pattern in the body");
+    let boundary = b[..find(0, b"\r\n")].to_vec();
+    let at = find(0, b"name=\"save\"");
+    let head_end = find(at, b"\r\n\r\n");
+    let head = String::from_utf8_lossy(&b[at..head_end]).into_owned();
+    let name = head.split("filename=\"").nth(1).expect("a file name").split('"').next().unwrap().to_string();
+    let start = head_end + 4;
+    let end = find(start, &[b"\r\n".as_slice(), boundary.as_slice()].concat());
+    (name, b[start..end].to_vec())
+}
+
+/// What RomM's `check_neutral_unit` is given of a pushed unit: a zip's entries, or the upload's file name.
+fn what_romm_checks(name: &str, bytes: &[u8]) -> Vec<String> {
+    if bytes.starts_with(b"PK") {
+        zip_entries(bytes)
+    } else {
+        vec![name.to_string()]
+    }
+}
+
+/// `GET /api/roms/7` for a game on `platform`, whose one file is `file`.
+async fn mock_rom_7_on(server: &MockServer, platform: &str, file: &str) {
+    Mock::given(method("GET"))
+        .and(path("/api/roms/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 7, "name": "Game", "fs_name": file, "platform_id": 1, "platform_slug": platform, "platform_fs_slug": platform,
+            "files": [{"id": 70, "rom_id": 7, "file_name": file, "category": null, "missing_from_fs": false, "is_top_level": true}]
+        })))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_game_boy_save_is_pushed_under_names_romm_takes() {
+    for (label, clock) in [("without a clock", false), ("with a clock", true)] {
+        let server = snapshot_server().await;
+        mock_rom_7_on(&server, "gb", "Game.rom").await;
+        mock_channels(&server, vec![]).await;
+        mock_push_ok(&server, snap_json(5, &saves::md5_bytes(b"x"), false)).await;
+        let t = tempfile::tempdir().unwrap();
+        let ra = t.path().join("ra");
+        let env = retroarch_env(&ra, "gambatte");
+        write(&ra, "saves/Game.srm", &[b'S'; 64]);
+        if clock {
+            write(&ra, "saves/Game.rtc", &[b'R'; 48]);
+        }
+        let r = rom("Game", "gb");
+        let mut st = State::default();
+        with_identity(&mut st, &r, Identity { platform: "gb".into(), features: clock as u32, ..Default::default() });
+        let c = client(&server);
+
+        let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+        assert!(rep.is_clean() && rep.uploaded.len() == 1, "{label}: {rep:?}");
+
+        let push = &reqs(&server, "POST", "/api/snapshots").await[0];
+        let (name, bytes) = save_part(push);
+        let manifest = manifest_of(push);
+        assert_eq!(manifest["save"]["format"], "neutral", "{label}");
+        let shape = if clock { Shape::Multi } else { Shape::Single };
+        assert_eq!(manifest["save"]["shape"], if clock { "MULTI" } else { "SINGLE" }, "{label}");
+        let members = what_romm_checks(&name, &bytes);
+        let refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        assert_eq!(romm_core::neutral::check("gb", shape, &refs), Ok(()), "{label}: RomM is shown {members:?}");
+        if !clock {
+            assert_eq!(name, "save.sram");
+            assert_eq!(bytes, [b'S'; 64], "the cart RAM byte for byte, only under another name");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_dreamcast_vmu_save_is_pushed_under_its_member_name() {
+    let mut dc = Dc::new(&vmu_before_play());
+    let server = snapshot_server().await;
+    mock_rom_7_on(&server, "dc", "Some Game.rom").await;
+    mock_channels(&server, vec![]).await;
+    mock_play_sessions(&server).await;
+    mock_push_ok(&server, snap_json(5, VMU_CLAIMED_HASH, false)).await;
+    let c = client(&server);
+    let bak = dc.t.path().join("bak");
+
+    syncer(&c, &mut dc.st, &bak, ConflictPolicy::KeepBoth).sync_rom(&dc.rom, &dc.env, None).await.unwrap();
+    dc.play(&vmu_with_both());
+    let rep = syncer(&c, &mut dc.st, &bak, ConflictPolicy::KeepBoth).sync_rom(&dc.rom, &dc.env, Some(play_session())).await.unwrap();
+    assert!(rep.is_clean() && rep.uploaded.len() == 1, "{rep:?}");
+
+    let (name, bytes) = save_part(&reqs(&server, "POST", "/api/snapshots").await[0]);
+    assert_eq!(name, "vmu_A1.bin", "not `Some Game.bin`, which RomM refuses for a Dreamcast");
+    assert_eq!(romm_core::neutral::check("dc", Shape::Single, &[name.as_str()]), Ok(()));
+    assert_eq!(bytes.len(), 128 * 1024);
 }
 
 // -- a save in a layout this app can't write -------------------------------------------------

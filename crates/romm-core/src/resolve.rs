@@ -82,7 +82,7 @@ impl<'a> Resolver<'a> {
         let root = resolve_data_root(&profile, installed.is_flatpak(), self.os, &pctx)
             .ok_or_else(|| Error::msg(format!("could not work out where {} keeps its data", profile.name)))?;
         let retro = (profile.id == RETROARCH).then(|| retroarch::layout(&root.path, self.os, &pctx));
-        Ok((EmuEnv { profile, data_root: root.path, retroarch: retro, core: None }, installed))
+        Ok((EmuEnv { profile, data_root: root.path, retroarch: retro, core: None, xdg_config: pctx.xdg_config.clone() }, installed))
     }
 
     /// The libretro core chosen for a platform: the user's override, else the default. Named the way
@@ -189,6 +189,23 @@ mod tests {
         let p = r.prepare(&rom).unwrap();
         assert_eq!(p.command.as_std().get_program(), exe.as_os_str());
         assert!(p.env.data_root.ends_with("cfg/ppsspp/PSP"), "{:?}", p.env.data_root);
+    }
+
+    /// Where Dolphin's config may be is part of what the resolver knows about the machine, and is
+    /// handed on with the rest of the environment; nothing after it asks the real one.
+    #[test]
+    fn an_emulator_environment_carries_the_xdg_config_folder_the_resolver_was_given() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("dolphin-emu");
+        std::fs::write(&exe, "").unwrap();
+        let mut cfg = Config::default();
+        cfg.emulator_paths.insert("dolphin".into(), exe);
+        let ctx = |xdg: Option<PathBuf>| PathCtx { home: Some(t.path().into()), xdg_data: Some(t.path().join("share")), xdg_config: xdg, ..Default::default() };
+
+        let given = Resolver { cfg: &cfg, os: Os::Linux, pctx: ctx(Some(t.path().join("cfg"))) };
+        assert_eq!(given.emu_env("dolphin").unwrap().0.xdg_config, Some(t.path().join("cfg")));
+        let none = Resolver { cfg: &cfg, os: Os::Linux, pctx: ctx(None) };
+        assert_eq!(none.emu_env("dolphin").unwrap().0.xdg_config, None);
     }
 
     /// The app's emulator settings reach the command line ahead of the user's own extra args (so a

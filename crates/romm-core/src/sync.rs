@@ -52,6 +52,11 @@ pub struct EmuEnv {
     /// The libretro core in use (RetroArch only), named as RomM and Argosy name it (`snes9x`).
     /// Which files are a game's save, and the `emulator` RomM is told, depend on it.
     pub core: Option<String>,
+    /// The user's XDG config folder (`$XDG_CONFIG_HOME`, else `~/.config`), where an emulator may keep
+    /// settings its data folder doesn't hold (Dolphin on Linux). It comes from the resolver's own view of
+    /// the machine, like `data_root`, so that nothing downstream has to read the real environment, which
+    /// is what made a test's result depend on the emulators its developer had installed.
+    pub xdg_config: Option<PathBuf>,
 }
 
 /// The ids Sigil read from the ROM, cached in the state file. Argosy reads them once, when a game is

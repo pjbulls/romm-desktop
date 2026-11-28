@@ -57,6 +57,15 @@ and `sync.rs`. They are small, but they can drift. When bumping the pin, compare
 `data/emulator/EmulatorRegistry.kt`:
 
 * `RETROARCH_UNIT_CORES` (route.rs) vs. Argosy's libretro layout table: which cores travel as units.
+  `crates/romm-core/tests/route_table_tests.rs` holds Argosy's table (`ARGOSY_LIBRETRO_LAYOUTS`, with the commit it
+  was read at) beside this one and fails on any difference that isn't named there as on purpose. Replace the
+  recorded table with Argosy's new one, and the failures are what to decide. Until a core is routed here it is a
+  plain save file, which refuses a neutral save (`readable_save`) instead of writing it.
+* The member names a neutral unit is pushed with, which RomM checks (`check_neutral_unit`, ported in `src/neutral.rs`).
+  `tests/neutral_names_tests.rs` replays 700 cases from RomM's own code and puts real Sigil units for Game Boy,
+  N64 and Dreamcast through the same rule; it also fails if the vendored Sigil stops spelling a name RomM expects.
+  After a RomM change to those rules, regenerate the cases with `tests/tools/romm_neutral_oracle.py`
+  (its docstring has the command), and look at what fails.
 * The standalone layout ids and the settings read for them (`Card1Type`, `SlotA`, `Slot1_Filename`, ...).
 * The `emulator` label rule (`toServerEmulator`): core name for RetroArch, emulator id otherwise.
 * Whether Argosy still runs Sigil unmanaged, and how it claims unowned saves (`claimNewSaves`).

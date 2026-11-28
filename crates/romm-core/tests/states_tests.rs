@@ -22,11 +22,12 @@ fn ra_env(root: &Path) -> EmuEnv {
         data_root: root.to_path_buf(),
         retroarch: Some(retroarch::layout(root, Os::Linux, &PathCtx::default())),
         core: None,
+        xdg_config: None,
     }
 }
 
 fn diff_env(id: &str, root: &Path) -> EmuEnv {
-    EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None }
+    EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None, xdg_config: None }
 }
 
 fn rom(stem: &str) -> LocalRom {

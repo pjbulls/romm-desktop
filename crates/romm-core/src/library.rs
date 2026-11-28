@@ -264,7 +264,7 @@ mod tests {
     use super::*;
 
     fn env(id: &str, root: &str) -> EmuEnv {
-        EmuEnv { profile: crate::profiles::get(id).unwrap(), data_root: PathBuf::from(root), retroarch: None, core: None }
+        EmuEnv { profile: crate::profiles::get(id).unwrap(), data_root: PathBuf::from(root), retroarch: None, core: None, xdg_config: None }
     }
 
     #[test]
