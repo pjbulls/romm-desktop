@@ -220,16 +220,51 @@ struct Ctx<'a> {
     emu: String,
 }
 
-/// `emu`'s states for `rom` as the server lists them, by file name. What a conflict archived
-/// (`CONFLICT_MARK`) and what the server no longer has on disk are not states to sync.
-async fn server_states(client: &RommClient, rom: &LocalRom, emu: &str) -> Result<BTreeMap<String, StateInfo>> {
-    Ok(client
-        .list_states(rom.rom_id)
-        .await?
-        .into_iter()
-        .filter(|s| s.emulator.as_deref() == Some(emu) && !s.missing_from_fs && !s.file_name.contains(CONFLICT_MARK))
-        .map(|s| (s.file_name.clone(), s))
-        .collect())
+/// A game's states as the server lists them, by file name: `emu`'s to sync, and apart from them whatever
+/// another emulator (or none) put there. What a conflict archived (`CONFLICT_MARK`) and what the server no
+/// longer has on disk are neither.
+#[derive(Default)]
+struct ServerStates {
+    ours: BTreeMap<String, StateInfo>,
+    others: BTreeMap<String, StateInfo>,
+}
+
+impl ServerStates {
+    /// The state of another emulator that a local file called `name` would replace, if there is one.
+    ///
+    /// RomM keys a state by (user, ROM, file name), and the emulator is no part of the key: an upload under
+    /// a name that is taken replaces that state and re-tags it, whoever it was from. Only a sync channel's
+    /// states are safe from that, and RomM refuses those itself (`managed`), so they are left to it.
+    fn collision(&self, name: &str) -> Option<&StateInfo> {
+        self.others.get(name).filter(|s| !s.is_channel_managed() && !self.ours.contains_key(name))
+    }
+}
+
+/// The conflict a [`ServerStates::collision`] is reported as. Neither side is touched, whatever the policy
+/// is: keeping the local file would overwrite the other emulator's state, taking the server's would put it
+/// among this emulator's files, and a state can't be kept under two names here.
+fn collision_conflict(rom: &LocalRom, name: &str, other: &StateInfo) -> PendingConflict {
+    let from = other.emulator.as_deref().map_or_else(|| "another source".to_string(), |e| format!("'{e}'"));
+    PendingConflict {
+        rom_id: rom.rom_id,
+        file_name: name.to_string(),
+        server_updated_at: Some(other.updated_at.clone()).filter(|u| !u.is_empty()),
+        reason: Some(format!(
+            "RomM already holds a state called {name} from {from}, and uploading this one would replace it. Rename or remove one of them"
+        )),
+    }
+}
+
+async fn server_states(client: &RommClient, rom: &LocalRom, emu: &str) -> Result<ServerStates> {
+    let mut out = ServerStates::default();
+    for s in client.list_states(rom.rom_id).await? {
+        if s.missing_from_fs || s.file_name.contains(CONFLICT_MARK) {
+            continue;
+        }
+        let side = if s.emulator.as_deref() == Some(emu) { &mut out.ours } else { &mut out.others };
+        side.insert(s.file_name.clone(), s);
+    }
+    Ok(out)
 }
 
 pub async fn sync_states(
@@ -248,11 +283,15 @@ pub async fn sync_states(
     let emu = env.profile.id.clone();
     let server = server_states(client, rom, &emu).await?;
     let locals = local_states(env, rom, db);
-    let names: BTreeSet<String> = server.keys().chain(locals.keys()).cloned().collect();
+    let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).cloned().collect();
 
     let ctx = Ctx { client, backup_dir, rom, env, policy, opts, emu };
     for name in names {
-        if let Err(e) = sync_one(&ctx, db, &name, locals.get(&name), server.get(&name), &mut report).await {
+        if let (true, Some(other)) = (locals.contains_key(&name), server.collision(&name)) {
+            report.conflicts.push(collision_conflict(rom, &name, other));
+            continue;
+        }
+        if let Err(e) = sync_one(&ctx, db, &name, locals.get(&name), server.ours.get(&name), &mut report).await {
             report.failed.push(format!("{name}: {e}"));
         }
     }
@@ -541,17 +580,19 @@ pub async fn overview(client: Option<&RommClient>, db: &State, rom: &LocalRom, e
     let emu = env.profile.id.clone();
     let server = match client {
         Some(c) => server_states(c, rom, &emu).await?,
-        None => BTreeMap::new(),
+        None => ServerStates::default(),
     };
     let locals = local_states(env, rom, db);
-    let names: BTreeSet<String> = server.keys().chain(locals.keys()).cloned().collect();
+    let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).cloned().collect();
     let mut out = Vec::new();
     for name in names {
         let base = db.states.get(&state_key(rom.rom_id, &emu, &name));
         let local = locals.get(&name);
         let hashed = local.map(|p| hash_local(p, base)).transpose()?;
-        let srv = server.get(&name);
+        let srv = server.ours.get(&name);
         let status = match (local.is_some(), client.is_some() && srv.is_some()) {
+            // A sync reports this as a conflict and uploads nothing.
+            (true, false) if server.collision(&name).is_some() => StateStatus::Conflict,
             (true, false) => StateStatus::LocalOnly,
             (false, _) => StateStatus::ServerOnly,
             (true, true) => match plan(hashed.as_ref().map(|h| h.hash.as_str()), srv, base) {

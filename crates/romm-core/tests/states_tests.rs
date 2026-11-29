@@ -899,3 +899,112 @@ async fn two_sides_that_came_to_the_same_bytes_are_not_a_conflict() {
     assert!(reqs(&server, "POST", "/api/states").await.is_empty(), "no archive copy of a state the server already has");
     assert_eq!(db.states[&state_key(7, "retroarch", "Zelda.state1")].server_hash, now);
 }
+
+// ---- a name another emulator's state already has --------------------------------------------------------
+//
+// RomM keys a state by (user, ROM, file name): the emulator is no part of the key. An upload under a name that
+// is taken replaces that state and re-tags it, so a local file whose name another emulator (Argosy tags a
+// libretro state by its core) holds on the server is a conflict, not a new state to upload. The listing the
+// app already fetches says so; nothing needs to be tried.
+
+async fn collision_run(policy: ConflictPolicy, listed: Vec<Value>) -> (MockServer, romm_core::report::TransferReport, State, tempfile::TempDir) {
+    let server = MockServer::start().await;
+    mock_list(&server, listed).await;
+    Mock::given(method("POST")).and(path("/api/states")).respond_with(ResponseTemplate::new(201).set_body_json(st(3, "Zelda.state1", 2, "T2", "retroarch"))).mount(&server).await;
+    Mock::given(method("PUT")).and(path("/api/states/3")).respond_with(ResponseTemplate::new(200).set_body_json(st(3, "Zelda.state1", 2, "T2", "retroarch"))).mount(&server).await;
+    mock_content(&server, 3, b"THEIRS").await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"MINE");
+    let mut db = State::default();
+    let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, policy, &opts()).await.unwrap();
+    (server, rep, db, t)
+}
+
+#[tokio::test]
+async fn a_local_state_whose_name_another_emulator_holds_is_a_conflict_under_every_policy() {
+    for policy in [ConflictPolicy::KeepBoth, ConflictPolicy::ServerWins, ConflictPolicy::DeviceWins, ConflictPolicy::Ask] {
+        let (server, rep, db, t) = collision_run(policy, vec![st(3, "Zelda.state1", 6, "T1", "snes9x")]).await;
+
+        assert_eq!(rep.conflicts.len(), 1, "{policy:?}: {rep:?}");
+        let c = &rep.conflicts[0];
+        assert_eq!((c.rom_id, c.file_name.as_str(), c.server_updated_at.as_deref()), (7, "Zelda.state1", Some("T1")), "{policy:?}");
+        let reason = c.reason.as_deref().unwrap_or_default();
+        assert!(reason.contains("'snes9x'") && reason.contains("replace"), "{policy:?}: the user is told whose state it is: {reason}");
+        assert!(!rep.is_clean(), "{policy:?}: a conflict is for the user to see");
+        assert!(rep.uploaded.is_empty() && rep.downloaded.is_empty() && rep.archived.is_empty() && rep.failed.is_empty() && rep.managed.is_empty(), "{policy:?}: {rep:?}");
+
+        let writes: Vec<_> = server.received_requests().await.unwrap().into_iter().filter(|r| r.method.as_str() != "GET").collect();
+        assert!(writes.is_empty(), "{policy:?}: nothing is written to RomM: {writes:?}");
+        assert!(reqs(&server, "GET", "/api/states/3/content").await.is_empty(), "{policy:?}: the other emulator's state is not fetched");
+        assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state1")).unwrap(), b"MINE", "{policy:?}: the local file is untouched");
+        assert!(!t.path().join("bak").exists(), "{policy:?}: nothing was replaced, so nothing was backed up");
+        assert!(db.states.is_empty(), "{policy:?}: nothing is recorded as synced");
+    }
+}
+
+#[tokio::test]
+async fn a_state_with_no_emulator_tag_is_another_sources_just_the_same() {
+    let mut untagged = st(3, "Zelda.state1", 6, "T1", "x");
+    untagged["emulator"] = Value::Null;
+    let (server, rep, _db, _t) = collision_run(ConflictPolicy::KeepBoth, vec![untagged]).await;
+
+    assert_eq!(rep.conflicts.len(), 1, "{rep:?}");
+    assert!(rep.conflicts[0].reason.as_deref().unwrap_or_default().contains("another source"), "{:?}", rep.conflicts[0].reason);
+    assert!(server.received_requests().await.unwrap().iter().all(|r| r.method.as_str() == "GET"), "nothing is written to RomM");
+}
+
+#[tokio::test]
+async fn another_emulators_state_under_a_different_name_is_no_collision() {
+    let (server, rep, _db, _t) = collision_run(ConflictPolicy::KeepBoth, vec![st(8, "Zelda.state9", 6, "T1", "snes9x")]).await;
+
+    assert!(rep.conflicts.is_empty() && rep.failed.is_empty(), "{rep:?}");
+    assert_eq!(rep.uploaded, ["Zelda.state1"], "the file is new to RomM, as it always was");
+    assert_eq!(reqs(&server, "POST", "/api/states").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_state_a_sync_channel_holds_under_another_emulator_stays_managed_not_a_conflict() {
+    // RomM refuses to replace it, and says so; that is `managed`, as it was before names were compared.
+    let server = MockServer::start().await;
+    mock_list(&server, vec![held(st(3, "Zelda.state1", 6, "T1", "snes9x"))]).await;
+    Mock::given(method("POST")).and(path("/api/states")).respond_with(refused("The upload would replace a state that belongs to a sync channel.")).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"MINE");
+    let mut db = State::default();
+    let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+
+    assert_eq!(rep.managed, ["Zelda.state1"], "{rep:?}");
+    assert!(rep.conflicts.is_empty() && rep.failed.is_empty() && rep.uploaded.is_empty(), "{rep:?}");
+    assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state1")).unwrap(), b"MINE");
+}
+
+#[tokio::test]
+async fn a_state_romm_no_longer_has_on_disk_is_not_a_collision() {
+    // Nothing is left there to replace; uploading the name puts a file back.
+    let mut gone = st(3, "Zelda.state1", 6, "T1", "snes9x");
+    gone["missing_from_fs"] = json!(true);
+    let (_server, rep, _db, _t) = collision_run(ConflictPolicy::KeepBoth, vec![gone]).await;
+
+    assert!(rep.conflicts.is_empty() && rep.failed.is_empty(), "{rep:?}");
+    assert_eq!(rep.uploaded, ["Zelda.state1"], "{rep:?}");
+}
+
+#[tokio::test]
+async fn the_overview_shows_a_name_collision_as_the_conflict_a_sync_would_report() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![st(3, "Zelda.state1", 6, "T1", "snes9x")]).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"MINE");
+    let db = State::default();
+
+    let views = overview(Some(&client(&server)), &db, &rom("Zelda"), &env).await.unwrap();
+    assert_eq!(views.len(), 1, "the other emulator's state is not listed as this emulator's");
+    assert_eq!((views[0].name.as_str(), views[0].status), ("Zelda.state1", StateStatus::Conflict));
+    assert_eq!(views[0].server_size, None, "and its size is not shown as this file's server copy");
+
+    let off = overview(None, &db, &rom("Zelda"), &env).await.unwrap();
+    assert_eq!(off[0].status, StateStatus::LocalOnly, "offline, nothing is known about the server");
+}

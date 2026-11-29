@@ -2,7 +2,9 @@
 """Runs RomM's real `check_neutral_unit` (backend/handler/snapshots/neutral.py), for tests/neutral_names_tests.rs.
 
     romm_neutral_oracle.py <romm>/backend --generate > ../fixtures/romm_neutral_cases.json
-        every platform RomM knows a neutral form for (and two it doesn't), against a spread of member names
+        every platform RomM knows a neutral form for (and two it doesn't), against a spread of member names.
+        Run it on RomM's current master for `romm_neutral_cases.json`, and on the 5.5.0-beta.1 tag for
+        `romm_neutral_cases_beta1.json` (the rules before the `<stem>.srm` name, which every released 5.5 build has)
     romm_neutral_oracle.py <romm>/backend < cases.jsonl
         one JSON object per line, {"platform": "dc", "shape": "SINGLE", "members": ["x.bin"]}, answered in kind
 
@@ -56,6 +58,9 @@ def answer(platform, shape, members):
 NAMES = [
     "save.sram", "clock.rtc", "save.raw", "backup.ram", "cart.ram", "eeprom", "pak1", "pak2", "pak3", "pak4",
     "sram", "flash", "vmu_A1.bin", "vmu_D2.bin", "vmu_E1.bin", "vmu_A3.bin", "Game.srm", "dir/save.sram",
+    # What a cart's single-file unit is named after the content (RomM took `<stem>.srm` for some platforms in
+    # #5643), and the near misses of that rule: no stem, a folder, another case, another extension.
+    "My Game.srm", ".srm", "dir/Game.srm", "Game.SRM", "Game.sav",
 ]
 COMBOS = [
     ("MULTI", ["save.sram", "clock.rtc"]), ("SINGLE", ["save.sram", "clock.rtc"]), ("MULTI", ["clock.rtc", "Game.rtc"]),
@@ -69,8 +74,11 @@ if "--generate" in sys.argv:
     print("[")
     rows = []
     for p in platforms:
+        # Each name as the one member of either shape: a SINGLE unit is judged by its one name, which is where
+        # RomM's rules have moved, so a name tried only as MULTI would hide a change to them.
         for n in NAMES:
-            rows.append((p, "MULTI", [n]))
+            for shape in ("MULTI", "SINGLE"):
+                rows.append((p, shape, [n]))
         for shape, members in COMBOS:
             rows.append((p, shape, members))
     for i, (p, shape, members) in enumerate(rows):

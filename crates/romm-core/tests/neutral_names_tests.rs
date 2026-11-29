@@ -3,11 +3,16 @@
 //! RomM looks at the names in a neutral unit when a push carries one (see `romm_core::neutral`), and until this
 //! was checked a Game Boy cart without a clock (`Game.srm`) and a Dreamcast VMU (`Some Game.bin`) were both
 //! refused by every RomM 5.5, which has had that rule since save channels.
+//!
+//! RomM's rules have two versions (see `romm_core::neutral::Rules`), each with cases recorded from RomM's own
+//! code by `tools/romm_neutral_oracle.py --generate` (the commands are in its docstring):
+//! `romm_neutral_cases.json` from RomM's master, `romm_neutral_cases_beta1.json` from the 5.5.0-beta.1 tag. When
+//! RomM changes the rules again, regenerate both: a test here fails where the port no longer agrees.
 
 mod common;
 
 use common::*;
-use romm_core::neutral::{check, upload_name, Refusal};
+use romm_core::neutral::{check, check_under, upload_name, Refusal, Rules};
 use romm_core::unit::{self, Identity, Route, Shape};
 
 // ---- the port against RomM ------------------------------------------------------------------------------
@@ -22,11 +27,9 @@ fn kind(r: &Result<(), Refusal>) -> &'static str {
     }
 }
 
-#[test]
-fn the_port_answers_as_romms_own_code_does_for_every_recorded_case() {
-    // Produced by tools/romm_neutral_oracle.py --generate, which runs RomM's check_neutral_unit.
-    let cases: Vec<(String, String, Vec<String>, String)> = serde_json::from_str(include_str!("fixtures/romm_neutral_cases.json")).unwrap();
-    assert!(cases.len() > 600, "{}", cases.len());
+/// The recorded cases `json` held against the port under `rules`: how many there are, and each that differs.
+fn replay(rules: Rules, json: &str) -> (usize, Vec<String>) {
+    let cases: Vec<(String, String, Vec<String>, String)> = serde_json::from_str(json).unwrap();
     let mut wrong = vec![];
     for (platform, shape, members, expected) in &cases {
         let shape = match shape.as_str() {
@@ -35,18 +38,68 @@ fn the_port_answers_as_romms_own_code_does_for_every_recorded_case() {
             other => panic!("{other}"),
         };
         let members: Vec<&str> = members.iter().map(String::as_str).collect();
-        let got = check(platform, shape, &members);
+        let got = check_under(rules, platform, shape, &members);
         if kind(&got) != expected {
             wrong.push(format!("{platform} {shape:?} {members:?}: RomM says {expected}, the port {got:?}"));
         }
     }
-    assert!(wrong.is_empty(), "{} of {} cases differ:\n{}", wrong.len(), cases.len(), wrong.iter().take(15).cloned().collect::<Vec<_>>().join("\n"));
+    (cases.len(), wrong)
+}
+
+fn assert_replays(rules: Rules, json: &str) {
+    let (total, wrong) = replay(rules, json);
+    assert!(total > 1000, "{total}");
+    assert!(wrong.is_empty(), "{} of {} cases differ:\n{}", wrong.len(), total, wrong.iter().take(15).cloned().collect::<Vec<_>>().join("\n"));
+}
+
+#[test]
+fn the_port_answers_as_romms_own_code_does_for_every_recorded_case() {
+    // RomM's master, as it is now.
+    assert_replays(Rules::Current, include_str!("fixtures/romm_neutral_cases.json"));
+}
+
+#[test]
+fn the_port_answers_as_romm_5_5_0_beta_1_did_for_every_recorded_case() {
+    // The rules of every released 5.5 (alpha.3 and beta.1 are the same).
+    assert_replays(Rules::Beta1, include_str!("fixtures/romm_neutral_cases_beta1.json"));
+}
+
+#[test]
+fn the_two_sets_of_rules_differ_only_where_romm_changed_them() {
+    // RomM's PR #5643: a cart's single-file unit may be `<stem>.srm`, on these platforms and no others.
+    let (_, current_vs_beta1) = replay(Rules::Current, include_str!("fixtures/romm_neutral_cases_beta1.json"));
+    let platforms: std::collections::BTreeSet<&str> = current_vs_beta1.iter().map(|l| l.split(' ').next().unwrap()).collect();
+    assert_eq!(platforms.into_iter().collect::<Vec<_>>(), ["gamegear", "gb", "gba", "gbc", "genesis", "nds", "sega32", "sms"]);
+    assert_eq!(current_vs_beta1.len(), 16, "two names on each: {current_vs_beta1:?}");
+    assert!(current_vs_beta1.iter().all(|l| l.contains("Single") && l.contains("says stray")), "{current_vs_beta1:?}");
+}
+
+#[test]
+fn a_stem_srm_is_a_single_unit_where_the_form_has_the_pattern_under_current_rules_only() {
+    for p in ["gb", "gbc", "gba", "genesis", "sms", "gamegear", "sega32", "nds"] {
+        for name in ["Game.srm", "My Game.srm"] {
+            assert_eq!(check(p, Shape::Single, &[name]), Ok(()), "{p}: {name}");
+            assert!(check_under(Rules::Beta1, p, Shape::Single, &[name]).is_err(), "{p}: {name} was refused before");
+        }
+        // The pattern is `[^/]+\.srm`, and only for a SINGLE unit: a zip's entries are not named like this.
+        for name in [".srm", "dir/Game.srm", "Game.SRM", "Game.sav", "Game.srm.bak"] {
+            assert!(check(p, Shape::Single, &[name]).is_err(), "{p}: {name}");
+        }
+        assert!(check(p, Shape::Multi, &["Game.srm"]).is_err(), "{p}: a MULTI unit's entries are not stem names");
+        assert!(check(p, Shape::Single, &["Game.srm", "save.sram"]).is_err(), "{p}: a SINGLE unit holds exactly one member");
+    }
+    // Where the form has no such pattern it is still refused: nothing but the form's own names.
+    for p in ["nes", "snes", "n64", "jaguar", "wonderswan", "saturn", "dc"] {
+        assert!(check(p, Shape::Single, &["Game.srm"]).is_err(), "{p}");
+    }
 }
 
 #[test]
 fn a_refusal_reads_as_romms_does() {
-    let e = check("gb", Shape::Single, &["Game.srm"]).unwrap_err();
+    // `Game.srm` was refused for a Game Boy until RomM took `<stem>.srm` for a single file; `Game.sav` still is.
+    let e = check_under(Rules::Beta1, "gb", Shape::Single, &["Game.srm"]).unwrap_err();
     assert_eq!(e.to_string(), "Game.srm isn't a neutral member name for gb");
+    assert_eq!(check("gb", Shape::Single, &["Game.sav"]).unwrap_err().to_string(), "Game.sav isn't a neutral member name for gb");
     assert_eq!(check("gb", Shape::Multi, &["clock.rtc"]).unwrap_err().to_string(), "the unit holds no save for gb");
     assert_eq!(check("fds", Shape::Single, &["save.sram"]).unwrap_err().to_string(), "fds has no neutral form yet; push it as native");
 }
@@ -60,6 +113,11 @@ fn a_single_file_unit_is_pushed_under_a_name_romm_takes() {
     // A cart's raw save is called after the game by Sigil; RomM wants the member.
     assert_eq!(up("gb", Shape::Single, "Game.srm", "Game.srm"), "save.sram");
     assert_eq!(up("gbc", Shape::Single, "Pokemon Crystal.srm", "Pokemon Crystal.srm"), "save.sram");
+    // RomM's master would take `<stem>.srm` for these too, but no release does yet: the member name goes up on
+    // every platform that has the pattern, because it is taken by both.
+    for (p, member) in [("gba", "save.sram"), ("genesis", "save.sram"), ("sms", "save.sram"), ("gamegear", "save.sram"), ("sega32", "save.sram"), ("nds", "save.raw")] {
+        assert_eq!(up(p, Shape::Single, "Game.srm", "Game.srm"), member, "{p}");
+    }
     // A card's artifact is already the member's name, which is also what Argosy sends.
     assert_eq!(up("dc", Shape::Single, "vmu_A1.bin", "Some Game.bin"), "vmu_A1.bin");
     assert_eq!(up("saturn", Shape::Single, "backup.ram", "Panzer.ram"), "backup.ram");
@@ -80,6 +138,8 @@ fn every_name_chosen_for_a_single_file_unit_passes_romms_check_where_one_can_be(
     for (platform, artifact) in [("gb", "Game.srm"), ("gbc", "Game.srm"), ("gba", "Game.srm"), ("nes", "Game.srm"), ("nds", "Game.sav"), ("dc", "vmu_A1.bin"), ("saturn", "backup.ram")] {
         let name = upload_name(platform, Shape::Single, artifact, "Game.xyz");
         assert_eq!(check(platform, Shape::Single, &[&name]), Ok(()), "{platform}: {name}");
+        // And by the rules of a release, which is what a server that is not master has.
+        assert_eq!(check_under(Rules::Beta1, platform, Shape::Single, &[&name]), Ok(()), "{platform}: {name} (5.5.0-beta.1)");
     }
 }
 
@@ -127,10 +187,11 @@ fn a_game_boy_cart_with_and_without_a_clock_is_taken_by_romm() {
         let members = members_romm_sees(slug, &u, &format!("Game.{}", u.extension()));
         let refs: Vec<&str> = members.iter().map(String::as_str).collect();
         assert_eq!(check(slug, u.shape, &refs), Ok(()), "{label}: RomM would be shown {members:?}");
-        // And the name it was sent under before is what RomM refuses.
+        // And the name it was sent under before is what every released RomM refuses (RomM's master takes a
+        // `<stem>.srm` since #5643, which is why `upload_name` goes on sending the member's name).
         if !clock {
             let before = [format!("Game.{}", u.extension())];
-            assert!(check(slug, u.shape, &[before[0].as_str()]).is_err(), "{label}: {before:?}");
+            assert!(check_under(Rules::Beta1, slug, u.shape, &[before[0].as_str()]).is_err(), "{label}: {before:?}");
         }
     }
 }
