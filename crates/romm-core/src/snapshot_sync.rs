@@ -94,9 +94,19 @@ pub(crate) fn changed_since(local: Option<&Hashes>, held: Option<&Point>) -> boo
     local.is_some_and(|l| held.and_then(|h| h.save.as_ref()).is_none_or(|h| !l.same_save_as(h)))
 }
 
+/// Is the save on disk already the channel's current one? A snapshot with no save has none to match.
+fn is_current(local: Option<&Hashes>, current: &Point) -> bool {
+    local.is_some_and(|l| current.save.as_ref().is_some_and(|c| l.same_save_as(c)))
+}
+
 /// What to do for one channel, from the snapshot this device last pushed or applied (`held`), the
 /// channel's `current`, and the save on disk now (`local`). A missing local save never reads as a
 /// change, so a cleared save folder is refilled and not pushed as empty.
+///
+/// A local save that already is the channel's current is never a conflict and never a transfer,
+/// whatever the device held: it is adopted. That is a push whose answer was lost, or a save folder
+/// that two machines share; the snapshot held being older than the current, and differing from the
+/// save here, would otherwise read as both sides having moved on.
 pub(crate) fn decide(held: Option<&Point>, current: Option<&Point>, local: Option<&Hashes>) -> Decision {
     let Some(current) = current else {
         return if local.is_some() { Decision::Push { expected: None, parent: held.map(|h| h.id) } } else { Decision::Nothing };
@@ -104,7 +114,7 @@ pub(crate) fn decide(held: Option<&Point>, current: Option<&Point>, local: Optio
     let Some(held) = held else {
         return match local {
             None => Decision::Download(current.id),
-            Some(l) if current.save.as_ref().is_some_and(|c| l.same_save_as(c)) => Decision::Adopt(current.id),
+            Some(_) if is_current(local, current) => Decision::Adopt(current.id),
             Some(_) => Decision::Conflict(current.id),
         };
     };
@@ -117,6 +127,8 @@ pub(crate) fn decide(held: Option<&Point>, current: Option<&Point>, local: Optio
         } else {
             Decision::Nothing
         }
+    } else if is_current(local, current) {
+        Decision::Adopt(current.id)
     } else if dirty {
         Decision::Conflict(current.id)
     } else {
@@ -266,6 +278,34 @@ impl Why {
     }
 }
 
+/// What a push is built on, and what it claims to be.
+#[derive(Clone, Copy)]
+struct Push {
+    /// What the push believes the channel's current is (`None`: an empty channel).
+    expected: Option<i64>,
+    /// The snapshot it is built on.
+    parent: Option<i64>,
+    /// The save counts as hardcore (see `push_is_hardcore`).
+    hardcore: bool,
+    /// The server may let it replace a hardcore current with a casual save. Only `DeviceWins` says so.
+    approve_downgrade: bool,
+}
+
+/// A game whose save can't just be pushed or pulled, with what settling it needs to know.
+struct Divergence<'a> {
+    /// The channel's current snapshot, if there is one.
+    current: Option<&'a Snapshot>,
+    /// This device's save.
+    local: &'a LocalUnit,
+    /// The snapshot this device last pushed or applied, if it holds one.
+    held_id: Option<i64>,
+    /// This device's save counts as hardcore (see `push_is_hardcore`).
+    hardcore: bool,
+    why: Why,
+    /// The server already stored this device's save as a branch (a push it refused did).
+    branched: bool,
+}
+
 enum Pushed {
     Done(Box<Snapshot>),
     /// Refused because the channel moved on; the server kept the push as a branch.
@@ -397,17 +437,24 @@ impl<'a> Syncer<'a> {
             }
             Decision::Push { expected, parent } => {
                 let local = local.ok_or_else(|| Error::msg("nothing to push"))?;
-                match self.push_local(cx, plan, &view, local, expected, parent, hardcore, false).await? {
+                match self.push_local(cx, plan, &view, local, Push { expected, parent, hardcore, approve_downgrade: false }).await? {
                     Pushed::Done(snap) => self.pushed(cx, plan, &view, local, &snap, report),
                     // The channel moved between listing it and writing to it; the server kept the push
                     // as a branch, so nothing is lost and only the choice of which save to play is left.
-                    Pushed::Moved(c) => self.settle(cx, plan, &view, c.current.as_ref().or(view.current.as_ref()), local, held_id, hardcore, Why::Moved, true, report).await?,
-                    Pushed::Downgrade => self.settle(cx, plan, &view, view.current.as_ref(), local, held_id, hardcore, Why::Hardcore, false, report).await?,
+                    Pushed::Moved(c) => {
+                        let current = c.current.as_ref().or(view.current.as_ref());
+                        self.settle(cx, plan, &view, Divergence { current, local, held_id, hardcore, why: Why::Moved, branched: true }, report).await?
+                    }
+                    Pushed::Downgrade => {
+                        let current = view.current.as_ref();
+                        self.settle(cx, plan, &view, Divergence { current, local, held_id, hardcore, why: Why::Hardcore, branched: false }, report).await?
+                    }
                 }
             }
             Decision::Conflict(_) => {
                 let local = local.ok_or_else(|| Error::msg("a conflict needs a local save"))?;
-                self.settle(cx, plan, &view, view.current.as_ref(), local, held_id, hardcore, Why::Moved, false, report).await?;
+                let current = view.current.as_ref();
+                self.settle(cx, plan, &view, Divergence { current, local, held_id, hardcore, why: Why::Moved, branched: false }, report).await?;
             }
         }
         Ok(())
@@ -440,18 +487,8 @@ impl<'a> Syncer<'a> {
     }
 
     /// Writes this device's save into the channel as a new snapshot.
-    #[allow(clippy::too_many_arguments)]
-    async fn push_local(
-        &mut self,
-        cx: &Cx<'_>,
-        plan: &Plan,
-        view: &View,
-        local: &LocalUnit,
-        expected: Option<i64>,
-        parent: Option<i64>,
-        hardcore: bool,
-        approve_downgrade: bool,
-    ) -> Result<Pushed> {
+    async fn push_local(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, local: &LocalUnit, push: Push) -> Result<Pushed> {
+        let Push { expected, parent, hardcore, approve_downgrade } = push;
         let bytes = local.bytes()?;
         let (shape, format) = match &local.kind {
             LocalKind::Unit(u) => (
@@ -533,21 +570,8 @@ impl<'a> Syncer<'a> {
 
     /// Both sides have a save the other lacks, or a casual save would replace a hardcore one. The
     /// policy decides, as it does for the older sync; the server's way of keeping both is a branch.
-    /// `branched`: the server already stored this device's save as one (a push it refused did).
-    #[allow(clippy::too_many_arguments)]
-    async fn settle(
-        &mut self,
-        cx: &Cx<'_>,
-        plan: &Plan,
-        view: &View,
-        current: Option<&Snapshot>,
-        local: &LocalUnit,
-        held_id: Option<i64>,
-        hardcore: bool,
-        why: Why,
-        branched: bool,
-        report: &mut SyncReport,
-    ) -> Result<()> {
+    async fn settle(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, divergence: Divergence<'_>, report: &mut SyncReport) -> Result<()> {
+        let Divergence { current, local, held_id, hardcore, why, branched } = divergence;
         let Some(cur) = current else { return Err(Error::msg("the channel has no current save to settle against")) };
         // Taking the server's save writes to xemu's disk; find out it can be before archiving anything.
         if matches!(self.policy, ConflictPolicy::KeepBoth | ConflictPolicy::ServerWins) {
@@ -570,7 +594,7 @@ impl<'a> Syncer<'a> {
                     // doesn't need the hardcore check. Built on what this device held when that is
                     // not the current, else on an empty channel, which a channel with a current isn't.
                     let expected = held_id.filter(|h| *h != cur.id);
-                    match self.push_local(cx, plan, view, local, expected, held_id, hardcore, false).await? {
+                    match self.push_local(cx, plan, view, local, Push { expected, parent: held_id, hardcore, approve_downgrade: false }).await? {
                         Pushed::Done(snap) => {
                             // The channel had not moved after all: nothing to keep apart.
                             self.pushed(cx, plan, view, local, &snap, report);
@@ -586,7 +610,7 @@ impl<'a> Syncer<'a> {
             }
             ConflictPolicy::DeviceWins => {
                 // On top of the current, and approving the downgrade: this is the one choice that says so.
-                match self.push_local(cx, plan, view, local, Some(cur.id), held_id, hardcore, true).await? {
+                match self.push_local(cx, plan, view, local, Push { expected: Some(cur.id), parent: held_id, hardcore, approve_downgrade: true }).await? {
                     Pushed::Done(snap) => {
                         self.pushed(cx, plan, view, local, &snap, report);
                         Ok(())
@@ -861,6 +885,22 @@ mod tests {
         let cur = pt(5, "b");
         assert_eq!(decide(Some(&held), Some(&cur), Some(&h("a"))), Decision::Download(5), "unchanged here: follow the server");
         assert_eq!(decide(Some(&held), Some(&cur), Some(&h("c"))), Decision::Conflict(5), "changed here too");
+    }
+
+    #[test]
+    fn a_local_save_that_already_is_the_current_is_adopted_whatever_the_device_held() {
+        // The device held 4, the channel is at 5, and the save here already is 5's: a push whose
+        // answer was lost, or a save folder two machines share. Nothing is left to settle, so it is
+        // no conflict (the older snapshot differing from both is what made it look like one).
+        let cur = pt(5, "b");
+        assert_eq!(decide(Some(&pt(4, "a")), Some(&cur), Some(&h("b"))), Decision::Adopt(5));
+        // Likewise when the held snapshot's hashes were never kept ...
+        assert_eq!(decide(Some(&Point { id: 4, save: None }), Some(&cur), Some(&h("b"))), Decision::Adopt(5));
+        // ... and when the channel moved on to a save that merely equals the one held: no transfer.
+        assert_eq!(decide(Some(&pt(4, "b")), Some(&cur), Some(&h("b"))), Decision::Adopt(5));
+        // A local save that is neither stays a conflict, and one that is unchanged still follows the server.
+        assert_eq!(decide(Some(&pt(4, "a")), Some(&cur), Some(&h("c"))), Decision::Conflict(5));
+        assert_eq!(decide(Some(&pt(4, "a")), Some(&cur), Some(&h("a"))), Decision::Download(5));
     }
 
     #[test]

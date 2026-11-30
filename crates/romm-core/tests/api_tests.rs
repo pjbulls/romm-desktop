@@ -140,6 +140,22 @@ async fn roms_query_and_paging() {
 }
 
 #[tokio::test]
+async fn all_roms_stops_at_the_total_instead_of_asking_for_an_empty_page() {
+    // A listing whose size is an exact multiple of the page size ends on a full page. The total says so,
+    // as it does for `library`, so there is no request for a page that can only be empty.
+    let server = MockServer::start().await;
+    let all: Vec<Value> = (1..=500).map(rom_json).collect();
+    Mock::given(method("GET"))
+        .and(path("/api/roms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": all, "total": 500, "limit": 500, "offset": 0})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap();
+    assert_eq!(c.all_roms(None, None).await.unwrap().len(), 500);
+}
+
+#[tokio::test]
 async fn search_term_is_sent() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))

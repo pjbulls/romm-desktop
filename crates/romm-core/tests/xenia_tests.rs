@@ -96,18 +96,6 @@ fn stored_json(id: i64, name: &str, hash: &str) -> Value {
     json!({"id": id, "rom_id": 7, "file_name": name, "file_size_bytes": 1, "emulator": "xenia", "slot": "autosave", "content_hash": hash, "updated_at": SERVER_TIME})
 }
 
-fn op(action: &str, save_id: Option<i64>, name: &str) -> Value {
-    json!({"action": action, "rom_id": 7, "save_id": save_id, "file_name": name, "slot": "autosave", "emulator": null})
-}
-
-async fn mock_negotiate(server: &MockServer, ops: Vec<Value>) {
-    Mock::given(method("POST"))
-        .and(path("/api/sync/negotiate"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session_id": 42, "operations": ops})))
-        .mount(server)
-        .await;
-}
-
 async fn mock_negotiate_once(server: &MockServer, ops: Vec<Value>) {
     Mock::given(method("POST"))
         .and(path("/api/sync/negotiate"))

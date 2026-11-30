@@ -4,6 +4,10 @@
 
 use std::path::Path;
 
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
 /// RomM's `content_hash` of the PSP unit for `psp_memory_stick`, as returned by argosy-sigil's
 /// `collect` in the Argosy-pinned build (the reference run), recomputed with RomM's own algorithm.
 pub const PSP_HASH: &str = "fa53bdf2019e7a46ab7b2b16b22cf712";
@@ -511,4 +515,28 @@ pub fn xbox360_disc(xex: &[u8]) -> Vec<u8> {
     img[table..table + e.len()].copy_from_slice(&e);
     img[file_sector * SECTOR..].copy_from_slice(xex);
     img
+}
+
+// ---------------------------------------------------------------------------------------------
+// The negotiate answer, as the sync tests (`sync_tests`, `xenia_tests`) word it
+// ---------------------------------------------------------------------------------------------
+
+/// An operation as RomM words it in a negotiate answer, for game `rom_id`.
+pub fn op_for(rom_id: i64, action: &str, save_id: impl Into<Option<i64>>, name: &str) -> Value {
+    let save_id: Option<i64> = save_id.into();
+    json!({"action": action, "rom_id": rom_id, "save_id": save_id, "file_name": name, "slot": "autosave", "emulator": null})
+}
+
+/// `op_for` game 7, which is the game the sync tests are about.
+pub fn op(action: &str, save_id: Option<i64>, name: &str) -> Value {
+    op_for(7, action, save_id, name)
+}
+
+/// Answers every negotiate with `ops`, in a session numbered 42.
+pub async fn mock_negotiate(server: &MockServer, ops: Vec<Value>) {
+    Mock::given(method("POST"))
+        .and(path("/api/sync/negotiate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session_id": 42, "operations": ops})))
+        .mount(server)
+        .await;
 }

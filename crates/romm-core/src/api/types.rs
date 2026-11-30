@@ -208,6 +208,7 @@ pub enum Action {
     Conflict,
     Delete,
     NoOp,
+    /// An action a newer RomM has added. Not to be read as any of the above: see `Syncer::apply`.
     #[serde(other)]
     Unknown,
 }

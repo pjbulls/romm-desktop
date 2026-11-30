@@ -196,6 +196,14 @@ struct Hashed {
     mtime_ns: u128,
 }
 
+/// A state file on this machine, as `sync_one` found it: its name, where it is, and what hashing it showed.
+#[derive(Clone, Copy)]
+struct LocalState<'a> {
+    name: &'a str,
+    path: &'a Path,
+    hashed: &'a Hashed,
+}
+
 /// MD5 of a local file, reusing the baseline's hash when size and mtime are unchanged.
 fn hash_local(path: &Path, base: Option<&StateRecord>) -> Result<Hashed> {
     let meta = std::fs::metadata(path)?;
@@ -331,7 +339,7 @@ async fn sync_one(
                 return Ok(());
             }
             let existing = if p == Plan::Update { server.map(|s| s.id) } else { None };
-            upload(ctx, db, name, path, h, existing, None, report).await?;
+            upload(ctx, db, &LocalState { name, path, hashed: h }, existing, None, report).await?;
         }
         Plan::Download => {
             let s = server.expect("plan implies server");
@@ -351,12 +359,12 @@ async fn sync_one(
                 record(db, &key, s, h);
                 report.unchanged += 1;
             } else {
-                resolve_conflict(ctx, db, name, path, h, s, Some(tmp), report).await?;
+                resolve_conflict(ctx, db, &LocalState { name, path, hashed: h }, s, Some(tmp), report).await?;
             }
         }
         Plan::Conflict => {
             let (path, h, s) = (local.expect("local"), hashed.as_ref().expect("local"), server.expect("server"));
-            resolve_conflict(ctx, db, name, path, h, s, None, report).await?;
+            resolve_conflict(ctx, db, &LocalState { name, path, hashed: h }, s, None, report).await?;
         }
     }
     Ok(())
@@ -383,18 +391,16 @@ fn record(db: &mut State, key: &str, s: &StateInfo, h: &Hashed) {
     );
 }
 
-/// Upload `path`. With `as_name` set the copy is an archive: stored under that name and not baselined.
-#[allow(clippy::too_many_arguments)]
+/// Upload `local`. With `as_name` set the copy is an archive: stored under that name and not baselined.
 async fn upload(
     ctx: &Ctx<'_>,
     db: &mut State,
-    name: &str,
-    path: &Path,
-    h: &Hashed,
+    local: &LocalState<'_>,
     existing_id: Option<i64>,
     as_name: Option<&str>,
     report: &mut StateReport,
 ) -> Result<()> {
+    let LocalState { name, path, hashed: h } = *local;
     if h.size > ctx.opts.max_bytes {
         report.skipped.push(name.to_string());
         return Ok(());
@@ -477,17 +483,15 @@ async fn adopt_server(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn resolve_conflict(
     ctx: &Ctx<'_>,
     db: &mut State,
-    name: &str,
-    path: &Path,
-    h: &Hashed,
+    local: &LocalState<'_>,
     s: &StateInfo,
     downloaded: Option<PathBuf>,
     report: &mut StateReport,
 ) -> Result<()> {
+    let LocalState { name, path, hashed: h } = *local;
     let discard = |t: &Option<PathBuf>| {
         if let Some(t) = t {
             let _ = std::fs::remove_file(t);
@@ -519,11 +523,11 @@ async fn resolve_conflict(
                 report.managed.push(name.to_string());
                 return Ok(());
             }
-            upload(ctx, db, name, path, h, Some(s.id), None, report).await?;
+            upload(ctx, db, local, Some(s.id), None, report).await?;
         }
         ConflictPolicy::KeepBoth => {
             let archive = conflict_name(name);
-            if let Err(e) = upload(ctx, db, name, path, h, None, Some(&archive), report).await {
+            if let Err(e) = upload(ctx, db, local, None, Some(&archive), report).await {
                 discard(&downloaded);
                 return Err(e);
             }

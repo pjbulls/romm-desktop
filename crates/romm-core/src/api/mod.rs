@@ -158,6 +158,45 @@ pub(crate) fn heartbeat_failure_is_transient(e: &Error) -> bool {
     }
 }
 
+/// How many ROMs a request asks for when a whole listing is read page by page.
+const ROM_PAGE: i64 = 500;
+
+/// The query a `GET /api/roms` listing starts from. By name, which RomM breaks ties in by id: stable,
+/// so paging can't skip or repeat rows. The filter and character indexes are never wanted, and
+/// skipping them keeps big libraries fast.
+fn listing_query(limit: i64, offset: i64, with_files: bool) -> Vec<(&'static str, String)> {
+    vec![
+        ("limit", limit.to_string()),
+        ("offset", offset.to_string()),
+        ("order_by", "name".into()),
+        ("with_files", with_files.to_string()),
+        ("with_char_index", "false".into()),
+        ("with_filter_values", "false".into()),
+        ("with_rom_id_index", "false".into()),
+    ]
+}
+
+/// Reads a listing page by page: `fetch(offset)` gets the page that starts at `offset`, and `take(rows,
+/// total)` is handed each page's rows, with the total as soon as any page has said what it is. The last
+/// page is one shorter than `ROM_PAGE`, or the one that brings the rows read up to that total.
+async fn read_pages<F, Fut>(mut fetch: F, mut take: impl FnMut(Vec<Rom>, Option<i64>)) -> Result<()>
+where
+    F: FnMut(i64) -> Fut,
+    Fut: std::future::Future<Output = Result<Page<Rom>>>,
+{
+    let (mut fetched, mut total): (i64, Option<i64>) = (0, None);
+    loop {
+        let page = fetch(fetched).await?;
+        total = total.or(page.total);
+        let got = page.items.len() as i64;
+        fetched += got;
+        take(page.items, total);
+        if got < ROM_PAGE || total.is_some_and(|t| fetched >= t) {
+            return Ok(());
+        }
+    }
+}
+
 impl RommClient {
     pub fn new(base_url: &str, token: Option<String>, accept_invalid_certs: bool) -> Result<Self> {
         let http = reqwest::Client::builder()
@@ -419,16 +458,7 @@ impl RommClient {
         limit: i64,
         offset: i64,
     ) -> Result<Page<Rom>> {
-        let mut q: Vec<(&str, String)> = vec![
-            ("limit", limit.to_string()),
-            ("offset", offset.to_string()),
-            ("order_by", "name".into()),
-            ("with_files", "true".into()),
-            // We don't need the filter/char indexes; skipping them keeps big libraries fast.
-            ("with_char_index", "false".into()),
-            ("with_filter_values", "false".into()),
-            ("with_rom_id_index", "false".into()),
-        ];
+        let mut q = listing_query(limit, offset, true);
         if let Some(id) = platform_id {
             q.push(("platform_ids", id.to_string()));
         }
@@ -448,52 +478,32 @@ impl RommClient {
     /// `total` is known from the first page on. Files are left out: only an install needs
     /// them, and it fetches the ROM itself.
     pub async fn library(&self, progress: &mut (dyn FnMut(usize, Option<i64>) + Send)) -> Result<Vec<Rom>> {
-        const PAGE: i64 = 500;
         let mut out: Vec<Rom> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let (mut fetched, mut total): (i64, Option<i64>) = (0, None);
-        loop {
-            let mut q: Vec<(&str, String)> = vec![
-                ("limit", PAGE.to_string()),
-                ("offset", fetched.to_string()),
-                // Name order with RomM's id tiebreak: stable, so paging can't skip or repeat rows.
-                ("order_by", "name".into()),
-                ("group_by_meta_id", "true".into()),
-                ("with_files", "false".into()),
-                ("with_char_index", "false".into()),
-                ("with_filter_values", "false".into()),
-                ("with_rom_id_index", "false".into()),
-            ];
-            // The count is its own scan; once is enough.
-            if fetched > 0 {
-                q.push(("with_total", "false".into()));
-            }
-            let page: Page<Rom> = self.get_json(&["roms"], &q).await?;
-            total = total.or(page.total);
-            let got = page.items.len() as i64;
-            fetched += got;
-            // A library edited mid-fetch can shift rows between pages; never list a game twice.
-            out.extend(page.items.into_iter().filter(|r| seen.insert(r.id)));
-            progress(out.len(), total);
-            if got < PAGE || total.is_some_and(|t| fetched >= t) {
-                break;
-            }
-        }
+        read_pages(
+            move |offset| async move {
+                let mut q = listing_query(ROM_PAGE, offset, false);
+                q.push(("group_by_meta_id", "true".into()));
+                // The count is its own scan; once is enough.
+                if offset > 0 {
+                    q.push(("with_total", "false".into()));
+                }
+                self.get_json(&["roms"], &q).await
+            },
+            |rows, total| {
+                // A library edited mid-fetch can shift rows between pages; never list a game twice.
+                out.extend(rows.into_iter().filter(|r| seen.insert(r.id)));
+                progress(out.len(), total);
+            },
+        )
+        .await?;
         Ok(out)
     }
 
     /// Pages through the whole result set.
     pub async fn all_roms(&self, platform_id: Option<i64>, search: Option<&str>) -> Result<Vec<Rom>> {
-        const PAGE: i64 = 500;
         let mut out = Vec::new();
-        loop {
-            let page = self.roms(platform_id, search, PAGE, out.len() as i64).await?;
-            let got = page.items.len() as i64;
-            out.extend(page.items);
-            if got < PAGE {
-                break;
-            }
-        }
+        read_pages(move |offset| self.roms(platform_id, search, ROM_PAGE, offset), |rows, _| out.extend(rows)).await?;
         Ok(out)
     }
 

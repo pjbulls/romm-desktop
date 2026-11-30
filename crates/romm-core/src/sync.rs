@@ -445,6 +445,14 @@ pub(crate) struct Cx<'x> {
     pub(crate) session_id: i64,
 }
 
+/// A save as an older romm-desktop uploaded it, as it came down from the server.
+struct LegacyBundle<'a> {
+    save_id: i64,
+    bytes: &'a [u8],
+    /// RomM's hash of `bytes`.
+    hash: &'a str,
+}
+
 /// What putting a server save on disk reported.
 pub(crate) struct Placed {
     /// The name the save is reported under.
@@ -612,7 +620,7 @@ impl<'a> Syncer<'a> {
 
     async fn apply(&mut self, op: &Operation, cx: &Cx<'_>, report: &mut SyncReport) -> Result<()> {
         match op.action {
-            Action::NoOp | Action::Unknown => {
+            Action::NoOp => {
                 report.unchanged += 1;
                 // The server already holds exactly this: remember it, so later changes are measured from here.
                 if let Some(local) = cx.local {
@@ -621,6 +629,12 @@ impl<'a> Syncer<'a> {
                 }
                 Ok(())
             }
+            // A word from a newer RomM. It says nothing about what the server holds, so it is not a `NoOp`:
+            // recording the local save as exchanged would make every later change to it look unchanged.
+            // Nothing is touched, and the save is still seen as changed by the next sync.
+            Action::Unknown => Err(Error::msg(
+                "the server asked for something this version of the app does not know how to do, so the save was left as it was (a newer version of the app may handle it)",
+            )),
             Action::Upload => {
                 let local = cx.local.ok_or_else(|| Error::msg("server asked for an upload but nothing is saved locally"))?;
                 self.upload(cx, local, Some(SLOT.to_string()), local.file_name.clone(), report).await
@@ -694,8 +708,7 @@ impl<'a> Syncer<'a> {
         let bytes = self.client.download_save(save_id, self.device_id, cx.session_id).await?;
         let hash = unit::content_hash(&bytes);
         if let (Kind::Unit(route), true) = (&plan.kind, saves::is_legacy_bundle(&bytes)) {
-            let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
-            self.download_legacy(cx, plan, route, &bytes, &backup, save_id, &hash, report).await?;
+            self.download_legacy(cx, plan, route, LegacyBundle { save_id, bytes: &bytes, hash: &hash }, report).await?;
             return Ok(());
         }
         let placed = self.place(cx, plan, &bytes)?;
@@ -764,19 +777,10 @@ impl<'a> Syncer<'a> {
     /// An older romm-desktop uploaded a zip with a manifest and paths relative to the emulator's data
     /// folder. Put it back, then replace the server's copy with the same save in Argosy's form, so
     /// every client can read it from here on.
-    #[allow(clippy::too_many_arguments)]
-    async fn download_legacy(
-        &mut self,
-        cx: &Cx<'_>,
-        plan: &Plan,
-        route: &unit::Route,
-        bytes: &[u8],
-        backup: &Path,
-        save_id: i64,
-        legacy_hash: &str,
-        report: &mut SyncReport,
-    ) -> Result<()> {
-        saves::unpack_bundle(bytes, &cx.env.data_root, backup)?;
+    async fn download_legacy(&mut self, cx: &Cx<'_>, plan: &Plan, route: &unit::Route, bundle: LegacyBundle<'_>, report: &mut SyncReport) -> Result<()> {
+        let LegacyBundle { save_id, bytes, hash: legacy_hash } = bundle;
+        let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
+        saves::unpack_bundle(bytes, &cx.env.data_root, &backup)?;
         // Converting needs the game's id; without one the files are back in place and the server's
         // copy simply stays as it was.
         let converted = if ensure_identified(route, cx.id, cx.rom).is_ok() { unit::collect(route, cx.id, &plan.content_name, None)? } else { None };

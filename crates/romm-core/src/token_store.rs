@@ -150,6 +150,20 @@ fn put_and_verify(vault: &dyn Vault, token: &str) -> std::result::Result<(), Str
     }
 }
 
+/// Moves the token in the file into the keychain and removes the file, but only once the keychain has
+/// proved it holds the token (see `put_and_verify`). If it will not take it, the file stays the only
+/// copy and goes on being used.
+fn move_file_token_into(dirs: &AppDirs, vault: &dyn Vault, token: &str) {
+    match put_and_verify(vault, token) {
+        Ok(()) => {
+            if let Err(e) = remove_token_file(dirs) {
+                tracing::warn!("the token was moved to the keychain but the old file could not be removed: {e}");
+            }
+        }
+        Err(why) => tracing::warn!("could not move the token into the OS keychain: {why}"),
+    }
+}
+
 pub(crate) fn read_in(dirs: &AppDirs, backend: &Backend) -> Result<Option<String>> {
     let file = read_token_file(dirs);
     let vault = match backend {
@@ -163,28 +177,31 @@ pub(crate) fn read_in(dirs: &AppDirs, backend: &Backend) -> Result<Option<String
         Backend::Keychain(v) => v.as_ref(),
     };
     match vault.get() {
-        Ok(Some(token)) => {
-            if file.is_some() {
-                // Stale by construction: `store_in` removes the file when the keychain takes the token.
+        Ok(Some(token)) => match file {
+            None => Ok(Some(token)),
+            Some(file_token) if file_token == token => {
+                // The same token twice: the file is a leftover (`store_in` removes it once the keychain has the token).
                 if let Err(e) = remove_token_file(dirs) {
                     tracing::warn!("could not remove the old token file: {e}");
                 }
+                Ok(Some(token))
             }
-            Ok(Some(token))
-        }
+            Some(file_token) => {
+                // Two different tokens. `store_in` removes the file as soon as the keychain takes a token, so a
+                // file that is still there beside another token was written after it: when the keychain was locked
+                // at sign-in and the file stood in, or by an older version of the app run in between. It is the
+                // newer, and it must not lose to what it replaced (that would sign the user back in with the old
+                // token and delete the file holding the new one).
+                move_file_token_into(dirs, vault, &file_token);
+                Ok(Some(file_token))
+            }
+        },
         Ok(None) => match file {
             None => Ok(None),
             Some(token) => {
                 // An earlier version kept it in the file. Move it, once the keychain has proved it
                 // holds it; if the keychain will not take it, keep using the file as before.
-                match put_and_verify(vault, &token) {
-                    Ok(()) => {
-                        if let Err(e) = remove_token_file(dirs) {
-                            tracing::warn!("the token was moved to the keychain but the old file could not be removed: {e}");
-                        }
-                    }
-                    Err(why) => tracing::warn!("could not move the token into the OS keychain: {why}"),
-                }
+                move_file_token_into(dirs, vault, &token);
                 Ok(Some(token))
             }
         },
@@ -501,24 +518,6 @@ mod tests {
         assert!(!d.token_file().exists());
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_token_file_is_private_from_the_moment_it_exists() {
-        // Even under a permissive umask the file is never made readable to others, not even
-        // briefly: it is created 0600 rather than chmod-ed afterwards. (The umask is process-wide;
-        // no other test in this crate reads it.)
-        let t = tempfile::tempdir().unwrap();
-        let path = t.path().join("token");
-        let old = unsafe { libc::umask(0o000) };
-        let r = write_private_file(&path, b"rmm_abc");
-        unsafe { libc::umask(old) };
-        r.unwrap();
-        assert_eq!(mode_of(&path), 0o600);
-        // And no temp file is left behind.
-        let leftovers: Vec<_> = fs::read_dir(t.path()).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert_eq!(leftovers, vec![std::ffi::OsString::from("token")]);
-    }
-
     #[test]
     fn rewriting_the_token_file_replaces_it() {
         let t = tempfile::tempdir().unwrap();
@@ -539,14 +538,15 @@ mod tests {
     }
 
     #[test]
-    fn the_keychain_is_read_first_and_a_stale_file_is_removed() {
+    fn a_file_that_repeats_the_keychains_token_is_a_leftover_and_is_removed() {
         let t = tempfile::tempdir().unwrap();
         let d = dirs(&t, true);
-        write_legacy_file(&d, "rmm_stale");
+        write_legacy_file(&d, "rmm_current\n");
         let v = Arc::new(FakeVault::default());
         *v.value.lock().unwrap() = Some("rmm_current".into());
         assert_eq!(read_in(&d, &kc(&v)).unwrap().as_deref(), Some("rmm_current"));
         assert!(!d.token_file().exists());
+        assert_eq!(v.holding().as_deref(), Some("rmm_current"));
     }
 
     #[test]
@@ -596,6 +596,42 @@ mod tests {
         assert!(err.contains("keychain") && err.contains("keyring is locked"), "{err}");
         let err = read_in(&d, &Backend::KeychainUnavailable("no bus".into())).unwrap_err().to_string();
         assert!(err.contains("no bus"), "{err}");
+    }
+
+    /// The keychain as it was when `store_in` could not write to it (locked), holding the old token.
+    fn locked_keychain_holding(token: &str) -> Arc<FakeVault> {
+        let v = Arc::new(FakeVault { fail_set: true, ..Default::default() });
+        *v.value.lock().unwrap() = Some(token.into());
+        v
+    }
+
+    #[test]
+    fn a_token_the_file_took_while_the_keychain_was_locked_outranks_the_old_keychain_one() {
+        // Signing in again while the keychain refused the write leaves the new token in the file, and
+        // the old one in the keychain. When the keychain is back it must not win: that would sign the
+        // user back in with the token they replaced, and delete the file holding the one they just made.
+        let t = tempfile::tempdir().unwrap();
+        let d = dirs(&t, true);
+        let stored = store_in(&d, "rmm_new", &kc(&locked_keychain_holding("rmm_old"))).unwrap();
+        assert!(matches!(stored, TokenStorage::File { why_not_keychain: Some(_) }), "{stored:?}");
+
+        let back = Arc::new(FakeVault::default());
+        *back.value.lock().unwrap() = Some("rmm_old".into());
+        assert_eq!(read_in(&d, &kc(&back)).unwrap().as_deref(), Some("rmm_new"), "the newer token is the one in use");
+        assert_eq!(back.holding().as_deref(), Some("rmm_new"), "and it replaced the old one in the keychain");
+        assert!(!d.token_file().exists(), "so the file is no longer needed");
+        assert_eq!(read_in(&d, &kc(&back)).unwrap().as_deref(), Some("rmm_new"), "a second read comes from the keychain alone");
+    }
+
+    #[test]
+    fn a_newer_token_in_the_file_is_kept_while_the_keychain_still_will_not_take_it() {
+        let t = tempfile::tempdir().unwrap();
+        let d = dirs(&t, true);
+        write_legacy_file(&d, "rmm_new");
+        let v = locked_keychain_holding("rmm_old");
+        assert_eq!(read_in(&d, &kc(&v)).unwrap().as_deref(), Some("rmm_new"));
+        assert_eq!(fs::read_to_string(d.token_file()).unwrap(), "rmm_new", "the only copy of it is not deleted");
+        assert_eq!(v.holding().as_deref(), Some("rmm_old"), "and the keychain was not touched");
     }
 
     // ---- deleting

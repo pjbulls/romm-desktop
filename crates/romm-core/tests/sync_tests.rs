@@ -95,18 +95,6 @@ fn stored_json(id: i64, name: &str, hash: &str) -> Value {
     json!({"id": id, "rom_id": 7, "file_name": name, "file_size_bytes": 1, "emulator": "x", "slot": "autosave", "content_hash": hash, "updated_at": SERVER_TIME})
 }
 
-fn op(action: &str, save_id: Option<i64>, name: &str) -> Value {
-    json!({"action": action, "rom_id": 7, "save_id": save_id, "file_name": name, "slot": "autosave", "emulator": null})
-}
-
-async fn mock_negotiate(server: &MockServer, ops: Vec<Value>) {
-    Mock::given(method("POST"))
-        .and(path("/api/sync/negotiate"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"session_id": 42, "operations": ops})))
-        .mount(server)
-        .await;
-}
-
 /// Mount a negotiate answer for the next request only; later ones fall through to whatever is mounted after.
 async fn mock_negotiate_once(server: &MockServer, ops: Vec<Value>) {
     Mock::given(method("POST"))
@@ -321,6 +309,33 @@ async fn a_save_unchanged_since_the_last_sync_is_reported_with_the_servers_hash_
     assert_eq!(second["saves"][0]["content_hash"], md5.as_str());
     assert_eq!(second["saves"][0]["updated_at"], SERVER_TIME);
     assert_eq!(reqs(&server, "POST", "/api/saves").await.len(), 1, "no second upload");
+}
+
+#[tokio::test]
+async fn an_action_this_version_does_not_know_leaves_the_local_save_unsynced() {
+    // A newer RomM may word an operation this client has never heard of. That is not "the server
+    // already holds exactly this": recording the local save as exchanged would make every later
+    // change to it look unchanged, and it would never go up.
+    let server = MockServer::start().await;
+    mock_negotiate(&server, vec![op("reconcile", Some(11), "Zelda.srm")]).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    std::fs::create_dir_all(t.path().join("ra/saves")).unwrap();
+    std::fs::write(t.path().join("ra/saves/Zelda.srm"), b"LOCAL").unwrap();
+    let c = client(&server);
+    let mut st = State::default();
+    let game = rom("Zelda", "snes");
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&game, &env, None).await.unwrap();
+
+    assert_eq!(rep.unchanged, 0, "an operation nobody understood is not an unchanged save: {rep:?}");
+    assert_eq!(rep.failed.len(), 1, "it is said, not swallowed: {rep:?}");
+    assert!(rep.failed[0].contains("Zelda.srm"), "{:?}", rep.failed);
+    let view = saves_overview(&env, &game, &st).unwrap();
+    assert_eq!(view[0].status, SaveStatus::NeverSynced, "the save was not recorded as exchanged");
+    let done: Value = reqs(&server, "POST", "/api/sync/sessions/42/complete").await[0].body_json().unwrap();
+    assert_eq!((done["operations_completed"].as_i64(), done["operations_failed"].as_i64()), (Some(0), Some(1)));
 }
 
 #[tokio::test]
@@ -2415,6 +2430,29 @@ async fn a_save_already_equal_to_the_current_is_adopted_without_a_transfer() {
     assert_eq!(query(&reqs(&server, "GET", "/api/snapshots/6").await[0])["hold"], "true");
 }
 
+#[tokio::test]
+async fn a_save_that_already_is_the_current_is_no_conflict_even_if_the_device_held_an_older_snapshot() {
+    // Held 5 (`OLD`), the channel is at 6, and the save on disk already is 6's. Asking what to do
+    // about a "conflict" between two identical saves is the bug: under `Ask` it would be left pending.
+    let server = snapshot_server().await;
+    mock_rom_7(&server).await;
+    let same = saves::md5_bytes(b"SAME");
+    mock_channels(&server, vec![channel_json(Some(snap_json(6, &same, false)), false)]).await;
+    mock_get_snapshot(&server, snap_json(6, &same, false)).await;
+    let t = tempfile::tempdir().unwrap();
+    let (env, file) = snes_game(t.path(), b"SAME");
+
+    let mut st = State::default();
+    holding(&mut st, 5, &saves::md5_bytes(b"OLD"));
+    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
+    assert!(rep.is_clean() && rep.conflicts.is_empty() && rep.uploaded.is_empty() && rep.downloaded.is_empty(), "{rep:?}");
+    assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty(), "nothing is pushed over an identical save");
+    assert!(reqs(&server, "GET", "/api/saves/56/content").await.is_empty(), "and nothing is downloaded");
+    assert_eq!(std::fs::read(&file).unwrap(), b"SAME");
+    assert_eq!(st.channels[&channel_key(7)].held_snapshot_id, Some(6), "the device now holds the current");
+    assert_eq!(query(&reqs(&server, "GET", "/api/snapshots/6").await[0])["hold"], "true");
+}
+
 // -- both sides changed: the four policies ----------------------------------------------------
 
 /// This device holds snapshot 5 (`OLD`) and changed the save to `MINE`; the channel's current is 6 (`THEIRS`).
@@ -3294,11 +3332,6 @@ async fn a_refused_complete_with_no_play_time_in_it_is_not_blamed_on_the_scope()
 // A server that ignores `rom_ids` (RomM 4.9 to 5.2) answers a one-game negotiate with operations for the
 // user's other games too: everything it holds that this device hasn't synced
 // ============================================================================================
-
-/// An operation as the server words it for one game, `rom_id` and all (`op` is always for game 7).
-fn op_for(rom_id: i64, action: &str, save_id: i64, name: &str) -> Value {
-    json!({"action": action, "rom_id": rom_id, "save_id": save_id, "file_name": name, "slot": "autosave", "emulator": null})
-}
 
 #[tokio::test]
 async fn other_game_op_is_not_placed_as_this_games_save() {
