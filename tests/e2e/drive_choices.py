@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 import os, sys, time, tomllib, traceback
 sys.stdout.reconfigure(line_buffering=True)
+from harness import check, finish
 from wd import WD
 
 BIN, OUT = sys.argv[1], sys.argv[2]
 CONFIG = os.environ["ROMM_DESKTOP_HOME"] + "/config/config.toml"
-results = []
-
-def check(name, ok, detail=""):
-    results.append((name, bool(ok), detail))
-    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"   [{detail}]" if detail and not ok else ""), flush=True)
-    return ok
 
 def shot(n): d.screenshot(f"{OUT}/{n}.png")
 def type_into(css, text):
@@ -137,6 +132,4 @@ except Exception as e:
 finally:
     d.quit()
 
-failed = [r for r in results if not r[1]]
-print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
-sys.exit(1 if failed else 0)
+finish()

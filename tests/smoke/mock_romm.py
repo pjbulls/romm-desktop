@@ -1,24 +1,13 @@
-import json, re, sys, hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+"""The fake RomM the CLI smoke scripts run against: one game (GameCube by default, a PSP one with
+`SMOKE_GAME=psp`) and a PlayStation platform with a BIOS. The protocol is `tests/fake_romm.py`."""
+import hashlib, os, struct, sys
 
-def romm_hash(blob):
-    import io, zipfile
-    try:
-        z = zipfile.ZipFile(io.BytesIO(blob))
-    except zipfile.BadZipFile:
-        return hashlib.md5(blob).hexdigest()
-    lines = [f"{n}:{hashlib.md5(z.read(n)).hexdigest()}" for n in sorted(z.namelist()) if not n.endswith('/')]
-    return hashlib.md5("\n".join(lines).encode()).hexdigest()
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from fake_romm import FakeRomm, serve
 
-STATES = {}
-BASE = {}
-SAVES = {}
-NEXT = [100]
-LOG = open('/tmp/smoke/server.log', 'w')
-SCOPES = ["me.read","platforms.read","roms.read","firmware.read","assets.read","assets.write","devices.read","devices.write"]
+PORT, LOG = 18765, "/tmp/smoke/server.log"
 BIOS = b"FAKE-PS1-BIOS"
-import os, struct
+
 
 def iso9660(files):
     S = 2048
@@ -59,109 +48,21 @@ if GAME == "psp":
            "platform_id": 3, "platform_slug": "psp", "platform_fs_slug": "psp", "has_multiple_files": False, "files": []}
     PLATS.append({"id": 3, "slug": "psp", "fs_slug": "psp", "name": "PSP", "rom_count": 1, "firmware": []})
 
-def multipart_file(body, ctype, field='saveFile'):
-    boundary = re.search(r'boundary=(.+)', ctype).group(1).encode()
-    for part in body.split(b'--' + boundary):
-        if (b'name="' + field.encode() + b'"') in part:
-            head, _, data = part.partition(b'\r\n\r\n')
-            return re.search(rb'filename="([^"]*)"', head).group(1).decode(), data.rsplit(b'\r\n', 1)[0]
-    return None, None
 
-class H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def send(self, code, obj=None, raw=None):
-        body = raw if raw is not None else json.dumps(obj if obj is not None else {}).encode()
-        self.send_response(code); self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-    def authed(self):
-        if self.headers.get('Authorization') != 'Bearer rmm_smoketoken':
-            self.send(401, {"detail": "Not authenticated"}); return False
-        return True
-    def body(self):
-        n = int(self.headers.get('Content-Length') or 0); return self.rfile.read(n)
-    def do_GET(self):
-        u = urlparse(self.path); p = u.path
-        LOG.write(f"GET {self.path}\n"); LOG.flush()
-        if not self.authed(): return
-        if p == '/api/platforms': return self.send(200, PLATS)
-        if p == '/api/roms': return self.send(200, {"items": [ROM], "total": 1, "limit": 50, "offset": 0})
-        if p == '/api/roms/7': return self.send(200, ROM)
-        if p == '/api/roms/7/content/' + ROM["fs_name"].replace(" ", "%20") or p == '/api/roms/7/content/' + ROM["fs_name"]: return self.send(200, raw=ROM_BYTES)
-        if p == '/api/firmware/9/content/scph5501.bin': return self.send(200, raw=BIOS)
-        if p == '/api/states':
-            return self.send(200, [dict(id=i, rom_id=v['rom_id'], file_name=v['name'], file_size_bytes=len(v['data']), emulator=v['emulator'], updated_at=v['updated'], missing_from_fs=False) for i, v in STATES.items()])
-        m = re.match(r'/api/states/(\d+)/content', p)
-        if m: return self.send(200, raw=STATES[int(m.group(1))]['data'])
-        m = re.match(r'/api/saves/(\d+)/content', p)
-        if m:
-            sv = SAVES[int(m.group(1))]; q = {k: v[0] for k, v in parse_qs(u.query).items()}
-            if q.get('device_id'): BASE[(q['device_id'], sv['rom_id'], sv['emulator'])] = sv['hash']
-            return self.send(200, raw=sv['data'])
-        self.send(404, {"detail": "nope"})
-    def do_PUT(self):
-        u = urlparse(self.path); p = u.path; data = self.body()
-        m = re.match(r'/api/states/(\d+)$', p)
-        if not self.authed(): return
-        if m:
-            i = int(m.group(1)); name, blob = multipart_file(data, self.headers['Content-Type'], 'stateFile')
-            v = STATES[i]; v['data'] = blob; v['updated'] = f"T{len(blob)}-{hashlib.md5(blob).hexdigest()[:6]}"
-            LOG.write(f"  STATE-UPLOAD {v['name']} emu={v['emulator']} (update via PUT) {blob!r}\n")
-            return self.send(200, dict(id=i, rom_id=v['rom_id'], file_name=v['name'], file_size_bytes=len(blob), emulator=v['emulator'], updated_at=v['updated']))
-        self.send(404, {"detail": "nope"})
-    def do_POST(self):
-        u = urlparse(self.path); p = u.path; q = {k: v[0] for k, v in parse_qs(u.query).items()}
-        data = self.body()
-        LOG.write(f"POST {self.path}\n"); LOG.flush()
-        if p == '/api/client-tokens/exchange':
-            code = json.loads(data)['code']
-            if code != '12345678': return self.send(404, {"detail": "Invalid or expired code"})
-            return self.send(200, {"id": 1, "raw_token": "rmm_smoketoken", "scopes": SCOPES, "device_id": None})
-        if not self.authed(): return
-        if p == '/api/devices':
-            reg = json.loads(data); LOG.write(f"  DEVICE {reg}\n")
-            return self.send(201, {"device_id": "dev-" + hashlib.md5(reg['name'].encode()).hexdigest()[:6], "name": reg['name']})
-        if p == '/api/sync/negotiate':
-            req = json.loads(data); ops = []; dev = req['device_id']
-            mine = {(x['rom_id'], x['emulator'], x['slot']): x for x in req['saves']}
-            for rid in req['rom_ids']:
-                latest = {}
-                for i, sv in sorted(SAVES.items()):
-                    if sv['rom_id'] == rid and sv['slot'] == 'autosave' and sv['emulator'] in (req.get('emulators') or [sv['emulator']]):
-                        latest[sv['emulator']] = (i, sv)
-                for emu, (i, sv) in latest.items():
-                    loc = mine.pop((rid, emu, 'autosave'), None)
-                    base = dict(rom_id=rid, save_id=i, file_name=sv['name'], slot='autosave', emulator=emu)
-                    b = BASE.get((dev, rid, emu))
-                    if loc is None: ops.append({**base, "action": "download"})
-                    elif loc['content_hash'] == sv['hash']: ops.append({**base, "action": "no_op"})
-                    elif b == sv['hash']: ops.append({**base, "action": "upload", "save_id": None})
-                    elif loc['content_hash'] == b: ops.append({**base, "action": "download"})
-                    else: ops.append({**base, "action": "conflict"})
-            for (rid, emu, slot), x in mine.items():
-                ops.append({"action": "upload", "rom_id": rid, "save_id": None, "file_name": x['file_name'], "slot": slot, "emulator": emu})
-            LOG.write(f"  NEGOTIATE -> {[o['action'] for o in ops]}\n")
-            return self.send(200, {"session_id": 5, "operations": ops})
-        if p == '/api/states':
-            name, blob = multipart_file(data, self.headers['Content-Type'], 'stateFile')
-            ex = [i for i, v in STATES.items() if v['name'] == name and v['rom_id'] == int(q['rom_id'])]
-            i = ex[0] if ex else NEXT[0] + 1
-            if not ex: NEXT[0] += 1
-            STATES[i] = dict(rom_id=int(q['rom_id']), emulator=q.get('emulator'), name=name, data=blob, updated=f"T{len(blob)}-{hashlib.md5(blob).hexdigest()[:6]}")
-            LOG.write(f"  STATE-UPLOAD {name} emu={q.get('emulator')} {'(update)' if ex else '(new)'} {blob!r}\n")
-            return self.send(201, dict(id=i, rom_id=int(q['rom_id']), file_name=name, file_size_bytes=len(blob), emulator=q.get('emulator'), updated_at=STATES[i]['updated']))
-        if p == '/api/saves':
-            name, blob = multipart_file(data, self.headers['Content-Type'])
-            NEXT[0] += 1
-            SAVES[NEXT[0]] = dict(rom_id=int(q['rom_id']), emulator=q.get('emulator'), slot=q.get('slot'), name=name, data=blob, hash=romm_hash(blob))
-            assert q.get('content_hash') in (None, SAVES[NEXT[0]]['hash']), "content_hash mismatch"
-            if q.get('device_id') and q.get('slot'): BASE[(q['device_id'], int(q['rom_id']), q.get('emulator'))] = SAVES[NEXT[0]]['hash']
-            import io, zipfile
-            try: ents = sorted(n for n in zipfile.ZipFile(io.BytesIO(blob)).namelist() if not n.endswith('/'))
-            except zipfile.BadZipFile: ents = None
-            LOG.write(f"  UPLOAD slot={q.get('slot')} emu={q.get('emulator')} name={name} bytes={len(blob)} hash={SAVES[NEXT[0]]['hash']} entries={ents}\n")
-            return self.send(201, {"id": NEXT[0], "rom_id": int(q['rom_id']), "file_name": name})
-        m = re.match(r'/api/sync/sessions/(\d+)/complete', p)
-        if m:
-            LOG.write(f"  COMPLETE {data.decode()}\n"); return self.send(200, {})
-        self.send(404, {"detail": "nope"})
+class Smoke(FakeRomm):
+    token = "rmm_smoketoken"
+    firmware = {9: ("scph5501.bin", BIOS)}
+    check_content_hash = True  # the CLI's own hash of what it uploads must be the one RomM computes
 
-ThreadingHTTPServer(('127.0.0.1', 18765), H).serve_forever()
+    def get_extra(self, path, query):
+        if path == "/api/platforms":
+            return self.send(200, PLATS)
+        if path == "/api/roms":
+            return self.send(200, {"items": [ROM], "total": 1, "limit": 50, "offset": 0})
+        if path == "/api/roms/7":
+            return self.send(200, ROM)
+        if path == "/api/roms/7/content/" + ROM["fs_name"]:
+            return self.send(200, raw=ROM_BYTES)
+
+
+serve(Smoke, PORT, LOG)

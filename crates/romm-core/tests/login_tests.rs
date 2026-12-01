@@ -2,7 +2,7 @@
 //! its token needs.
 
 use romm_core::api::{RommClient, CLIENT_SLUG, REQUIRED_SCOPES};
-use romm_core::config::{default_device_name, register_device};
+use romm_core::config::{default_device_name, register_device, AppDirs, Config};
 use romm_core::login::{connect, Connected, Credentials};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path};
@@ -174,4 +174,54 @@ fn the_scope_warning_and_the_transport_warning_are_both_given_scope_first() {
     let w = connected_to("http://romm.example.com", vec!["assets.write"]).warnings();
     assert_eq!(w.len(), 2);
     assert!(w[0].contains("missing scopes") && w[1].contains("plain http"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// `Config::ensure_device_id`: what the CLI and the app both do before a sync.
+// ---------------------------------------------------------------------------------------------
+
+fn dirs(root: &std::path::Path) -> AppDirs {
+    AppDirs { config_dir: root.join("config"), data_dir: root.join("data"), keychain: false }
+}
+
+#[tokio::test]
+async fn a_device_is_registered_once_under_its_name_and_remembered_across_restarts() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/api/devices"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"device_id": "dev-123", "name": "Steam Deck"}))).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.device_name = Some("Steam Deck".into());
+
+    let first = cfg.ensure_device_id(&dirs(t.path()), &client(&server)).await.unwrap();
+    let second = cfg.ensure_device_id(&dirs(t.path()), &client(&server)).await.unwrap();
+
+    assert_eq!((first.as_str(), second.as_str()), ("dev-123", "dev-123"));
+    assert_eq!(registered_body(&server).await["name"], "Steam Deck", "one request, under the chosen name");
+    assert_eq!(Config::load(&dirs(t.path())).unwrap().device_id.as_deref(), Some("dev-123"), "a restart finds it saved");
+}
+
+#[tokio::test]
+async fn a_device_that_already_has_an_id_is_not_registered_again() {
+    let server = MockServer::start().await; // nothing mounted: any request would be a 404
+    let t = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+    cfg.device_id = Some("dev-known".into());
+
+    assert_eq!(cfg.ensure_device_id(&dirs(t.path()), &client(&server)).await.unwrap(), "dev-known");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_registration_the_server_refuses_keeps_nothing_and_says_what_to_check() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/api/devices")).respond_with(ResponseTemplate::new(403)).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let mut cfg = Config::default();
+
+    let err = cfg.ensure_device_id(&dirs(t.path()), &client(&server)).await.unwrap_err().to_string();
+
+    assert!(err.contains("devices.write"), "{err}");
+    assert_eq!(cfg.device_id, None);
+    assert!(!dirs(t.path()).config_file().exists(), "nothing was saved");
 }

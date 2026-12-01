@@ -491,7 +491,7 @@ async fn states_that_cannot_be_synced_do_not_discard_the_saves_result() {
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_state_the_server_no_longer_has_is_forgotten_not_re_uploaded_and_not_deleted() {
+async fn a_state_the_server_no_longer_has_is_left_alone_not_re_uploaded_and_not_deleted() {
     let server = MockServer::start().await;
     mock_list(&server, vec![]).await;
     let t = tempfile::tempdir().unwrap();
@@ -502,10 +502,31 @@ async fn a_state_the_server_no_longer_has_is_forgotten_not_re_uploaded_and_not_d
 
     let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
 
-    assert!(db.states.is_empty(), "the stale baseline is dropped");
+    assert!(db.states.contains_key(&state_key(7, "retroarch", "Zelda.state1")), "the baseline stays, so that the next sync decides the same");
     assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state1")).unwrap(), b"v1", "the local state is left alone");
     assert!(rep.uploaded.is_empty() && rep.downloaded.is_empty() && rep.failed.is_empty(), "{rep:?}");
     assert!(reqs(&server, "POST", "/api/states").await.is_empty() && reqs(&server, "PUT", "/api/states/*").await.is_empty(), "and not put back");
+}
+
+#[tokio::test]
+async fn a_state_the_server_no_longer_has_stays_gone_on_every_sync_after_it_was_forgotten() {
+    // The sync that forgets a state is only the first of many. The ones after it see the same untouched
+    // local file and the same empty server list, and have to come to the same decision: a state somebody
+    // deleted on the server must not come back one sync later.
+    let server = MockServer::start().await;
+    mock_list(&server, vec![]).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"v1");
+    let mut db = State::default();
+    baseline(&mut db, "Zelda.state1", b"v1", "T1", 2, 5);
+
+    for round in 1..=3 {
+        let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+        assert!(rep.uploaded.is_empty() && rep.downloaded.is_empty() && rep.failed.is_empty(), "round {round}: {rep:?}");
+        assert!(reqs(&server, "POST", "/api/states").await.is_empty(), "round {round}: the state was put back on the server");
+    }
+    assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state1")).unwrap(), b"v1", "the local state is left alone");
 }
 
 #[tokio::test]

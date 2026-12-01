@@ -1,16 +1,11 @@
 #!/usr/bin/env python3
 import os, sys, time, traceback
 sys.stdout.reconfigure(line_buffering=True)
+from harness import check, finish
 from wd import WD
 
 BIN, OUT = sys.argv[1], sys.argv[2]
 HOME = os.environ["HOME"]
-results = []
-
-def check(name, ok, detail=""):
-    results.append((name, bool(ok), detail))
-    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"   [{detail}]" if detail and not ok else ""), flush=True)
-    return ok
 
 def count(css): return len(d.find_all(css))
 def shot(n): d.screenshot(f"{OUT}/{n}.png")
@@ -162,6 +157,4 @@ finally:
     try: d.quit()
     except Exception: pass
 
-failed = [r for r in results if not r[1]]
-print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
-sys.exit(1 if failed else 0)
+finish()

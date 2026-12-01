@@ -6,14 +6,13 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use romm_core::api::RommClient;
-use romm_core::config::{delete_token, register_device, store_token, AppDirs, Config};
-use romm_core::detect::Installed;
+use romm_core::config::{delete_token, store_token, AppDirs, Config};
 use romm_core::login::{self, Credentials};
 use romm_core::report::TransferReport;
 use romm_core::resolve::{Resolver, Unsyncable};
 use romm_core::session::SyncCtx;
 use romm_core::state::State;
-use romm_core::sync::{ConflictPolicy, EmuEnv};
+use romm_core::sync::ConflictPolicy;
 use romm_core::states::{self, StateOptions, StateStatus};
 use romm_core::{library, platforms, profiles, session, unit, xbox};
 
@@ -153,7 +152,7 @@ struct App {
 
 impl App {
     fn load() -> Result<App> {
-        let dirs = AppDirs::discover();
+        let dirs = AppDirs::discover()?;
         let cfg = Config::load(&dirs)?;
         Ok(App { dirs, cfg })
     }
@@ -162,32 +161,12 @@ impl App {
         self.cfg.client(&self.dirs).map_err(|e| anyhow!("{e}; run `romm login --server <url> --code <code>`"))
     }
 
-    async fn device_id(&mut self, client: &RommClient) -> Result<String> {
-        if let Some(id) = &self.cfg.device_id {
-            return Ok(id.clone());
-        }
-        let id = register_device(client, self.cfg.device_name.as_deref()).await?;
-        self.cfg.device_id = Some(id.clone());
-        self.cfg.save(&self.dirs)?;
-        Ok(id)
-    }
-
     fn state(&self) -> Result<State> {
         Ok(State::load(&self.dirs.state_file())?)
     }
 
     fn resolver(&self) -> Resolver<'_> {
         Resolver::new(&self.cfg)
-    }
-
-    fn emu_env(&self, emu_id: &str) -> Result<(EmuEnv, Installed)> {
-        Ok(self.resolver().emu_env(emu_id)?)
-    }
-
-    /// The environment for the emulator that plays `slug`, with the RetroArch core filled in: what a
-    /// game's save is depends on it.
-    fn env_for_platform(&self, slug: &str) -> Result<(EmuEnv, Installed)> {
-        Ok(self.resolver().env_for_platform(slug)?)
     }
 
     fn state_opts(&self, skip: bool) -> Option<StateOptions> {
@@ -334,7 +313,7 @@ async fn main() -> Result<()> {
             for w in connected.warnings().into_iter().chain(stored.warning(&app.dirs)) {
                 eprintln!("warning: {w}");
             }
-            let id = app.device_id(client).await?;
+            let id = app.cfg.ensure_device_id(&app.dirs, client).await?;
             println!("Connected to {} (device {id})", client.base_url());
         }
 
@@ -411,7 +390,7 @@ async fn main() -> Result<()> {
 
         Cmd::Emulators => {
             for p in profiles::builtin() {
-                match app.emu_env(&p.id) {
+                match app.resolver().emu_env(&p.id) {
                     Ok((env, inst)) => {
                         println!("✓ {:<12} {}\n    data: {}", p.name, inst.describe(), env.data_root.display());
                         if let Some(l) = &env.retroarch {
@@ -437,7 +416,7 @@ async fn main() -> Result<()> {
 
         Cmd::Play { rom_id, on_conflict, no_states } => {
             let c = app.client()?;
-            let device = app.device_id(&c).await?;
+            let device = app.cfg.ensure_device_id(&app.dirs, &c).await?;
             let mut state = app.state()?;
             let rom = state
                 .roms
@@ -484,7 +463,7 @@ async fn main() -> Result<()> {
 
         Cmd::Sync { rom_id, on_conflict, no_states } => {
             let c = app.client()?;
-            let device = app.device_id(&c).await?;
+            let device = app.cfg.ensure_device_id(&app.dirs, &c).await?;
             let mut state = app.state()?;
             let roms: Vec<_> = state.roms.values().filter(|r| rom_id.is_none_or(|id| id == r.rom_id)).cloned().collect();
             if roms.is_empty() {
@@ -537,7 +516,7 @@ async fn main() -> Result<()> {
             let c = app.client()?;
             let state = app.state()?;
             let rom = state.roms.get(&rom_id).cloned().ok_or_else(|| anyhow!("game {rom_id} isn't installed"))?;
-            let (env, _) = app.env_for_platform(&rom.platform_slug)?;
+            let (env, _) = app.resolver().env_for_platform(&rom.platform_slug)?;
             let (views, unreachable) = states::overview_or_local(Some(&c), &state, &rom, &env).await?;
             if let Some(why) = unreachable {
                 println!("(server unreachable: {why}; showing local files only)");

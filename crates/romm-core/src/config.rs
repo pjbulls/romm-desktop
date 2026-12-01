@@ -161,14 +161,25 @@ impl AppDirs {
     /// included: it is kept in a file there rather than in the OS keychain. Elsewhere the token goes
     /// in the keychain unless `ROMM_DESKTOP_KEYCHAIN` is `off` (also `0`, `false`, `no`), for a
     /// machine that has none and would rather not be told so at every sign-in.
-    pub fn discover() -> AppDirs {
-        if let Some(h) = std::env::var_os("ROMM_DESKTOP_HOME").filter(|v| !v.is_empty()) {
+    ///
+    /// Fails when the machine has no home directory to put them in (a service account, a bare container)
+    /// and `ROMM_DESKTOP_HOME` is not set, which is for the caller to report, not to crash on.
+    pub fn discover() -> Result<AppDirs> {
+        let project = directories::ProjectDirs::from("app", "romm", "romm-desktop").map(|pd| (pd.config_dir().to_path_buf(), pd.data_dir().to_path_buf()));
+        AppDirs::resolve(std::env::var_os("ROMM_DESKTOP_HOME"), project, keychain_wanted())
+    }
+
+    /// `discover` with what it reads from the machine passed in: the portable folder if one was asked for,
+    /// the OS's (config, data) folders if it has any, whether the keychain is wanted.
+    fn resolve(portable: Option<std::ffi::OsString>, project: Option<(PathBuf, PathBuf)>, keychain: bool) -> Result<AppDirs> {
+        if let Some(h) = portable.filter(|v| !v.is_empty()) {
             let h = PathBuf::from(h);
-            return AppDirs { config_dir: h.join("config"), data_dir: h.join("data"), keychain: false };
+            return Ok(AppDirs { config_dir: h.join("config"), data_dir: h.join("data"), keychain: false });
         }
-        let pd = directories::ProjectDirs::from("app", "romm", "romm-desktop")
-            .expect("could not determine a home directory");
-        AppDirs { config_dir: pd.config_dir().to_path_buf(), data_dir: pd.data_dir().to_path_buf(), keychain: keychain_wanted() }
+        let (config_dir, data_dir) = project.ok_or_else(|| {
+            Error::msg("could not find a home directory to keep settings in; set ROMM_DESKTOP_HOME to a folder to use instead")
+        })?;
+        Ok(AppDirs { config_dir, data_dir, keychain })
     }
 
     pub fn config_file(&self) -> PathBuf {
@@ -196,6 +207,19 @@ impl AppDirs {
 }
 
 impl Config {
+    /// The id this device has on the server, registering it first when it has none; what is registered is
+    /// kept in `self` and saved. The server answers one host and platform with one device, so registering
+    /// twice would be harmless, but a caller that holds `self` exclusively while it runs makes it happen once.
+    pub async fn ensure_device_id(&mut self, dirs: &AppDirs, client: &RommClient) -> Result<String> {
+        if let Some(id) = &self.device_id {
+            return Ok(id.clone());
+        }
+        let id = register_device(client, self.device_name.as_deref()).await?;
+        self.device_id = Some(id.clone());
+        self.save(dirs)?;
+        Ok(id)
+    }
+
     pub fn load(dirs: &AppDirs) -> Result<Config> {
         let mut cfg = match std::fs::read_to_string(dirs.config_file()) {
             Ok(s) => toml::from_str::<Config>(&s)?,
@@ -251,6 +275,28 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_with_no_home_directory_is_an_error_that_names_the_way_out_not_a_panic() {
+        let err = AppDirs::resolve(None, None, true).unwrap_err().to_string();
+        assert!(err.contains("home directory") && err.contains("ROMM_DESKTOP_HOME"), "{err}");
+        // An empty variable is the same as none.
+        assert!(AppDirs::resolve(Some("".into()), None, true).is_err());
+    }
+
+    #[test]
+    fn the_portable_folder_needs_no_home_directory_and_keeps_the_token_in_a_file() {
+        let d = AppDirs::resolve(Some("/portable".into()), None, true).unwrap();
+        assert_eq!((d.config_dir, d.data_dir, d.keychain), (PathBuf::from("/portable/config"), PathBuf::from("/portable/data"), false));
+    }
+
+    #[test]
+    fn the_os_folders_are_used_when_there_is_no_portable_folder() {
+        let os = Some((PathBuf::from("/cfg"), PathBuf::from("/data")));
+        let d = AppDirs::resolve(None, os.clone(), true).unwrap();
+        assert_eq!((d.config_dir, d.data_dir, d.keychain), (PathBuf::from("/cfg"), PathBuf::from("/data"), true));
+        assert!(!AppDirs::resolve(None, os, false).unwrap().keychain, "the keychain can still be switched off");
+    }
 
     #[test]
     fn an_emulator_path_is_kept_only_for_a_known_emulator_and_a_real_file() {

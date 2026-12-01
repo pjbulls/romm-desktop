@@ -1,17 +1,12 @@
 #!/usr/bin/env python3
 import os, sys, time, traceback
 sys.stdout.reconfigure(line_buffering=True)
+from harness import check, finish
 from wd import WD
 
 BIN, OUT = sys.argv[1], sys.argv[2]
 HOME = os.environ["HOME"]
-results = []
 BTN = dict(accept=0, back=1, x=2, y=3, lb=4, rb=5, lt=6, rt=7, select=8, start=9, up=12, down=13, left=14, right=15)
-
-def check(name, ok, detail=""):
-    results.append((name, bool(ok), detail))
-    print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f"   [{detail}]" if detail and not ok else ""), flush=True)
-    return ok
 
 d = WD()
 def js(s, *a): return d.js(s, *a)
@@ -287,6 +282,4 @@ except Exception as e:
 finally:
     d.quit()
 
-failed = [r for r in results if not r[1]]
-print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
-sys.exit(1 if failed else 0)
+finish()

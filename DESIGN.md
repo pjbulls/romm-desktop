@@ -25,6 +25,7 @@ crates/romm-cli    `romm` command (same core)
 app/               Tauri 2 desktop app: React + TypeScript UI (app/src), Rust backend (app/src-tauri)
 tests/smoke        scripted CLI runs against a fake server (two "devices")
 tests/e2e          drives the real app through WebDriver under Xvfb (mouse/keyboard run + a simulated-controller run)
+tests/fake_romm.py the fake RomM both of those run against (protocol and log format); each adds its own library
 ```
 
 ## Build
@@ -163,7 +164,7 @@ How it reads the data: the achievement list comes from `GET /api/roms/{id}` (`me
 
 The API token can read the whole library and overwrite saves, so on a normal install it is stored in the operating system's keychain (`crates/romm-core/src/token_store.rs`), protected by the user's login rather than by a file's permissions: the Credential Manager on Windows (local to the machine, not roaming), the Secret Service over D-Bus on Linux.
 
-- **Portable mode** (`ROMM_DESKTOP_HOME`) and `ROMM_DESKTOP_KEYCHAIN=off` keep a `token` file in the config folder instead, created 0600. Portable mode means everything under one folder, so it deliberately does not use the keychain; the test and smoke harnesses rely on this too.
+- **Portable mode** (`ROMM_DESKTOP_HOME`) and `ROMM_DESKTOP_KEYCHAIN=off` keep a `token` file in the config folder instead, created 0600. A machine with no home directory (a service account, a bare container) has to set `ROMM_DESKTOP_HOME`; without it the CLI prints that and exits, and the app stops at start-up with the same message (as it does for any other start-up error). Portable mode means everything under one folder, so it deliberately does not use the keychain; the test and smoke harnesses rely on this too.
 - **No keychain reachable** (headless box, no Secret Service running, a keyring that is locked and cannot be unlocked): signing in does not fail. The token goes to the same 0600 file and the user is told, at login, where it went and that it is not encrypted. A fallback is never silent.
 - **Writes are read back.** A token is written to the keychain and read back before anything else is removed or reported, because some stores accept a write they then do not keep.
 - **Upgrading.** A token file from an earlier version is moved into the keychain the first time it is read (and deleted only once the keychain has been read back with the same value), so nobody is signed out. If the keychain will not take it, the file stays and keeps working. The old plaintext may still exist in backups, snapshots or on an SSD's spare blocks: anyone who needs to be sure it is dead should revoke the token in RomM (Profile, Client API Tokens) and sign in again.

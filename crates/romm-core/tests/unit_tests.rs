@@ -395,6 +395,75 @@ fn dreamcast_saves_on_a_shared_vmu_belong_to_no_game_until_claimed() {
     assert_eq!(later.unowned, ["OTHER_SAV"]);
 }
 
+// ---------------------------------------------------------------------------------------------
+// When the saves were last written. The value goes to RomM as the save's `updated_at` and is shown in
+// the app, so it has to be the files' time: "now" would make every Dreamcast and GameCube save look
+// as if it had just been played.
+// ---------------------------------------------------------------------------------------------
+
+fn at(secs: u64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
+}
+
+fn set_mtime(path: &std::path::Path, secs: u64) {
+    std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(at(secs)).unwrap();
+}
+
+/// Far enough in the past that nothing taking "now" could be mistaken for it.
+const LONG_AGO: u64 = 1_000_000_000;
+
+#[test]
+fn the_time_of_a_game_with_its_own_files_is_the_newest_of_those_and_not_another_games() {
+    let t = tempfile::tempdir().unwrap();
+    psp_memory_stick(t.path());
+    let sd = t.path().join("PSP/SAVEDATA");
+    for f in ["ULUS10064DATA00/PARAM.SFO", "ULUS10064DATA00/DATA.BIN", "ULUS10064DATA00/ICON0.PNG", "ULUS10064SETTINGS/PARAM.SFO"] {
+        set_mtime(&sd.join(f), LONG_AGO);
+    }
+    set_mtime(&sd.join("ULUS10064SETTINGS/OPT.BIN"), LONG_AGO + 500); // the newest of this game's
+    set_mtime(&sd.join("ULUS10064/DATA.BIN"), LONG_AGO + 9_000); // its installed data: not a save
+    set_mtime(&sd.join("ULES00001DATA00/DATA.BIN"), LONG_AGO + 9_000); // another game's save
+
+    let got = unit::newest_mtime(&psp_route(&t.path().join("PSP")), &psp_identity(), "Crisis Core (USA).iso");
+    assert_eq!(got, Some(at(LONG_AGO + 500)));
+}
+
+#[test]
+fn the_time_of_a_dreamcast_save_is_that_of_the_shared_vmu_it_is_on() {
+    // Sigil names no file of the game's own here, only the card every game on the VMU shares.
+    let t = tempfile::tempdir().unwrap();
+    write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
+    set_mtime(&t.path().join("vmu_save_A1.bin"), LONG_AGO);
+    let id = Identity { platform: "dreamcast".into(), ..Default::default() };
+
+    let got = unit::newest_mtime(&route("flycast", "dreamcast", t.path()), &id, "Some Game.gdi");
+    assert_eq!(got, Some(at(LONG_AGO)), "the card's time, not the time of asking");
+}
+
+#[test]
+fn the_time_of_a_gamecube_save_is_that_of_the_newest_file_in_the_card_folder() {
+    // A GCI folder is cut by the game code inside each file, which no path says: all Sigil can name is
+    // the folder. Its newest file is the best time there is, and never earlier than this game's save.
+    let t = tempfile::tempdir().unwrap();
+    dolphin_gc_folder(t.path());
+    let card = t.path().join("GC/USA/Card A");
+    set_mtime(&card.join("01-GALE-gzle.gci"), LONG_AGO);
+    set_mtime(&card.join("01-GALE-opts.gci"), LONG_AGO + 100);
+    set_mtime(&card.join("01-GZLE-zelda.gci"), LONG_AGO + 200); // another game's, written later
+    let id = Identity { platform: "gamecube".into(), title_id: "47414C45".into(), save_id: "GALE".into(), ..Default::default() };
+
+    let got = unit::newest_mtime(&route("dolphin_standalone", "gamecube", t.path()), &id, "Melee.iso");
+    assert_eq!(got, Some(at(LONG_AGO + 200)));
+}
+
+#[test]
+fn there_is_no_time_for_saves_that_are_not_there() {
+    let t = tempfile::tempdir().unwrap();
+    let id = Identity { platform: "dreamcast".into(), ..Default::default() };
+    assert_eq!(unit::newest_mtime(&route("flycast", "dreamcast", t.path()), &id, "Some Game.gdi"), None, "an empty folder");
+    assert_eq!(unit::newest_mtime(&route("flycast", "dreamcast", &t.path().join("missing")), &id, "Some Game.gdi"), None, "no folder");
+}
+
 #[test]
 fn only_systems_whose_saves_carry_no_game_id_have_unowned_saves() {
     for p in ["segacd", "dreamcast", "saturn"] {

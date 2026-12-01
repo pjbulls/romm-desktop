@@ -619,10 +619,15 @@ async fn the_lock_is_free_again_as_soon_as_a_request_has_its_headers() {
 
 // ---- two real processes ------------------------------------------------------------------------
 
-/// Not a test of its own: the body the child processes below run. Without the variables it does nothing.
+/// Not a test of its own: the body the child processes below run (they start this binary with `--ignored`).
+/// Ignored so that a normal run does not count it as a test that passed; run on its own, without the
+/// variables the parents set, it fails rather than quietly doing nothing.
 #[tokio::test]
+#[ignore = "the body the two_real_processes_* tests run in child processes, not a test of its own"]
 async fn child_process_makes_a_call() {
-    let (Ok(url), Ok(start_at)) = (std::env::var("ROMM_TEST_URL"), std::env::var("ROMM_TEST_START_AT_MS")) else { return };
+    let (Ok(url), Ok(start_at)) = (std::env::var("ROMM_TEST_URL"), std::env::var("ROMM_TEST_START_AT_MS")) else {
+        panic!("child_process_makes_a_call is run by the two_real_processes_* tests, which set ROMM_TEST_URL and ROMM_TEST_START_AT_MS")
+    };
     let client = RommClient::new(&url, Some("rmm_t".into()), false).unwrap();
     let client = match std::env::var("ROMM_TEST_LOCK") {
         Ok(p) if !p.is_empty() => client.with_process_lock(p),
@@ -644,7 +649,7 @@ async fn two_real_processes_call_at_once(lock: Option<&std::path::Path>) -> std:
     let me = std::env::current_exe().unwrap();
     let spawn = || {
         let mut c = std::process::Command::new(&me);
-        c.args(["--exact", "child_process_makes_a_call", "--test-threads=1"])
+        c.args(["--ignored", "--exact", "child_process_makes_a_call", "--test-threads=1"])
             .env("ROMM_TEST_URL", server.uri())
             .env("ROMM_TEST_START_AT_MS", start_at.to_string())
             .env("ROMM_TEST_LOCK", lock.map(|p| p.as_os_str().to_owned()).unwrap_or_default())

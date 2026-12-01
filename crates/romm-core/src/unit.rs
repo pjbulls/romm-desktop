@@ -113,8 +113,12 @@ fn put(dst: &mut [c_char], s: &str) {
 }
 
 fn get(src: &[c_char]) -> String {
-    // Every Sigil buffer is NUL-terminated; ours are zero-initialised first.
-    unsafe { CStr::from_ptr(src.as_ptr()) }.to_string_lossy().into_owned()
+    // Sigil's buffers are NUL-terminated, but the slice knows its own length, so the read is bounded
+    // by it instead of trusting the terminator to be there.
+    // SAFETY: `c_char` and `u8` have the same size and alignment, and the length is the slice's.
+    let raw = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len()) };
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
 }
 
 #[cfg(unix)]
@@ -592,7 +596,7 @@ struct Call {
     _profile: Option<CString>,
     _opt_strings: Vec<CString>,
     opts: Vec<ffi::sigil_save_option>,
-    _listing: Vec<CString>,
+    listing: Vec<CString>,
     listing_ptrs: Vec<*const c_char>,
     _claimed: Vec<CString>,
     claimed_ptrs: Vec<*const c_char>,
@@ -660,7 +664,7 @@ impl Call {
             _claimed: claimed_c,
             claimed_ptrs,
             opts,
-            _listing: listing,
+            listing,
             listing_ptrs,
             result,
             fs,
@@ -701,12 +705,27 @@ impl Call {
 
 /// Owns a `sigil_sync_result` and frees it on drop, so every early return is leak-free.
 struct Out(*mut ffi::sigil_sync_result);
+impl Out {
+    /// The result Sigil handed back, if it did. Borrowed from `self`, so it cannot outlive the free
+    /// in `drop`. Sigil sets it on success and on the refusals it documents, but whether it is there
+    /// is checked here rather than assumed.
+    fn result(&self) -> Option<&ffi::sigil_sync_result> {
+        // SAFETY: null, or a result Sigil allocated that only `drop` frees.
+        unsafe { self.0.as_ref() }
+    }
+}
 impl Drop for Out {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { ffi::sigil_sync_result_free(self.0) };
         }
     }
+}
+
+/// Sigil said it succeeded but gave nothing back. Its contract rules this out; it is an error, not a
+/// crash, if a different Sigil ever does it.
+fn no_result() -> UnitError {
+    UnitError::from_code(ffi::SIGIL_ERR_INVALID_ARG, "sigil reported success but returned no result".into(), 0)
 }
 
 fn bytes(p: *const u8, len: usize) -> Vec<u8> {
@@ -718,12 +737,7 @@ fn bytes(p: *const u8, len: usize) -> Vec<u8> {
 }
 
 fn error_from(rc: c_int, out: &Out) -> UnitError {
-    let (problem, blocks) = if out.0.is_null() {
-        (String::new(), 0)
-    } else {
-        let r = unsafe { &*out.0 };
-        (get(&r.problem), r.blocks_short)
-    };
+    let (problem, blocks) = out.result().map_or((String::new(), 0), |r| (get(&r.problem), r.blocks_short));
     UnitError::from_code(rc, problem, blocks)
 }
 
@@ -765,8 +779,13 @@ pub fn collect_claiming(route: &Route, id: &Identity, content_name: &str, state:
         let e = error_from(rc, &out);
         return if e.is_not_found() { Ok(Collected::default()) } else { Err(e) };
     }
-    let r = unsafe { &*out.0 };
-    let unowned: Vec<String> = if r.unowned.is_null() { Vec::new() } else { (0..r.unowned_count).map(|i| get(unsafe { &*r.unowned.add(i) })).collect() };
+    let Some(r) = out.result() else { return Err(no_result()) };
+    let unowned: Vec<String> = if r.unowned.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: Sigil allocated `unowned_count` entries at `unowned`, alive until `out` drops.
+        unsafe { std::slice::from_raw_parts(r.unowned, r.unowned_count) }.iter().map(|n| get(n)).collect()
+    };
     if r.restore_again != 0 {
         // Argosy only notes this too: the emulator overwrote what the last restore wrote.
         tracing::warn!("{}: the emulator overwrote what was just restored", route.layout);
@@ -806,13 +825,20 @@ pub fn restore(route: &Route, id: &Identity, content_name: &str, unit: &[u8], st
     if rc != ffi::SIGIL_OK {
         return Err(error_from(rc, &out));
     }
-    let r = unsafe { &*out.0 };
+    let Some(r) = out.result() else { return Err(no_result()) };
     Ok(Restored { state: bytes(r.state, r.state_len), hardcore_marker: r.hardcore_marker != 0 })
 }
 
-/// When the files holding this game's saves were last written: the newest modification time among
-/// the files Sigil names as the game's (shared cards included). RomM compares it with its own
-/// timestamps, so it has to be a real one, not "now".
+/// When the files holding this game's saves were last written. RomM compares it with its own timestamps
+/// and the app shows it, so it has to be a real time, not "now". The most exact answer Sigil can give wins:
+///
+/// 1. the newest of the game's own files it names (a PSP save folder's files);
+/// 2. else the newest of the shared cards it names (a Dreamcast VMU is one file for every game on it);
+/// 3. else the newest file in the saves area it was shown. A Dolphin GCI folder is cut by the game code
+///    inside each file, which no path says, so only the folder is known to hold the save. That time is never
+///    earlier than the save's, since the save is in the area, and never later than now.
+///
+/// `None` when no file of those can be read.
 pub fn newest_mtime(route: &Route, id: &Identity, content_name: &str) -> Option<std::time::SystemTime> {
     if !is_dir(&route.root) {
         return None;
@@ -821,25 +847,28 @@ pub fn newest_mtime(route: &Route, id: &Identity, content_name: &str) -> Option<
     let req = call.request();
     let mut unit: *mut ffi::sigil_save_unit = ptr::null_mut();
     let rc = unsafe { ffi::sigil_save_resolve(&req.save, &mut unit) };
-    if rc != ffi::SIGIL_OK || unit.is_null() {
+    if rc != ffi::SIGIL_OK {
         return None;
     }
-    let mut newest = None;
-    unsafe {
-        let u = &*unit;
-        for i in 0..u.member_count {
-            let m = &*u.members.add(i);
-            if m.present == 0 {
-                continue;
-            }
-            let Ok(meta) = std::fs::metadata(call.fs.root.join(get(&m.path))) else { continue };
-            if let Ok(t) = meta.modified() {
-                newest = newest.max(Some(t));
-            }
-        }
-        ffi::sigil_save_unit_free(unit);
-    }
+    // Sigil sets `unit` on success; a null one would leave nothing to read or to free.
+    let u = unsafe { unit.as_ref() }?;
+    // SAFETY: Sigil allocated `member_count` members at `members` and `unkeyed_count` paths at `unkeyed`,
+    // alive until `sigil_save_unit_free`.
+    let members: &[ffi::sigil_save_member] = if u.members.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(u.members, u.member_count) } };
+    let unkeyed: &[[c_char; ffi::SIGIL_SAVE_PATH_MAX]] = if u.unkeyed.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(u.unkeyed, u.unkeyed_count) } };
+
+    let root = &call.fs.root;
+    let own = members.iter().filter(|m| m.present != 0).map(|m| get(&m.path));
+    let newest = newest_of(root, own)
+        .or_else(|| newest_of(root, unkeyed.iter().map(|p| get(p))))
+        .or_else(|| newest_of(root, call.listing.iter().filter_map(|p| p.to_str().ok().map(str::to_string))));
+    unsafe { ffi::sigil_save_unit_free(unit) };
     newest
+}
+
+/// The newest modification time among `paths` (relative to `root`) that can be read.
+fn newest_of(root: &Path, paths: impl IntoIterator<Item = String>) -> Option<std::time::SystemTime> {
+    paths.into_iter().filter_map(|p| std::fs::metadata(root.join(p)).ok()?.modified().ok()).max()
 }
 
 #[cfg(test)]

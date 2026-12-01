@@ -3,10 +3,9 @@ export RUST_BACKTRACE=0
 D=$(cd "$(dirname "$0")" && pwd)
 ROMM=${ROMM:-$D/../../target/debug/romm}
 mkdir -p /tmp/smoke; SRV=127.0.0.1:18765
-cp $D/mock_romm.py /tmp/smoke/mock_romm.py; rm -rf /tmp/smoke/fake-emulators; cp -r $D/fake-emulators /tmp/smoke/fake-emulators
-setsid python3 /tmp/smoke/mock_romm.py >/tmp/smoke/server.out 2>&1 & SP=$!; sleep 1
+setsid python3 "$D/mock_romm.py" >/tmp/smoke/server.out 2>&1 & SP=$!; sleep 1
 dev() { export HOME=/tmp/smoke/$1 ROMM_DESKTOP_HOME=/tmp/smoke/$1/rommhome FAKE_DEVICE=${2:-$1}
-        export XDG_DATA_HOME=$HOME/.local/share XDG_CONFIG_HOME=$HOME/.config PATH=/tmp/smoke/fake-emulators:/usr/bin:/bin; }
+        export XDG_DATA_HOME=$HOME/.local/share XDG_CONFIG_HOME=$HOME/.config PATH="$D/fake-emulators:/usr/bin:/bin"; }
 slot() { cat "/tmp/smoke/$1/.local/share/dolphin-emu/StateSaves/GALE01.s01" 2>/dev/null || echo '<none>'; }
 hr() { echo; echo "━━ $*"; }
 rm -rf /tmp/smoke/A /tmp/smoke/B; mkdir -p /tmp/smoke/A /tmp/smoke/B

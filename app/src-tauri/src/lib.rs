@@ -11,7 +11,7 @@ use base64::Engine;
 use romm_core::achievements::{self, AchievementsView};
 use romm_core::api::types::{Me, Platform, Rom};
 use romm_core::api::RommClient;
-use romm_core::config::{delete_token, register_device, store_token, AppDirs, Config};
+use romm_core::config::{delete_token, store_token, AppDirs, Config};
 use romm_core::detect::Installed;
 use romm_core::diagnostics::{self, LogFile, Watchdog};
 use romm_core::emu_settings;
@@ -220,24 +220,17 @@ impl AppState {
     }
 
     async fn device_id(&self, client: &RommClient) -> CmdResult<String> {
+        // The usual case, answered without making anyone wait.
         if let Some(id) = self.cfg.read().await.device_id.clone() {
             return Ok(id);
         }
-        let name = self.cfg.read().await.device_name.clone();
-        let id = register_device(client, name.as_deref()).await.map_err(s)?;
-        self.update_cfg(|c| c.device_id = Some(id.clone())).await?;
-        Ok(id)
+        // Not registered yet: one caller at a time, so that it happens once and the others find the id.
+        self.cfg.write().await.ensure_device_id(&self.dirs, client).await.map_err(s)
     }
 
     async fn state_opts(&self) -> Option<StateOptions> {
         self.cfg.read().await.state_options()
     }
-}
-
-/// The client for the saved server and token, or why there is none ("not logged in" on a fresh install;
-/// something more telling when the token is saved but the OS keychain would not give it up).
-fn build_client(dirs: &AppDirs, cfg: &Config) -> Result<RommClient, String> {
-    cfg.client(dirs).map_err(s)
 }
 
 // ----------------------------------------------------------------------------- DTOs
@@ -1311,7 +1304,7 @@ async fn save_settings(st: TauriState<'_, AppState>, settings: SettingsDto) -> C
     .await?;
     // A changed certificate policy needs a fresh HTTP client.
     let cfg = st.cfg.read().await.clone();
-    match build_client(&st.dirs, &cfg) {
+    match cfg.client(&st.dirs) {
         Ok(client) => *st.client.write().await = Some(client),
         // A connection that is up keeps working; the token being briefly out of reach (a locked
         // keychain) must not look like a sign-out, but the new setting did not reach it.
@@ -1328,10 +1321,10 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             use tauri::Manager;
-            let dirs = AppDirs::discover();
+            let dirs = AppDirs::discover()?;
             let cfg = Config::load(&dirs)?;
             let db = State::load(&dirs.state_file())?;
-            let client = build_client(&dirs, &cfg);
+            let client = cfg.client(&dirs);
             let diag = Arc::new(Diag::new(&dirs));
             if let Err(why) = &client {
                 diag.app(&format!("not signed in: {why}"));

@@ -65,7 +65,9 @@ pub enum Plan {
     /// Both exist, never compared: fetch the server's and compare hashes.
     Verify,
     Conflict,
-    /// The server no longer has it and we haven't touched it: drop the baseline, don't re-upload.
+    /// The server no longer has it and we haven't touched it: leave both alone and don't re-upload. The
+    /// baseline stays: it is what lets the next sync, which finds the same file and the same empty list,
+    /// reach this verdict again instead of taking the file for one that was never uploaded.
     Forget,
 }
 
@@ -326,11 +328,7 @@ async fn sync_one(
     let p = plan(hashed.as_ref().map(|h| h.hash.as_str()), server, base.as_ref());
 
     match p {
-        Plan::Unchanged => report.unchanged += 1,
-        Plan::Forget => {
-            db.states.remove(&key);
-            report.unchanged += 1;
-        }
+        Plan::Unchanged | Plan::Forget => report.unchanged += 1,
         Plan::Upload | Plan::Update => {
             let (path, h) = (local.expect("plan implies local"), hashed.as_ref().expect("plan implies local"));
             if p == Plan::Update && server.is_some_and(StateInfo::is_channel_managed) {
