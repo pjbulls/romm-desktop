@@ -154,6 +154,11 @@ pub fn channel_key(rom_id: i64) -> String {
 
 /// A game's channel as this device last knew it: which snapshot it holds (pushed or applied), and the
 /// hashes of the save in it. What a sync decides against (see `snapshot_sync::decide`).
+///
+/// A record is written only by a sync that has exchanged a snapshot with the channel, so a game that has
+/// one holds a snapshot. A game with none has not been through snapshot sync, and is seeded from what the
+/// older engine last exchanged (`snapshot_sync::seed_held`); nothing else may write an empty one, or that
+/// game is never seeded.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChannelRecord {
     /// The channel's id on the server. A channel this device has not written to yet gets an id here

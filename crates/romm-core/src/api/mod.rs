@@ -49,6 +49,11 @@ const PROCESS_LOCK_WAIT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a response may go silent between two reads of its body. A download that is moving, however
 /// slowly, is never cut off by this; one that has stopped is.
+///
+/// Not for uploads. `reqwest` also applies it to the wait for the response *headers*, as one timer
+/// that starts with the request and that nothing resets, and an upload's headers come only after its
+/// whole body has gone out and the server has dealt with it. Uploads are sent with `upload_http`,
+/// which has no read timeout, and are bounded by `upload_limit` instead (see `send_upload`).
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a server may take to begin answering (its response headers). `reqwest` has no timeout
 /// for this step that leaves the body alone, and everything that holds a turn (see `send`) is
@@ -126,6 +131,10 @@ pub fn cleartext_warning(base_url: &str) -> Option<String> {
 #[derive(Clone)]
 pub struct RommClient {
     http: reqwest::Client,
+    /// What uploads are sent with: the same as `http` but with no read timeout. See `READ_TIMEOUT`.
+    upload_http: reqwest::Client,
+    /// Whether `http` was built to accept certificates it can't verify; kept so it can be rebuilt.
+    accept_invalid_certs: bool,
     base: String,
     token: Option<String>,
     /// Shared by every clone: API calls take turns until their response headers arrive. See `send`.
@@ -197,17 +206,26 @@ where
     }
 }
 
+/// The HTTP client every request is made with. `read_timeout` is how long a response may go silent
+/// between two reads; see `READ_TIMEOUT` for what that does and does not cover.
+fn build_http(accept_invalid_certs: bool, read_timeout: Option<Duration>) -> Result<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
+        .user_agent(format!("{CLIENT_SLUG}/{}", env!("CARGO_PKG_VERSION")))
+        .danger_accept_invalid_certs(accept_invalid_certs)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(60));
+    if let Some(t) = read_timeout {
+        b = b.read_timeout(t);
+    }
+    Ok(b.build()?)
+}
+
 impl RommClient {
     pub fn new(base_url: &str, token: Option<String>, accept_invalid_certs: bool) -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .user_agent(format!("{CLIENT_SLUG}/{}", env!("CARGO_PKG_VERSION")))
-            .danger_accept_invalid_certs(accept_invalid_certs)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .tcp_keepalive(Duration::from_secs(60))
-            .build()?;
         Ok(Self {
-            http,
+            http: build_http(accept_invalid_certs, Some(READ_TIMEOUT))?,
+            upload_http: build_http(accept_invalid_certs, None)?,
+            accept_invalid_certs,
             base: normalize_base_url(base_url)?,
             token,
             gate: Arc::new(Mutex::new(())),
@@ -248,6 +266,12 @@ impl RommClient {
     pub fn with_upload_turn(mut self, turn: Duration) -> Self {
         self.upload_turn = turn;
         self
+    }
+
+    #[doc(hidden)]
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.http = build_http(self.accept_invalid_certs, Some(timeout))?;
+        Ok(self)
     }
 
     /// `{base}/api/{segments...}` with every segment percent-encoded.
@@ -297,6 +321,9 @@ impl RommClient {
     /// request go while the body is still being sent; holding it to the end made one large state
     /// upload stop every other call for as long as it took. The upload as a whole is limited by its
     /// size (`UPLOAD_BASE_LIMIT` plus `UPLOAD_MIN_RATE`).
+    ///
+    /// `rb` must come from `upload_http`: that limit is the only one an upload has, and a request from
+    /// `http` would be cut off by `READ_TIMEOUT` long before it for anything slow or large.
     async fn send_upload(&self, rb: reqwest::RequestBuilder, bytes: u64) -> Result<Response> {
         let turn = self.gate.lock().await;
         let other_programs = self.process_turn().await;
@@ -651,7 +678,7 @@ impl RommClient {
         let part = multipart::Part::bytes(bytes).file_name(p.file_name.clone());
         let form = multipart::Form::new().part("saveFile", part);
         let resp = self
-            .send_upload(self.authed(self.http.post(self.url(&["saves"])?).query(&q).multipart(form)), size)
+            .send_upload(self.authed(self.upload_http.post(self.url(&["saves"])?).query(&q).multipart(form)), size)
             .await?;
         Ok(Self::check(resp).await?.json().await?)
     }
@@ -663,7 +690,7 @@ impl RommClient {
         let part = multipart::Part::bytes(bytes).file_name(p.file_name.clone());
         let form = multipart::Form::new().part("saveFile", part);
         let resp = self
-            .send_upload(self.authed(self.http.put(self.url(&["saves", &save_id.to_string()])?).query(&q).multipart(form)), size)
+            .send_upload(self.authed(self.upload_http.put(self.url(&["saves", &save_id.to_string()])?).query(&q).multipart(form)), size)
             .await?;
         Ok(Self::check(resp).await?.json().await?)
     }
@@ -715,7 +742,7 @@ impl RommClient {
             form = form.part("save", multipart::Part::bytes(bytes).file_name(name).mime_str("application/octet-stream").map_err(Error::Http)?);
         }
         let url = self.url(&["snapshots"])?;
-        let resp = self.send_upload(self.authed(self.http.post(url).query(&[("device_id", device_id)]).multipart(form)), size).await?;
+        let resp = self.send_upload(self.authed(self.upload_http.post(url).query(&[("device_id", device_id)]).multipart(form)), size).await?;
         let status = resp.status().as_u16();
         match status {
             200 | 201 => Ok(PushOutcome::Written { snapshot: resp.json().await?, created: status == 201 }),
@@ -797,9 +824,9 @@ impl RommClient {
             form = form.part("screenshotFile", file_part(png, &shot_name).await?);
         }
         let rb = match existing_id {
-            Some(id) => self.http.put(self.url(&["states", &id.to_string()])?),
+            Some(id) => self.upload_http.put(self.url(&["states", &id.to_string()])?),
             None => self
-                .http
+                .upload_http
                 .post(self.url(&["states"])?)
                 .query(&[("rom_id", rom_id.to_string()), ("emulator", emulator.to_string())]),
         };

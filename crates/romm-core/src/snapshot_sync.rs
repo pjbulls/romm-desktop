@@ -408,7 +408,7 @@ impl<'a> Syncer<'a> {
         tracing::debug!("snapshot sync: rom {rom_id} channel {} held {:?} current {:?} -> {action:?}", view.channel_id, held.as_ref().map(|h| h.id), current.as_ref().map(|c| c.id));
 
         let dirty = changed_since(local_h.as_ref(), held.as_ref());
-        let hardcore = self.push_is_hardcore(rom_id, &plan.label, cx.env, &view, dirty, in_session);
+        let hardcore = self.push_is_hardcore(rom_id, &plan.label, cx.env, dirty, in_session);
         // `NO_SNAPSHOT` is no snapshot the server knows; naming it would only draw a 404 for the parent.
         let held_id = held.as_ref().map(|h| h.id).filter(|id| *id != NO_SNAPSHOT);
 
@@ -468,8 +468,7 @@ impl<'a> Syncer<'a> {
     /// What was made of the save before is remembered by whichever engine last exchanged it
     /// (`State::hardcore_memory`), so it counts here even on the first snapshot sync of a game the
     /// older engine had been syncing.
-    fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, env: &EmuEnv, view: &View, dirty: bool, in_session: bool) -> bool {
-        let key = channel_key(rom_id);
+    fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, env: &EmuEnv, dirty: bool, in_session: bool) -> bool {
         let (was, pending) = self.state.hardcore_memory(rom_id, emulator);
         if !dirty {
             return was;
@@ -478,10 +477,12 @@ impl<'a> Syncer<'a> {
             return pending;
         }
         let hardcore = hardcore::session_is_hardcore(env);
-        // Remembered at once, so that a push that fails doesn't lose it. A casual session adds nothing.
-        if hardcore {
-            self.state.channels.entry(key).or_insert_with(|| ChannelRecord { channel_id: view.channel_id.clone(), rom_file_id: view.file_id, ..Default::default() });
-        }
+        // Remembered at once, so that a push that fails doesn't lose it. `note_pending` keeps it in the
+        // save's own record, and in the channel's if there is one; it must not make one. A channel record
+        // says that this device has exchanged something with the channel (see `ChannelRecord`), and the
+        // seed that lets a game the older engine synced start from what it last exchanged is only asked
+        // while there is none. An empty record made here took the seed away for good, and the retry of a
+        // failed push then found a conflict where there was none.
         self.state.note_pending(rom_id, emulator, hardcore);
         hardcore
     }

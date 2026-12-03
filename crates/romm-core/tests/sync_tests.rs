@@ -971,6 +971,58 @@ async fn gamecube_upload_carries_only_this_games_gci_files_under_the_dolphin_lab
     assert_eq!(query(up)["content_hash"], GC_HASH);
 }
 
+// ---- the app's own records never stand between a player and their game -------------------------------
+//
+// The sync records live in a file this app writes, and the save states of some emulators are attributed
+// by looking at a folder. A session that can't do either still runs, and still uploads what it earned
+// and the time it took; the player is told, because the next sync has more to check.
+
+// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_whose_records_cannot_be_written_still_runs_and_uploads() {
+    let t = tempfile::tempdir().unwrap();
+    let src = t.path().join("src");
+    psp_memory_stick(&src);
+    let root = t.path().join("ppsspp/PSP");
+    let r = rom_disc(&t.path().join("roms"), "Crisis Core.iso", "psp", &psp_disc("ULUS-10064"));
+    let name = "Crisis Core.zip";
+
+    let server = MockServer::start().await;
+    mock_negotiate_once(&server, vec![]).await; // before the game
+    mock_negotiate_once(&server, vec![op("upload", None, name)]).await; // after it
+    Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(201).set_body_json(stored_json(21, name, PSP_HASH))).mount(&server).await;
+    mock_complete(&server).await;
+
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c").arg(r#"mkdir -p "$0" && cp -r "$1/PSP/." "$0/""#).arg(&root).arg(&src);
+    let env = standalone_env("ppsspp", &root);
+
+    // The records can't be written: their folder is a file.
+    let blocker = t.path().join("not-a-folder");
+    std::fs::write(&blocker, b"x").unwrap();
+    let state_path = blocker.join("state.json");
+
+    let c = client(&server);
+    let mut st = State::default();
+    let backups = t.path().join("bak");
+    let cx = SyncCtx { client: &c, device_id: DEVICE, backup_dir: &backups, policy: ConflictPolicy::KeepBoth, states: None };
+    let out = romm_core::session::play(&cx, &mut st, &state_path, &r, &env, cmd, || {})
+        .await
+        .expect("a records file that can't be written is no reason to fail a session that ran");
+
+    assert!(root.join("SAVEDATA/ULUS10064DATA00/DATA.BIN").exists(), "the game ran");
+    assert_eq!(out.push.as_ref().map(|p| p.uploaded.clone()), Some(vec![name.to_string()]), "and what it earned went up: {out:?}");
+    assert_eq!(reqs(&server, "POST", "/api/saves").await.len(), 1);
+    assert!(out.pull_error.is_none() && out.push_error.is_none(), "{out:?}");
+    // One note about it, not one per attempt, and it reaches the player with the others.
+    assert_eq!(out.local_notes.len(), 1, "{:?}", out.local_notes);
+    assert!(out.local_notes[0].contains("sync records"), "{:?}", out.local_notes);
+    assert_eq!(out.notes(), out.local_notes);
+    // What the session did is still held in memory for whoever saves it next.
+    assert_eq!(st.saves[&save_key(7, "ppsspp")].last_hash.as_deref(), Some(PSP_HASH));
+}
+
 #[tokio::test]
 async fn emulator_that_fails_to_start_is_an_error() {
     let server = MockServer::start().await;
@@ -3407,4 +3459,78 @@ async fn other_game_op_is_skipped_and_this_games_op_still_runs() {
     let done: Value = reqs(&server, "POST", "/api/sync/sessions/42/complete").await[0].body_json().unwrap();
     assert_eq!(done["operations_completed"], 1);
     assert_eq!(done["operations_failed"], 0);
+}
+
+// ---- a push that failed leaves no channel record behind --------------------------------------------
+//
+// A device that last synced the older way has no channel record, and a game with none is "seeded" from
+// what the older engine exchanged (`seed_held`), so that its first snapshot sync pushes what changed
+// instead of calling it a conflict. The seed is only asked while there is no record, so nothing but a
+// real exchange may write one. A hardcore session whose push failed used to leave an empty one, and the
+// retry then saw a conflict: it kept the player's save beside the server's and put the server's old
+// copy in its place.
+
+/// An upgraded device (synced the old way) whose save was edited, against a server that is as the device
+/// left it. The first sync, right after a session, has its push fail; the second, later, finds the server
+/// well. Like RomM, the server refuses a push that claims the channel is empty when it has a current.
+async fn failed_push_then_retry(hardcore_session: bool) -> (State, romm_core::sync::SyncReport, Vec<u8>, Value) {
+    let server = snapshot_server().await;
+    mock_rom_7(&server).await;
+    let (old, mine) = (saves::md5_bytes(b"OLD"), saves::md5_bytes(b"MINE"));
+    mock_channels(&server, vec![channel_json(Some(snap_json(5, &old, false)), false)]).await;
+    mock_get_snapshot(&server, snap_json(5, &old, false)).await;
+    mock_save_content(&server, 55, b"OLD".to_vec()).await;
+    mock_play_sessions(&server).await;
+    mock_push_once(&server, 500, json!({"detail": "boom"})).await;
+    let (old_c, mine_c) = (old.clone(), mine.clone());
+    Mock::given(method("POST"))
+        .and(path("/api/snapshots"))
+        .respond_with(move |req: &Request| {
+            if manifest_of(req)["expected_current_id"].is_null() {
+                ResponseTemplate::new(409).set_body_json(json!({"current": snap_json(5, &old_c, false), "branch": snap_json(7, &mine_c, false), "reason": "moved"}))
+            } else {
+                ResponseTemplate::new(201).set_body_json(snap_json(6, &mine_c, false))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let t = tempfile::tempdir().unwrap();
+    let ra = t.path().join("ra");
+    let env = retroarch_hardcore_env(&ra, hardcore_session);
+    let file = ra.join("saves/Zelda.srm");
+    std::fs::write(&file, b"MINE").unwrap();
+    let mut st = State::default();
+    synced_the_old_way(&mut st);
+    let bak = t.path().join("bak");
+
+    let c = client(&server);
+    let first = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, Some(play_session())).await.unwrap();
+    assert!(!first.failed.is_empty(), "the push was meant to fail: {first:?}");
+    assert!(!st.channels.contains_key(&channel_key(7)), "a failed push is no exchange, so no channel record");
+
+    let c = client(&server);
+    let second = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
+    let last_push = manifest_of(reqs(&server, "POST", "/api/snapshots").await.last().unwrap());
+    (st, second, std::fs::read(&file).unwrap(), last_push)
+}
+
+async fn assert_retry_pushes_cleanly(hardcore_session: bool) {
+    let (_st, retry, file, manifest) = failed_push_then_retry(hardcore_session).await;
+    assert_eq!(retry.uploaded, ["Zelda.srm"], "the retry pushes what changed: {retry:?}");
+    assert!(retry.archived.is_empty() && retry.downloaded.is_empty() && retry.failed.is_empty(), "no conflict, nothing replaced: {retry:?}");
+    assert_eq!(file, b"MINE", "the player's save is still the player's save");
+    assert_eq!(manifest["expected_current_id"], 5, "built on the snapshot the device last held, not on an empty channel");
+    // What the failed session was is remembered all the same, and the retry, outside any session, pushes it so.
+    assert_eq!(manifest["is_hardcore"], hardcore_session);
+}
+
+#[tokio::test]
+async fn a_failed_casual_push_is_retried_as_a_plain_push() {
+    assert_retry_pushes_cleanly(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_hardcore_push_is_retried_as_a_plain_hardcore_push() {
+    assert_retry_pushes_cleanly(true).await;
 }

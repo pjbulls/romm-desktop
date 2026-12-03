@@ -459,6 +459,9 @@ async fn main() -> Result<()> {
             if let Some(note) = out.states_note() {
                 println!("{note}");
             }
+            for note in &out.local_notes {
+                println!("{note}");
+            }
         }
 
         Cmd::Sync { rom_id, on_conflict, no_states } => {

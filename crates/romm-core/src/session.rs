@@ -2,9 +2,12 @@
 //!
 //! Network trouble never blocks playing and never loses data: if the pre-launch pull fails you
 //! still play, and if the post-session push fails nothing is marked as synced, so the next sync
-//! finds the save still changed and uploads it. (Which files are a game's save is worked out from
-//! the game's id each time, by `unit`; nothing is attributed by watching folders around a session.
-//! Only save *states* in shared folders still are.)
+//! finds the save still changed and uploads it. Nor does trouble with this app's own records on
+//! this computer: if they can't be written, or a folder can't be looked at, you still play, what
+//! the session earned still goes up, and the player is told (`PlayOutcome::local_notes`).
+//! (Which files are a game's save is worked out from the game's id each time, by `unit`; nothing
+//! is attributed by watching folders around a session. Only save *states* in shared folders still
+//! are.)
 //!
 //! The session is split into `pre_play`, `run_emulator` and `post_play` so a GUI can
 //! hold its database lock only during the two short sync phases, not for the hours
@@ -35,6 +38,9 @@ pub struct PlayOutcome {
     pub exit_code: Option<i32>,
     pub elapsed: Duration,
     pub changed_states: Vec<String>,
+    /// What went wrong with this app's own records on this computer, worded for the player. Never a
+    /// reason to fail the session (see `pre_play`).
+    pub local_notes: Vec<String>,
 }
 
 impl PlayOutcome {
@@ -53,9 +59,10 @@ impl PlayOutcome {
         self.state_error.as_ref().map(|e| format!("Save states weren't synced: {e}"))
     }
 
-    /// Every note for the player, in the order things happened.
+    /// Every note for the player: the syncs' in the order things happened, then what went wrong with
+    /// this app's own records.
     pub fn notes(&self) -> Vec<String> {
-        [self.pull_note(), self.push_note(), self.states_note()].into_iter().flatten().collect()
+        [self.pull_note(), self.push_note(), self.states_note()].into_iter().flatten().chain(self.local_notes.iter().cloned()).collect()
     }
 
     /// What the syncs did, the saves and the states each totalled over the pull and the push.
@@ -77,6 +84,7 @@ pub struct Pre {
     pub pull_error: Option<String>,
     pub state_pull: Option<StateReport>,
     pub state_error: Option<String>,
+    pub local_notes: Vec<String>,
     before_states: Option<StatSnapshot>,
 }
 
@@ -154,20 +162,42 @@ impl From<GameSync> for Folded {
     }
 }
 
+/// Adds `note` unless it is already there: a records file that can't be written fails at each of the
+/// places a session writes it, and the player needs to hear of it once.
+fn note_once(notes: &mut Vec<String>, note: String) {
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+fn records_note(e: &Error) -> String {
+    format!("Couldn't update the sync records on this computer: {e}. Your saves aren't affected; the next sync will check them again.")
+}
+
+fn state_folder_note(e: &std::io::Error) -> String {
+    format!("Couldn't look at the save-state folder: {e}. Save states made in this session weren't picked up.")
+}
+
 /// Phase 1: pull saves (and states), then snapshot the shared state folder. Failures to reach the
-/// server are recorded, not raised.
-pub async fn pre_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, rom: &LocalRom, env: &EmuEnv) -> Result<Pre> {
+/// server, and to write the records or look at the folder, are recorded, not raised: nothing in
+/// here is a reason not to start the game.
+pub async fn pre_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, rom: &LocalRom, env: &EmuEnv) -> Pre {
     let round = Folded::from(cx.sync_game(state, rom, env, None).await);
-    let mut pre = Pre { pull: round.saves, pull_error: round.saves_error, state_pull: round.states, state_error: round.states_error, before_states: None };
-    state.save(state_path)?;
+    let mut pre = Pre { pull: round.saves, pull_error: round.saves_error, state_pull: round.states, state_error: round.states_error, local_notes: vec![], before_states: None };
+    if let Err(e) = state.save(state_path) {
+        note_once(&mut pre.local_notes, records_note(&e));
+    }
 
     if cx.states.is_some() {
         let roots = env.state_watch_roots();
         if !roots.is_empty() {
-            pre.before_states = Some(saves::snapshot_stat(&env.data_root, &roots)?);
+            match saves::snapshot_stat(&env.data_root, &roots) {
+                Ok(before) => pre.before_states = Some(before),
+                Err(e) => note_once(&mut pre.local_notes, state_folder_note(&e)),
+            }
         }
     }
-    Ok(pre)
+    pre
 }
 
 /// Phase 2: run the emulator to completion. Touches no state, so no lock is needed.
@@ -181,8 +211,10 @@ pub async fn run_emulator(mut cmd: Command, emulator_name: &str) -> Result<Run> 
     Ok(Run { exit_code: status.code(), elapsed: t0.elapsed(), started, ended: SystemTime::now() })
 }
 
-/// Phase 3: attribute changed states, then push saves, states and playtime.
-pub async fn post_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, rom: &LocalRom, env: &EmuEnv, pre: Pre, run: &Run) -> Result<PlayOutcome> {
+/// Phase 3: attribute changed states, then push saves, states and playtime. As in `pre_play`, nothing
+/// that goes wrong on this computer stops the push or loses the outcome: the saves and the play time
+/// are what the session was for.
+pub async fn post_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, rom: &LocalRom, env: &EmuEnv, pre: Pre, run: &Run) -> PlayOutcome {
     let mut out = PlayOutcome {
         pull: pre.pull,
         pull_error: pre.pull_error,
@@ -190,19 +222,26 @@ pub async fn post_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, r
         state_error: pre.state_error,
         exit_code: run.exit_code,
         elapsed: run.elapsed,
+        local_notes: pre.local_notes,
         ..Default::default()
     };
 
     if let Some(before) = pre.before_states {
-        let after = saves::snapshot_stat(&env.data_root, &env.state_watch_roots())?;
-        out.changed_states = saves::changed_stat(&before, &after)
-            .iter()
-            .map(|r| leaf(r).to_string())
-            .filter(|n| !env.state_ignored(n))
-            .collect();
-        state.attribute_states(rom.rom_id, &env.profile.id, &out.changed_states);
+        match saves::snapshot_stat(&env.data_root, &env.state_watch_roots()) {
+            Ok(after) => {
+                out.changed_states = saves::changed_stat(&before, &after)
+                    .iter()
+                    .map(|r| leaf(r).to_string())
+                    .filter(|n| !env.state_ignored(n))
+                    .collect();
+                state.attribute_states(rom.rom_id, &env.profile.id, &out.changed_states);
+            }
+            Err(e) => note_once(&mut out.local_notes, state_folder_note(&e)),
+        }
     }
-    state.save(state_path)?;
+    if let Err(e) = state.save(state_path) {
+        note_once(&mut out.local_notes, records_note(&e));
+    }
 
     let play = PlaySession {
         rom_id: rom.rom_id,
@@ -219,17 +258,19 @@ pub async fn post_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, r
     if round.states_error.is_some() {
         out.state_error = round.states_error;
     }
-    state.save(state_path)?;
-    Ok(out)
+    if let Err(e) = state.save(state_path) {
+        note_once(&mut out.local_notes, records_note(&e));
+    }
+    out
 }
 
 /// pull → run → push, for callers that can hold `state` for the whole session (the CLI).
 /// `before_launch` runs once the pull is done, just before the emulator starts.
 pub async fn play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, rom: &LocalRom, env: &EmuEnv, cmd: Command, before_launch: impl FnOnce()) -> Result<PlayOutcome> {
-    let pre = pre_play(cx, state, state_path, rom, env).await?;
+    let pre = pre_play(cx, state, state_path, rom, env).await;
     before_launch();
     let run = run_emulator(cmd, &env.profile.name).await?;
-    post_play(cx, state, state_path, rom, env, pre, &run).await
+    Ok(post_play(cx, state, state_path, rom, env, pre, &run).await)
 }
 
 #[cfg(test)]
@@ -249,6 +290,7 @@ mod tests {
             exit_code: Some(0),
             elapsed: Duration::from_secs(5),
             changed_states: vec![],
+            local_notes: vec![],
         }
     }
 
@@ -265,6 +307,23 @@ mod tests {
         assert!(notes[0].starts_with("Couldn't sync before launch") && notes[0].ends_with("no route"), "{notes:?}");
         assert!(notes[1].starts_with("Couldn't upload saves: timed out"), "{notes:?}");
         assert!(notes[2].starts_with("Save states weren't synced: too big"), "{notes:?}");
+    }
+
+    #[test]
+    fn what_went_wrong_with_the_records_comes_after_the_syncs_notes() {
+        let out = PlayOutcome { push_error: Some("timed out".into()), local_notes: vec!["no records".into()], ..outcome() };
+        let notes = out.notes();
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("Couldn't upload saves") && notes[1] == "no records", "{notes:?}");
+    }
+
+    #[test]
+    fn a_note_that_is_already_there_is_not_added_again() {
+        let mut notes = vec![];
+        note_once(&mut notes, "a".into());
+        note_once(&mut notes, "b".into());
+        note_once(&mut notes, "a".into());
+        assert_eq!(notes, ["a", "b"]);
     }
 
     #[test]

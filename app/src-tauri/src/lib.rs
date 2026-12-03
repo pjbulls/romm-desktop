@@ -972,7 +972,7 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
                 let mut work = st.db.lock().await.fork();
                 let pre = session::pre_play(&cx, &mut work.state, &state_file, &rom, &env).await;
                 st.db.lock().await.join(work);
-                pre.map_err(s)?
+                pre
             };
             emit_job::<()>(&app, "romm://play", rom_id, "running", None, None);
             // The emulator settings chosen under Emulators & BIOS → Emulator settings, written just before it starts.
@@ -991,7 +991,7 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
                 let mut work = st.db.lock().await.fork();
                 let out = session::post_play(&cx, &mut work.state, &state_file, &rom, &env, pre, &run).await;
                 st.db.lock().await.join(work);
-                out.map_err(s)?
+                out
             };
             let (saves, states) = out.reports();
             let mut notes = tuning_notes;

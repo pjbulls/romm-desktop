@@ -743,6 +743,60 @@ async fn an_upload_gives_up_its_turn_while_the_body_is_still_going_out() {
     upload.await.unwrap().expect("the upload itself still completes");
 }
 
+/// `read_timeout` is, in `reqwest`, the time to the response *headers* as well as between body reads,
+/// and an upload's headers come only after its whole body has gone out and the server has dealt with
+/// it. So the client-wide read timeout (60 s in the app) used to cut off any upload that took longer
+/// than that, however steadily it was moving, and made the size-scaled `upload_limit` meaningless.
+#[tokio::test]
+async fn an_upload_may_outlast_the_read_timeout_that_ordinary_calls_have() {
+    let server = MockServer::start().await;
+    let slow = std::time::Duration::from_millis(1200);
+    Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored()).set_delay(slow)).mount(&server).await;
+    Mock::given(method("PUT")).and(path("/api/saves/9")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored()).set_delay(slow)).mount(&server).await;
+    Mock::given(method("POST")).and(path("/api/snapshots")).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 1})).set_delay(slow)).mount(&server).await;
+    let c = authed(&server).with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
+
+    c.upload_save(&p, vec![1, 2, 3]).await.expect("a new save may take longer than the read timeout");
+    c.replace_save(9, &p, vec![1, 2, 3]).await.expect("a replaced save may take longer than the read timeout");
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("a.state");
+    std::fs::write(&state, b"state").unwrap();
+    Mock::given(method("POST")).and(path("/api/states")).respond_with(ResponseTemplate::new(200).set_body_json(state_stored()).set_delay(slow)).mount(&server).await;
+    c.upload_state(1, "retroarch", None, "a.state", &state, None).await.expect("a state may take longer than the read timeout");
+    let manifest = romm_core::api::types::Manifest {
+        rom_file_id: 70,
+        channel_id: "chan-1".into(),
+        label: None,
+        expected_current_id: None,
+        parent_snapshot_id: None,
+        save: romm_core::api::types::ManifestSave { hash: "h".into(), shape: "SINGLE".into(), format: "native".into() },
+        is_hardcore: false,
+        approve_hardcore_downgrade: false,
+        emulator: None,
+        emulator_version: None,
+        core: None,
+        core_version: None,
+    };
+    c.push_snapshot("dev-1", &manifest, Some(("a.srm".into(), vec![1, 2, 3]))).await.expect("a snapshot push may take longer than the read timeout");
+}
+
+fn state_stored() -> Value {
+    json!({"id": 1, "rom_id": 1, "file_name": "a.state", "file_size_bytes": 5, "emulator": "retroarch", "content_hash": null})
+}
+
+#[tokio::test]
+async fn the_read_timeout_still_applies_to_ordinary_calls() {
+    // The upload exemption above must not loosen anything else: a server that goes quiet fails a
+    // plain call at the read timeout rather than holding it for the (much longer) upload limit.
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({})).set_delay(std::time::Duration::from_millis(1200))).mount(&server).await;
+    let c = authed(&server).with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let started = std::time::Instant::now();
+    assert!(c.heartbeat().await.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000), "took {:?}", started.elapsed());
+}
+
 #[tokio::test]
 async fn an_upload_still_takes_its_turn_at_the_start() {
     // Releasing early must not mean not queueing: while another call is waiting for headers, an
