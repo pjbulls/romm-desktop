@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use romm_core::achievements::{self, AchievementsView};
 use romm_core::api::types::{Me, Platform, Rom};
-use romm_core::api::RommClient;
+use romm_core::api::{normalize_base_url, RommClient};
 use romm_core::config::{delete_token, store_token, AppDirs, Config};
 use romm_core::detect::Installed;
 use romm_core::diagnostics::{self, LogFile, Watchdog};
@@ -132,13 +132,29 @@ const RA_ME_TTL: Duration = Duration::from_secs(5 * 60);
 /// going back to it). Scrolling further down a list never refetches: the order must not move.
 const LIBRARY_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// Claims `id` in `set` until the returned guard is dropped.
+fn claim(set: &Arc<StdMutex<HashSet<i64>>>, id: i64) -> CmdResult<Busy> {
+    let mut claimed = set.lock().unwrap();
+    if !claimed.insert(id) {
+        return Err("something is already running for this game".into());
+    }
+    Ok(Busy { set: set.clone(), id })
+}
+
+/// Whether any job holds a claim in `set`.
+fn any_busy(set: &StdMutex<HashSet<i64>>) -> bool {
+    !set.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
+}
+
 impl AppState {
     fn busy(&self, id: i64) -> CmdResult<Busy> {
-        let mut set = self.busy.lock().unwrap();
-        if !set.insert(id) {
-            return Err("something is already running for this game".into());
-        }
-        Ok(Busy { set: self.busy.clone(), id })
+        claim(&self.busy, id)
+    }
+
+    /// Whether anything is installing, syncing or being played. Each job that writes `db` holds a claim
+    /// on `busy` for as long as it lasts, and "sync all" holds one for the whole sweep.
+    fn anything_running(&self) -> bool {
+        any_busy(&self.busy)
     }
 
     async fn client(&self) -> CmdResult<RommClient> {
@@ -567,6 +583,16 @@ async fn status(st: TauriState<'_, AppState>) -> CmdResult<StatusDto> {
 
 #[tauri::command]
 async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<StatusDto> {
+    // Connecting to a different server starts the records afresh (`State::bind_server`), and a job that
+    // is still running would write the old server's records into the new one's when it ended. So not
+    // while there is one. Asked first, before `connect`: that spends a pairing code, which would be lost
+    // to a refusal. (The address is normalised as `connect` will normalise it; one that can't be gets
+    // `connect`'s own complaint.)
+    if let Ok(wanted) = normalize_base_url(&args.server) {
+        if st.anything_running() && st.db.lock().await.is_of_another_server(&wanted) {
+            return Err("Can't connect to a different server while a game is installing, syncing or running. Wait for it to finish, then try again.".into());
+        }
+    }
     let credentials = Credentials::from_inputs(args.code.as_deref(), args.token.as_deref()).map_err(s)?;
     let connected = login::connect(&args.server, credentials, args.insecure).await.map_err(s)?;
     let client = connected.client.clone();
@@ -1464,6 +1490,36 @@ mod tests {
         assert_eq!(sum.states.skipped, names(&["A.sskipped", "B.sskipped"]));
         assert_eq!(sum.states.managed, names(&["A.smanaged", "B.smanaged"]));
         assert_eq!(sum.states.failed, names(&["A.sfailed", "B.sfailed"]));
+    }
+
+    /// What a login to another server waits for: every job that writes the state holds a claim for as
+    /// long as it lasts, whichever kind it is, and the sweep of "sync all" holds one for all of it, not
+    /// just for the game it is on.
+    #[test]
+    fn something_is_running_for_as_long_as_a_job_holds_its_claim() {
+        let set = Arc::new(StdMutex::new(HashSet::new()));
+        assert!(!any_busy(&set), "nothing yet");
+
+        let game = claim(&set, 7).unwrap();
+        assert!(any_busy(&set), "a game being installed, synced or played");
+        drop(game);
+        assert!(!any_busy(&set), "and not once it is done");
+
+        let sweep = claim(&set, SYNC_ALL).unwrap();
+        assert!(any_busy(&set), "sync all, between one game and the next");
+        let achievements = claim(&set, RA_REFRESH).unwrap();
+        drop(sweep);
+        assert!(any_busy(&set), "one job ending doesn't end the others");
+        drop(achievements);
+        assert!(!any_busy(&set));
+    }
+
+    #[test]
+    fn a_claim_is_still_exclusive_per_job() {
+        let set = Arc::new(StdMutex::new(HashSet::new()));
+        let _first = claim(&set, 7).unwrap();
+        assert!(claim(&set, 7).is_err(), "nothing else may start for a game that is busy");
+        assert!(claim(&set, 8).is_ok(), "another game is free");
     }
 
     #[test]

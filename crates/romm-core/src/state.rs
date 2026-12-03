@@ -292,6 +292,19 @@ impl State {
         true
     }
 
+    /// The server this state is of, if that is not the one at `url`. One that records none is nobody
+    /// else's: a login adopts it.
+    fn other_server(&self, url: &str) -> Option<&str> {
+        self.server.as_deref().filter(|recorded| *recorded != url)
+    }
+
+    /// Whether a login to `url` would start this state afresh (see `bind_server`): what a login asks
+    /// before it commits to that, since work still running for the old server would write its
+    /// records into the new one's state when it ended.
+    pub fn is_of_another_server(&self, url: &str) -> bool {
+        self.other_server(url).is_some()
+    }
+
     /// Makes this state belong to the server at `url`, which is what a successful login to that address
     /// calls for, and saves it to `state_path`. What to tell the player comes back, if anything.
     ///
@@ -307,15 +320,12 @@ impl State {
     /// A copy that can't be kept, or a state that can't be saved, is a note, not a reason to stay on
     /// the old server's state.
     pub fn bind_server(&mut self, url: &str, state_path: &Path, copies_dir: &Path) -> Vec<String> {
-        let from = match self.server.as_deref() {
-            Some(from) if from != url => from.to_string(),
-            _ => {
-                if self.adopt_server(url) {
-                    // Saved at once: the next login may come after a restart, and by then this must be known.
-                    let _ = self.save(state_path);
-                }
-                return vec![];
+        let Some(from) = self.other_server(url).map(str::to_string) else {
+            if self.adopt_server(url) {
+                // Saved at once: the next login may come after a restart, and by then this must be known.
+                let _ = self.save(state_path);
             }
+            return vec![];
         };
         let copy = keep_copy(self, &from, copies_dir);
         // Struct update keeps a table added to `State` later in the reset without anyone remembering it.
@@ -602,6 +612,27 @@ mod tests {
         assert_eq!(serde_json::to_value(&s).unwrap(), nothing_but(OTHER));
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("couldn't be kept"), "{notes:?}");
+    }
+
+    #[test]
+    fn a_state_is_of_another_server_only_when_it_records_a_different_one() {
+        assert!(!well_used(Some(HOME)).is_of_another_server(HOME));
+        assert!(well_used(Some(HOME)).is_of_another_server(OTHER));
+        // One that records none is nobody else's: logging in adopts it (see `adopt_server`).
+        assert!(!well_used(None).is_of_another_server(HOME));
+    }
+
+    /// The question a login asks before it commits to a switch must have the same answer as what the
+    /// login then does: a switch that is refused is one `bind_server` would have made, and the reverse.
+    #[test]
+    fn what_a_login_asks_agrees_with_what_it_then_does() {
+        let t = tempfile::tempdir().unwrap();
+        for (recorded, url) in [(Some(HOME), HOME), (Some(HOME), OTHER), (None, HOME)] {
+            let mut s = well_used(recorded);
+            let asked = s.is_of_another_server(url);
+            let notes = s.bind_server(url, &t.path().join("state.json"), &t.path().join("copies"));
+            assert_eq!(asked, !notes.is_empty(), "{recorded:?} -> {url}: {notes:?}");
+        }
     }
 
     #[test]
