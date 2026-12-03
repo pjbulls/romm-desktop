@@ -191,6 +191,12 @@ impl AppDirs {
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }
+    /// Where a copy of the records of a server this app was disconnected from is kept: see
+    /// `State::bind_server`.
+    pub fn previous_servers_dir(&self) -> PathBuf {
+        self.backups_dir().join("previous-servers")
+    }
+
     pub fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }

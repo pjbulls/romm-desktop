@@ -162,7 +162,8 @@ impl App {
     }
 
     fn state(&self) -> Result<State> {
-        Ok(State::load(&self.dirs.state_file())?)
+        // A state from before servers were recorded is that of the one signed in to.
+        Ok(State::load_for(&self.dirs.state_file(), self.cfg.server_url.as_deref())?)
     }
 
     fn resolver(&self) -> Resolver<'_> {
@@ -307,6 +308,18 @@ async fn main() -> Result<()> {
             let credentials = Credentials::from_inputs(code.as_deref(), token.as_deref())?;
             let connected = login::connect(&server, credentials, insecure).await?;
             let client = &connected.client;
+            // The records are of one server: a different one than they are of starts them afresh.
+            // (Before the configuration moves on, so that a state that records none is taken to be the
+            // server this was signed in to until now.)
+            match app.state() {
+                Ok(mut state) => {
+                    for note in state.bind_server(client.base_url(), &app.dirs.state_file(), &app.dirs.previous_servers_dir()) {
+                        eprintln!("note: {note}");
+                    }
+                }
+                // A state file that can't be read is its own problem, and no reason not to sign in.
+                Err(e) => eprintln!("note: couldn't read the sync records ({e}), so whether they are of this server wasn't checked."),
+            }
             app.cfg.set_server(client.base_url(), insecure, device_name);
             let stored = store_token(&app.dirs, &connected.token)?;
             app.cfg.save(&app.dirs)?;

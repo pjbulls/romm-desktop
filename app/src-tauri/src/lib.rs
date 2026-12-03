@@ -573,6 +573,9 @@ async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<Statu
 
     let stored = store_token(&st.dirs, &connected.token).map_err(s)?;
     let url = client.base_url().to_string();
+    // Before anything else is committed: from here the app is on this server, and what it has recorded
+    // must be this server's. A different server than the records are of starts them afresh.
+    let fresh_start = st.db.lock().await.bind_server(&url, &st.dirs.state_file(), &st.dirs.previous_servers_dir());
     st.update_cfg(|c| c.set_server(&url, args.insecure, args.device_name.clone().filter(|n| !n.trim().is_empty()))).await?;
     *st.client.write().await = Some(client.clone());
     st.forget_ra().await;
@@ -582,6 +585,7 @@ async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<Statu
     // Besides the server's own warnings: the token went to a file because the OS keychain was out of reach.
     let mut warnings = connected.warnings();
     warnings.extend(stored.warning(&st.dirs));
+    warnings.extend(fresh_start);
     Ok(status_of(&st, warnings).await)
 }
 
@@ -1323,7 +1327,8 @@ pub fn run() {
             use tauri::Manager;
             let dirs = AppDirs::discover()?;
             let cfg = Config::load(&dirs)?;
-            let db = State::load(&dirs.state_file())?;
+            // A state from before servers were recorded is that of the one signed in to.
+            let db = State::load_for(&dirs.state_file(), cfg.server_url.as_deref())?;
             let client = cfg.client(&dirs);
             let diag = Arc::new(Diag::new(&dirs));
             if let Err(why) = &client {

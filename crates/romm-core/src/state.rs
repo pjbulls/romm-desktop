@@ -104,6 +104,12 @@ pub struct StateRecord {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
+    /// The server this state belongs to: its address as `RommClient::base_url` gives it, which is what
+    /// was typed at login, tidied. A game's id, a save's id and a snapshot's id are the server's own,
+    /// so everything below means nothing to another server (see `bind_server`). `None` for a state
+    /// from before this was recorded, which is taken to belong to the server signed in to.
+    #[serde(default)]
+    pub server: Option<String>,
     #[serde(default)]
     pub roms: BTreeMap<i64, LocalRom>,
     /// key = "<rom_id>:<emulator_id>"
@@ -138,6 +144,14 @@ pub struct State {
 pub struct Fork {
     pub state: State,
     started_from: serde_json::Value,
+}
+
+/// Writes what a state held, for the server it belonged to, into `dir`; where it went.
+fn keep_copy(state: &State, server: &str, dir: &Path) -> std::io::Result<PathBuf> {
+    let server: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).take(60).collect();
+    let path = dir.join(format!("state-{server}-{}.json", saves::stamp()));
+    write_atomic(&path, &serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?)?;
+    Ok(path)
 }
 
 pub fn save_key(rom_id: i64, emulator: &str) -> String {
@@ -266,6 +280,86 @@ impl State {
         list.extend(names.iter().cloned());
         list.sort();
         list.dedup();
+    }
+
+    /// Records `url` as this state's server if it has none, which is what a state from before servers
+    /// were recorded has: it is taken to be that of the server now signed in to. `true` if it did.
+    pub fn adopt_server(&mut self, url: &str) -> bool {
+        if self.server.is_some() {
+            return false;
+        }
+        self.server = Some(url.to_string());
+        true
+    }
+
+    /// Makes this state belong to the server at `url`, which is what a successful login to that address
+    /// calls for, and saves it to `state_path`. What to tell the player comes back, if anything.
+    ///
+    /// * Its server is `url`: nothing changes.
+    /// * It has none (see `adopt_server`): it is taken to be `url`'s, and nothing is lost.
+    /// * It is another server's: ids that mean one game on that server mean another on this one, so
+    ///   nothing in it may be used. The state starts afresh, with only `url` recorded. The player's
+    ///   game files are not touched, only this app's list of them and its sync records; a copy of
+    ///   what is dropped goes in `copies_dir`, in case the address was only a new way to reach the same
+    ///   server and the records are wanted. The file is replaced, not merged into: a record another
+    ///   program has written there for the old server goes too.
+    ///
+    /// A copy that can't be kept, or a state that can't be saved, is a note, not a reason to stay on
+    /// the old server's state.
+    pub fn bind_server(&mut self, url: &str, state_path: &Path, copies_dir: &Path) -> Vec<String> {
+        let from = match self.server.as_deref() {
+            Some(from) if from != url => from.to_string(),
+            _ => {
+                if self.adopt_server(url) {
+                    // Saved at once: the next login may come after a restart, and by then this must be known.
+                    let _ = self.save(state_path);
+                }
+                return vec![];
+            }
+        };
+        let copy = keep_copy(self, &from, copies_dir);
+        // Struct update keeps a table added to `State` later in the reset without anyone remembering it.
+        // The merge base stays, so that if the file can't be written below, a later `save` still sees
+        // every record as deleted by this side.
+        *self = State { server: Some(url.to_string()), base: self.base.take(), ..State::default() };
+
+        let mut note = format!(
+            "This is a different server than before ({from}), so the list of installed games and the sync records start afresh: an id means a different game on each server. Your game files weren't touched."
+        );
+        match copy {
+            Ok(path) => note.push_str(&format!(" A copy of the old records is at {}.", path.display())),
+            Err(e) => note.push_str(&format!(" A copy of the old records couldn't be kept: {e}.")),
+        }
+        let mut notes = vec![note];
+        if let Err(e) = self.replace_on_disk(state_path) {
+            notes.push(format!("Couldn't save the sync records: {e}"));
+        }
+        notes
+    }
+
+    /// Writes this state to `path` as it is, over what is there, instead of merging with it as `save`
+    /// does. `save` keeps a record another program added that this copy has never seen, which is right
+    /// for a state that carries on from the file's and wrong for one that replaces it: whatever the
+    /// file holds is of a server this state is not.
+    fn replace_on_disk(&mut self, path: &Path) -> Result<()> {
+        let _lock = FileLock::acquire(path, LOCK_WAIT);
+        let mine = serde_json::to_value(&*self)?;
+        write_atomic(path, &serde_json::to_vec_pretty(&mine)?)?;
+        self.base = Some(mine);
+        Ok(())
+    }
+
+    /// `load`, for a program that knows which server it is signed in to (`None`: none): a state that
+    /// records no server (see `adopt_server`) takes that one, and keeps it on disk from then on.
+    pub fn load_for(path: &Path, signed_in_to: Option<&str>) -> Result<State> {
+        let mut state = State::load(path)?;
+        if let Some(url) = signed_in_to {
+            if state.adopt_server(url) {
+                // Best effort: the next load, or the next login, adopts it again.
+                let _ = state.save(path);
+            }
+        }
+        Ok(state)
     }
 
     pub fn load(path: &Path) -> Result<State> {
@@ -407,6 +501,154 @@ mod tests {
 
     fn synced(hash: &str) -> SaveRecord {
         SaveRecord { last_hash: Some(hash.into()), ..Default::default() }
+    }
+
+    // ---- a state belongs to one server --------------------------------------------------------
+
+    const HOME: &str = "http://romm.lan:8080";
+    const OTHER: &str = "https://romm.example.com";
+
+    /// Something in every table, so that a reset that forgets one shows.
+    fn well_used(server: Option<&str>) -> State {
+        let mut s = State { server: server.map(String::from), ..Default::default() };
+        s.roms.insert(7, rom(7, "Zelda"));
+        s.saves.insert(save_key(7, "snes9x"), synced("h"));
+        s.states.insert("7:snes9x:Zelda.state1".into(), StateRecord::default());
+        s.state_names.insert(save_key(7, "snes9x"), vec!["Zelda.state1".into()]);
+        s.set_sigil_state("snes|snes9x|/x", &[1, 2, 3]);
+        s.sigil_unowned.insert("dc|flycast|/x".into(), vec!["VMU.bin".into()]);
+        s.channels.insert(channel_key(7), ChannelRecord { channel_id: "c".into(), rom_file_id: 70, held_snapshot_id: Some(5), ..Default::default() });
+        s
+    }
+
+    fn nothing_but(server: &str) -> serde_json::Value {
+        serde_json::to_value(State { server: Some(server.into()), ..Default::default() }).unwrap()
+    }
+
+    #[test]
+    fn a_state_file_from_before_servers_were_recorded_has_none() {
+        let s: State = serde_json::from_str(r#"{"roms":{},"saves":{}}"#).unwrap();
+        assert_eq!(s.server, None);
+    }
+
+    #[test]
+    fn a_state_with_no_server_takes_the_one_signed_in_to_and_keeps_it() {
+        let mut s = well_used(None);
+        assert!(s.adopt_server(HOME));
+        assert_eq!(s.server.as_deref(), Some(HOME));
+        assert!(!s.adopt_server(OTHER), "a recorded server is not replaced by asking");
+        assert_eq!(s.server.as_deref(), Some(HOME));
+        assert_eq!(s.roms.len(), 1);
+    }
+
+    #[test]
+    fn logging_in_to_the_same_server_changes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let (path, copies) = (t.path().join("state.json"), t.path().join("copies"));
+        let mut s = well_used(Some(HOME));
+        s.save(&path).unwrap();
+        let before = serde_json::to_value(&s).unwrap();
+        assert!(s.bind_server(HOME, &path, &copies).is_empty());
+        assert_eq!(serde_json::to_value(&s).unwrap(), before);
+        assert!(!copies.exists(), "nothing was discarded, so nothing is kept");
+    }
+
+    #[test]
+    fn an_install_from_before_servers_were_recorded_is_taken_to_be_the_one_logged_in_to() {
+        let t = tempfile::tempdir().unwrap();
+        let (path, copies) = (t.path().join("state.json"), t.path().join("copies"));
+        let mut s = well_used(None);
+        s.save(&path).unwrap();
+        assert!(s.bind_server(HOME, &path, &copies).is_empty(), "nothing to tell the player");
+        assert_eq!(s.roms.len(), 1, "and nothing lost");
+        // And it is on disk, so that a restart before the next login still knows.
+        let back = State::load(&path).unwrap();
+        assert_eq!((back.server.as_deref(), back.roms.len()), (Some(HOME), 1));
+    }
+
+    #[test]
+    fn logging_in_to_another_server_starts_a_fresh_state_and_keeps_a_copy_of_the_old() {
+        let t = tempfile::tempdir().unwrap();
+        let (path, copies) = (t.path().join("state.json"), t.path().join("copies"));
+        let mut s = well_used(Some(HOME));
+        s.save(&path).unwrap();
+        let mut s = State::load(&path).unwrap(); // as the app starts, with what it last wrote as the merge base
+
+        let notes = s.bind_server(OTHER, &path, &copies);
+
+        // Nothing of the old server is left in any table, and nothing but the new server is recorded.
+        assert_eq!(serde_json::to_value(&s).unwrap(), nothing_but(OTHER));
+        // That is what is on disk, too, not only in memory.
+        assert_eq!(serde_json::to_value(State::load(&path).unwrap()).unwrap(), nothing_but(OTHER));
+        // The player is told, with both servers named, and where the old records went.
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains(HOME) && notes[0].contains("afresh") && notes[0].contains("weren't touched"), "{notes:?}");
+        let kept: Vec<_> = std::fs::read_dir(&copies).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert!(notes[0].contains(&kept[0].display().to_string()), "{notes:?}");
+        let old: State = serde_json::from_str(&std::fs::read_to_string(&kept[0]).unwrap()).unwrap();
+        assert_eq!((old.server.as_deref(), old.roms.len(), old.channels.len(), old.sigil.len()), (Some(HOME), 1, 1, 1));
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_kept_does_not_stop_the_new_server_getting_its_own_state() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("state.json");
+        let blocked = t.path().join("a-file");
+        std::fs::write(&blocked, b"x").unwrap();
+        let mut s = well_used(Some(HOME));
+        s.save(&path).unwrap();
+        let notes = s.bind_server(OTHER, &path, &blocked.join("copies"));
+        assert_eq!(serde_json::to_value(&s).unwrap(), nothing_but(OTHER));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("couldn't be kept"), "{notes:?}");
+    }
+
+    #[test]
+    fn records_the_other_program_wrote_for_the_old_server_meanwhile_do_not_survive_the_switch() {
+        // The app and the CLI share the file. The CLI syncs a save for the old server after the app has
+        // loaded, and then the app logs in to another server: the old server's records are all dropped.
+        let t = tempfile::tempdir().unwrap();
+        let (path, copies) = (t.path().join("state.json"), t.path().join("copies"));
+        let (mut app, mut cli) = two_programs(&path, |s| *s = well_used(Some(HOME)));
+        cli.saves.insert(save_key(8, "dolphin"), synced("from-the-cli"));
+        cli.roms.insert(8, rom(8, "Melee"));
+        cli.save(&path).unwrap();
+
+        app.bind_server(OTHER, &path, &copies);
+
+        assert_eq!(serde_json::to_value(State::load(&path).unwrap()).unwrap(), nothing_but(OTHER));
+    }
+
+    #[test]
+    fn loading_for_a_signed_in_server_adopts_it_once_and_leaves_a_recorded_server_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("state.json");
+        well_used(None).save(&path).unwrap();
+
+        // Not signed in: nothing to adopt, and nothing written.
+        assert_eq!(State::load_for(&path, None).unwrap().server, None);
+        assert_eq!(State::load(&path).unwrap().server, None);
+
+        // Signed in: adopted, and kept.
+        assert_eq!(State::load_for(&path, Some(HOME)).unwrap().server.as_deref(), Some(HOME));
+        assert_eq!(State::load(&path).unwrap().server.as_deref(), Some(HOME));
+
+        // A state that records a server keeps it: loading is never what switches servers.
+        let s = State::load_for(&path, Some(OTHER)).unwrap();
+        assert_eq!((s.server.as_deref(), s.roms.len()), (Some(HOME), 1));
+    }
+
+    #[test]
+    fn going_back_to_the_first_server_is_another_switch_and_starts_afresh_again() {
+        let t = tempfile::tempdir().unwrap();
+        let (path, copies) = (t.path().join("state.json"), t.path().join("copies"));
+        let mut s = well_used(Some(HOME));
+        s.save(&path).unwrap();
+        s.bind_server(OTHER, &path, &copies);
+        s.roms.insert(9, rom(9, "Metroid"));
+        s.bind_server(HOME, &path, &copies);
+        assert_eq!(serde_json::to_value(&s).unwrap(), nothing_but(HOME));
     }
 
     /// Two programs that have both read the file, as the app and the CLI do at start.
