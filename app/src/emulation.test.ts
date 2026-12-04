@@ -4,7 +4,7 @@ import type { Settings } from "./types";
 
 const base: Settings = {
   romDir: "/roms", syncStates: true, maxStateMb: 512, conflictPolicy: "keep_both", deviceName: null,
-  acceptInvalidCerts: false, platformEmulators: {},
+  acceptInvalidCerts: false,
 };
 
 describe("choosing emulator settings", () => {

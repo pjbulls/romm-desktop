@@ -40,6 +40,14 @@ dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
 
+[features]
+# Knobs on `RommClient` for tests to turn, such as a response timeout of a few hundred milliseconds
+# rather than a minute (see `RommClient::with_read_timeout`). Off in every build but the tests', which
+# get it from the dev-dependency on this crate below: a test in `tests/` is built against the crate as
+# any other user would be, so `cfg(test)` can't reach it from there.
+test-hooks = []
+
 [dev-dependencies]
+romm-core = { path = ".", features = ["test-hooks"] }
 wiremock = "0.6"
 tempfile = "3"

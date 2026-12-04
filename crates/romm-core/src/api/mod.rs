@@ -133,7 +133,9 @@ pub struct RommClient {
     http: reqwest::Client,
     /// What uploads are sent with: the same as `http` but with no read timeout. See `READ_TIMEOUT`.
     upload_http: reqwest::Client,
-    /// Whether `http` was built to accept certificates it can't verify; kept so it can be rebuilt.
+    /// Whether `http` was built to accept certificates it can't verify; kept so `with_read_timeout` can
+    /// rebuild it.
+    #[cfg(any(test, feature = "test-hooks"))]
     accept_invalid_certs: bool,
     base: String,
     token: Option<String>,
@@ -225,6 +227,7 @@ impl RommClient {
         Ok(Self {
             http: build_http(accept_invalid_certs, Some(READ_TIMEOUT))?,
             upload_http: build_http(accept_invalid_certs, None)?,
+            #[cfg(any(test, feature = "test-hooks"))]
             accept_invalid_certs,
             base: normalize_base_url(base_url)?,
             token,
@@ -248,30 +251,6 @@ impl RommClient {
     pub fn with_process_lock(mut self, path: impl Into<PathBuf>) -> Self {
         self.process_lock = Some(Arc::new(path.into()));
         self
-    }
-
-    #[doc(hidden)]
-    pub fn with_process_lock_wait(mut self, wait: Duration) -> Self {
-        self.lock_wait = wait;
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn with_header_wait(mut self, wait: Duration) -> Self {
-        self.header_wait = wait;
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn with_upload_turn(mut self, turn: Duration) -> Self {
-        self.upload_turn = turn;
-        self
-    }
-
-    #[doc(hidden)]
-    pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
-        self.http = build_http(self.accept_invalid_certs, Some(timeout))?;
-        Ok(self)
     }
 
     /// `{base}/api/{segments...}` with every segment percent-encoded.
@@ -524,13 +503,6 @@ impl RommClient {
             },
         )
         .await?;
-        Ok(out)
-    }
-
-    /// Pages through the whole result set.
-    pub async fn all_roms(&self, platform_id: Option<i64>, search: Option<&str>) -> Result<Vec<Rom>> {
-        let mut out = Vec::new();
-        read_pages(move |offset| self.roms(platform_id, search, ROM_PAGE, offset), |rows, _| out.extend(rows)).await?;
         Ok(out)
     }
 
@@ -844,14 +816,6 @@ impl RommClient {
         self.download_url(url, dest, progress).await
     }
 
-    pub async fn delete_states(&self, ids: &[i64]) -> Result<()> {
-        let resp = self
-            .send(self.authed(self.http.post(self.url(&["states", "delete"])?).json(&serde_json::json!({ "states": ids }))))
-            .await?;
-        Self::check(resp).await?;
-        Ok(())
-    }
-
     // ------------------------------------------------------ RetroAchievements
 
     /// The signed-in user (`me.read`). This carries the user's *entire* RetroAchievements
@@ -887,6 +851,32 @@ impl RommClient {
         let url = self.url(&["saves", &save_id.to_string(), "content"])?;
         let resp = self.send_retrying(self.authed(self.http.get(url).query(&q))).await?;
         Ok(Self::check(resp).await?.bytes().await?.to_vec())
+    }
+}
+
+/// Knobs for tests, which would otherwise have to wait out the real timeouts. They are not part of the
+/// crate in any build but the tests': see the `test-hooks` feature in `Cargo.toml`.
+#[cfg(any(test, feature = "test-hooks"))]
+impl RommClient {
+    pub fn with_process_lock_wait(mut self, wait: Duration) -> Self {
+        self.lock_wait = wait;
+        self
+    }
+
+    pub fn with_header_wait(mut self, wait: Duration) -> Self {
+        self.header_wait = wait;
+        self
+    }
+
+    pub fn with_upload_turn(mut self, turn: Duration) -> Self {
+        self.upload_turn = turn;
+        self
+    }
+
+    /// Replaces the read timeout of ordinary calls; uploads have none (see `READ_TIMEOUT`).
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
+        self.http = build_http(self.accept_invalid_certs, Some(timeout))?;
+        Ok(self)
     }
 }
 

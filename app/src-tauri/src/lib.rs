@@ -539,7 +539,6 @@ struct SettingsDto {
     conflict_policy: ConflictPolicy,
     device_name: Option<String>,
     accept_invalid_certs: bool,
-    platform_emulators: std::collections::BTreeMap<String, String>,
 }
 
 /// What the Emulator settings tab needs to know about one emulator (or one RetroArch core): what can be
@@ -1312,7 +1311,6 @@ async fn settings(st: TauriState<'_, AppState>) -> CmdResult<SettingsDto> {
         conflict_policy: c.conflict_policy,
         device_name: c.device_name.clone(),
         accept_invalid_certs: c.accept_invalid_certs,
-        platform_emulators: c.platform_emulators.clone(),
     })
 }
 
@@ -1495,6 +1493,26 @@ mod tests {
     /// What a login to another server waits for: every job that writes the state holds a claim for as
     /// long as it lasts, whichever kind it is, and the sweep of "sync all" holds one for all of it, not
     /// just for the game it is on.
+    /// The settings screen reads these names and writes the whole record back to `save_settings`. A name
+    /// in it that `save_settings` doesn't apply is one the player can edit and lose, which
+    /// `platformEmulators` once was: the per-platform choices are read and written through `platforms`
+    /// and `set_platform_choice`, not here.
+    #[test]
+    fn the_settings_are_sent_under_exactly_the_names_the_settings_screen_uses() {
+        let dto = SettingsDto {
+            rom_dir: "/roms".into(),
+            sync_states: true,
+            max_state_mb: 512,
+            conflict_policy: ConflictPolicy::KeepBoth,
+            device_name: None,
+            accept_invalid_certs: false,
+        };
+        let sent = serde_json::to_value(&dto).unwrap();
+        let mut names: Vec<&str> = sent.as_object().unwrap().keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["acceptInvalidCerts", "conflictPolicy", "deviceName", "maxStateMb", "romDir", "syncStates"]);
+    }
+
     #[test]
     fn something_is_running_for_as_long_as_a_job_holds_its_claim() {
         let set = Arc::new(StdMutex::new(HashSet::new()));

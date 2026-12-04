@@ -115,34 +115,40 @@ async fn platforms_include_firmware_and_tolerate_extra_fields() {
 }
 
 #[tokio::test]
-async fn roms_query_and_paging() {
+async fn roms_sends_the_platform_and_the_page_it_is_asked_for() {
     let server = MockServer::start().await;
     let first: Vec<Value> = (1..=500).map(rom_json).collect();
     Mock::given(method("GET"))
         .and(path("/api/roms"))
         .and(query_param("offset", "0"))
+        .and(query_param("limit", "500"))
         .and(query_param("platform_ids", "3"))
         .and(query_param("with_char_index", "false"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": first, "total": 503, "limit": 500, "offset": 0})))
+        .expect(1)
         .mount(&server)
         .await;
     let rest: Vec<Value> = (501..=503).map(rom_json).collect();
     Mock::given(method("GET"))
         .and(path("/api/roms"))
         .and(query_param("offset", "500"))
+        .and(query_param("platform_ids", "3"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": rest, "total": 503, "limit": 500, "offset": 500})))
+        .expect(1)
         .mount(&server)
         .await;
     let c = RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap();
-    let all = c.all_roms(Some(3), None).await.unwrap();
-    assert_eq!(all.len(), 503);
-    assert_eq!(all[502].title(), "Game 503");
+    let page = c.roms(Some(3), None, 500, 0).await.unwrap();
+    assert_eq!((page.items.len(), page.total), (500, Some(503)));
+    let page = c.roms(Some(3), None, 500, 500).await.unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(page.items[2].title(), "Game 503");
 }
 
 #[tokio::test]
-async fn all_roms_stops_at_the_total_instead_of_asking_for_an_empty_page() {
+async fn library_stops_at_the_total_instead_of_asking_for_an_empty_page() {
     // A listing whose size is an exact multiple of the page size ends on a full page. The total says so,
-    // as it does for `library`, so there is no request for a page that can only be empty.
+    // so there is no request for a page that can only be empty.
     let server = MockServer::start().await;
     let all: Vec<Value> = (1..=500).map(rom_json).collect();
     Mock::given(method("GET"))
@@ -152,7 +158,7 @@ async fn all_roms_stops_at_the_total_instead_of_asking_for_an_empty_page() {
         .mount(&server)
         .await;
     let c = RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap();
-    assert_eq!(c.all_roms(None, None).await.unwrap().len(), 500);
+    assert_eq!(c.library(&mut |_, _| {}).await.unwrap().len(), 500);
 }
 
 #[tokio::test]

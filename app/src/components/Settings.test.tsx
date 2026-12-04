@@ -37,7 +37,7 @@ const status = { serverUrl: "https://romm.example", deviceName: "Desk", version:
 
 const SAVED: S = {
   romDir: "/games", syncStates: true, maxStateMb: 512, conflictPolicy: "keep_both", deviceName: null,
-  acceptInvalidCerts: false, platformEmulators: {},
+  acceptInvalidCerts: false,
 };
 
 let root: Root;

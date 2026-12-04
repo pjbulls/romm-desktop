@@ -214,7 +214,6 @@ export interface Settings {
   conflictPolicy: ConflictPolicy;
   deviceName: string | null;
   acceptInvalidCerts: boolean;
-  platformEmulators: Record<string, string>;
 }
 
 /** What's been chosen under Emulators & BIOS → Emulator settings: scope → setting id → choice value. A missing entry means "don't change". */

@@ -18,9 +18,9 @@ export const api = {
   logout: () => invoke<Status>("logout"),
   platforms: () => invoke<Platform[]>("platforms"),
   games: (args: GamesArgs) => invoke<GamesPage>("games", { args }),
-  /** Loads the whole library if it isn't loaded (or `force`: reloads it). Rejects when a forced reload fails; the old copy stays in use. Resolves to the number of games. */
   /** The size of each of these versions of a game. The library list knows only the primary's, so the panel asks for the rest. Versions the server can't answer for are left out. */
   versionSizes: (ids: number[]) => invoke<VersionSize[]>("version_sizes", { ids }),
+  /** Loads the whole library if it isn't loaded (or `force`: reloads it). Rejects when a forced reload fails; the old copy stays in use. Resolves to the number of games. */
   loadLibrary: (force = false) => invoke<number>("load_library", { force }),
   cover: (romId: number, path: string) => invoke<string | null>("cover", { romId, path }),
   /** Falls back to a saved copy (`stale`) when the server is unreachable. `force` skips the profile cache. */
