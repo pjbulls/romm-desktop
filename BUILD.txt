@@ -1,0 +1,3 @@
+commit  f780d437c29970e1f6b526d25b34c455f663fad4
+built   2026-12-05T22:39:09Z
+run     https://github.com/pjbulls/romm-desktop/actions/runs/47577498794
