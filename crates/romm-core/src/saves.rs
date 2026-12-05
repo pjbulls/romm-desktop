@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -147,24 +147,36 @@ fn rel_string(root: &Path, p: &Path) -> String {
         .join("/")
 }
 
-/// A relative path that stays inside its root (no `..`, no absolute paths, no drive prefixes).
+/// A relative path that stays inside its root, for a name that really has depth: a legacy bundle lists
+/// `memcards/Mcd001.ps2`. A name that is one file or folder (a ROM's, a BIOS's, a platform's) is for
+/// `safe_component`, which is what those are held to.
+///
+/// Every part of it must be a name `safe_component` accepts, so `..`, an empty part (which is what a
+/// leading `/` or a `//` makes), `.` and a part that is a drive all fail, and so does what Windows
+/// reads as something other than a file in that folder: a device (`NUL`, `con.txt`, `COM1`) and a
+/// stream (`file:stream`, which writes into a file called `file`). `/` separates the parts, and so does
+/// `\` on Windows. A path that `Path` would read as the same one with a part left out (`a//b`, `a/./b`,
+/// `a/`) is refused too rather than tidied, as `entry_path` does for an archive.
 pub fn safe_rel(s: &str) -> Option<PathBuf> {
-    let p = Path::new(s);
-    if s.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
-        return None;
-    }
-    Some(p.to_path_buf())
+    rel_is_safe(s, cfg!(windows)).then(|| PathBuf::from(s))
+}
+
+/// `safe_rel` for either kind of file system, so that what Windows refuses can be tested anywhere.
+fn rel_is_safe(s: &str, windows: bool) -> bool {
+    !s.is_empty() && s.split(|c| c == '/' || (windows && c == '\\')).all(|part| component_is_safe(part, windows))
 }
 
 /// One folder or file name taken from the server (a platform folder, a multi-file ROM's folder):
 /// exactly one path component, so joining it onto a directory cannot leave that directory.
 ///
-/// `safe_rel` is for names that may have depth (a ROM may sit in a sub-folder) and is too loose
-/// for these: a folder must be one step down, never the directory itself (`""`, `.`) or its
-/// parent. An absolute name is as bad as `..`, because `Path::join` with an absolute path
-/// *replaces* the base rather than extending it.
+/// `safe_rel` is for a path with depth, and holds each part of one to these same rules. This is for
+/// a name that is one step down and no more: never the directory itself (`""`, `.`) or its parent.
+/// An absolute name is as bad as `..`, because `Path::join` with an absolute path *replaces* the base
+/// rather than extending it.
 /// Refused: empty, only dots (`.`, `..`, `...`), either kind of separator, control characters and,
 /// on Windows, what the file system reads as a drive, a stream or a device (`C:`, `a:b`, `NUL`).
+/// For a name that has to be what it is. A name that is only ours to choose is for `local_component`,
+/// which makes a name Windows would refuse into one it takes.
 pub fn safe_component(s: &str) -> Option<PathBuf> {
     component_is_safe(s, cfg!(windows)).then(|| PathBuf::from(s))
 }
@@ -180,15 +192,76 @@ fn component_is_safe(s: &str, windows: bool) -> bool {
         if s.chars().any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*')) {
             return false;
         }
-        // `CON`, `con.txt` and `NUL .x` all name a device, whatever follows the first dot.
-        let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.chars().all(|c| c.is_ascii_digit())));
-        if device {
+        if is_windows_device(s) {
             return false;
         }
     }
     true
+}
+
+/// Whether Windows reads `s` as a device and not as a file: `CON`, `con.txt` and `NUL .x` all name one,
+/// whatever follows the first dot, and so do `COM1` to `COM9` and `LPT1` to `LPT9` (and the same with a
+/// superscript digit), `CONIN$` and `CONOUT$`.
+fn is_windows_device(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))))
+}
+
+/// A name the server gave for one file or folder of ours, as this machine's file system can have it: what
+/// `safe_component` would refuse only because of what Windows does with it is changed to something it takes,
+/// and everything else is as it was. Nowhere else is a name changed, so off Windows this is `safe_component`.
+///
+/// This is for a name that is only ever *ours*: the file a ROM is saved as, the folder a multi-file ROM is
+/// unpacked into, a BIOS file. The server is still asked for the game by the name it has, and everything
+/// after that (the launch path, the save names an emulator derives from it) goes by the name on disk. It is not
+/// for a name that must stay what it is, such as an entry of an archive that a `.cue` sheet points at, or a
+/// platform's folder.
+///
+/// On Windows:
+/// - `: ` becomes ` - ` and any other `:` becomes `-` (`Zelda: Ocarina of Time.z64` is `Zelda - Ocarina of
+///   Time.z64`; unchanged, it would be a stream called ` Ocarina of Time.z64` on a file called `Zelda`);
+/// - `"` becomes `'`, `<` and `>` become `(` and `)`, `|` becomes `-`, and `?` and `*` are dropped;
+/// - dots and spaces at the end go, which Windows would drop itself, so that `Game.` and `Game` are not
+///   two names for one file;
+/// - a device name gets an `_` after its stem (`NUL.iso` is `NUL_.iso`).
+///
+/// Two names the server has can end up as one here (`A: B` and `A - B`), and the second install would find
+/// the first one's file. Refused as before, because no change makes them one file's name: an empty name, one
+/// of only dots, a separator and a control character.
+pub fn local_component(s: &str) -> Option<PathBuf> {
+    local_name(s, cfg!(windows)).map(PathBuf::from)
+}
+
+/// `local_component` for either kind of file system, so that what is done for Windows can be tested anywhere.
+fn local_name(s: &str, windows: bool) -> Option<String> {
+    if s.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
+        return None;
+    }
+    if !windows {
+        return component_is_safe(s, false).then(|| s.to_string());
+    }
+    let mut out = String::with_capacity(s.len());
+    let (mut prev, mut chars) = (None, s.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            // `Zelda: Ocarina` and `Zelda : Ocarina` are both `Zelda - Ocarina`.
+            ':' => out.push_str(if prev != Some(' ') && chars.peek() == Some(&' ') { " -" } else { "-" }),
+            '"' => out.push('\''),
+            '<' => out.push('('),
+            '>' => out.push(')'),
+            '|' => out.push('-'),
+            '?' | '*' => {}
+            c => out.push(c),
+        }
+        prev = Some(c);
+    }
+    out.truncate(out.trim_end_matches(['.', ' ']).len());
+    if is_windows_device(&out) {
+        let at = out.find('.').unwrap_or(out.len());
+        out.insert(at, '_');
+    }
+    component_is_safe(&out, true).then_some(out)
 }
 
 /// (size, mtime in ns) per file; much cheaper than hashing for large save states.
@@ -553,6 +626,115 @@ mod tests {
         assert!(safe_rel("/etc/passwd").is_none());
         assert!(safe_rel("a/../../x").is_none());
         assert!(safe_rel("").is_none());
+    }
+
+    #[test]
+    fn a_path_with_depth_is_checked_part_by_part_with_the_rules_for_one_name() {
+        // The files a legacy bundle lists: the one place a path from the server has depth.
+        for ok in ["Game.iso", "Game (USA) (Rev 1).iso", "memcards/Mcd001.ps2", "a/b/c.bin", "disc 1/Game.cue", "CONSOLE.bin", "a/COM10", ".hidden/x", "a..b/c"] {
+            assert!(rel_is_safe(ok, false), "{ok:?}");
+            assert!(rel_is_safe(ok, true), "{ok:?} on Windows");
+        }
+        // Where the path leaves its folder, or is not a file in it, on every system.
+        for bad in ["", ".", "..", "../x", "a/../x", "a/..", "/etc/passwd", "/", "a//b", "a/./b", "./a", "a/", "a/b/", "a/b\0c", "a\nb"] {
+            assert!(!rel_is_safe(bad, false), "{bad:?} must be refused everywhere");
+            assert!(!rel_is_safe(bad, true), "{bad:?} must be refused on Windows too");
+        }
+        // A backslash separates parts on Windows, so `a\b` is a folder and a file there, and part of a name elsewhere.
+        assert!(rel_is_safe("a\\b", true));
+        assert!(!rel_is_safe("a\\b", false));
+    }
+
+    #[test]
+    fn windows_devices_and_streams_are_refused_in_any_part_of_a_path() {
+        // What let a file named by the server through to Windows as a device or a stream.
+        for bad in [
+            "NUL", "nul.bin", "CON", "dir/CON.txt", "dir/aux.iso", "a/b/PRN", "COM1", "a/lpt9.bin", "NUL /x",
+            "file:stream", "Game.iso:Zone.Identifier", "a/b:c", "C:\\x", "C:x", "dir/C:", "what?.iso", "a/<b>", "a|b", "q\"q",
+            "a\\..\\b", "..\\x", "dir\\NUL", "\\\\host\\share", "\\x",
+        ] {
+            assert!(!rel_is_safe(bad, true), "{bad:?} must be refused on Windows");
+        }
+        // Only there: on Linux a colon is a character in a name (and RomM libraries have them), and `NUL` is a file.
+        for ok in ["NUL", "dir/CON.txt", "Zelda: Ocarina of Time.z64", "file:stream", "a/b:c", "what?.iso"] {
+            assert!(rel_is_safe(ok, false), "{ok:?} is an ordinary name outside Windows");
+        }
+        // Names that only look like devices.
+        for ok in ["COM10", "COM", "Nullsoft/x", "Auxiliary.bin", "console/log"] {
+            assert!(rel_is_safe(ok, true), "{ok:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_windows_would_mangle_is_made_into_one_it_takes() {
+        for (given, want) in [
+            ("Zelda: Ocarina of Time.z64", "Zelda - Ocarina of Time.z64"),
+            ("Zelda : Link's Awakening.gb", "Zelda - Link's Awakening.gb"),
+            ("Re:Zero.iso", "Re-Zero.iso"),
+            ("Game.iso:Zone.Identifier", "Game.iso-Zone.Identifier"),
+            ("C:x", "C-x"),
+            ("Game \"Deluxe\" <USA> | Rev 1.iso", "Game 'Deluxe' (USA) - Rev 1.iso"),
+            ("Who Framed Roger Rabbit?.nes", "Who Framed Roger Rabbit.nes"),
+            ("A*B.bin", "AB.bin"),
+            ("Game. ", "Game"),
+            ("Game...", "Game"),
+            ("Game.iso.", "Game.iso"),
+            ("NUL.iso", "NUL_.iso"),
+            ("con", "con_"),
+            ("COM1.bin", "COM1_.bin"),
+            ("lpt9", "lpt9_"),
+            ("aux .x", "aux _.x"),
+            ("COM\u{b9}.bin", "COM\u{b9}_.bin"),
+            ("CONIN$", "CONIN$_"),
+            ("Nul: The Game", "Nul - The Game"),
+        ] {
+            assert_eq!(local_name(given, true).as_deref(), Some(want), "{given:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_windows_takes_as_it_is_is_left_as_it_is() {
+        for same in ["Game (USA) (Rev 1).iso", "Super Mario Bros. 3.nes", "COM10", "COM", "Nullsoft.bin", "CONSOLE", "console.log", ".hidden", "a..b", "Zelda - Ocarina of Time.z64", "caf\u{e9}.iso", "\u{30b2}\u{30fc}\u{30e0}.iso"] {
+            assert_eq!(local_name(same, true).as_deref(), Some(same), "{same:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_change_cannot_make_into_one_files_name_is_still_refused() {
+        // Not a name for one file, wherever.
+        for bad in ["", ".", "..", "...", "a/b", "a\\b", "../x", "/etc/passwd", "C:\\x", "x\0y", "x\ny", "\t"] {
+            assert_eq!(local_name(bad, true), None, "{bad:?} on Windows");
+            assert_eq!(local_name(bad, false), None, "{bad:?} elsewhere");
+        }
+        // Names elsewhere, that nothing is left of once Windows' share of them is taken away.
+        for empty in [" ", " . ", "???", "*", "?*?"] {
+            assert_eq!(local_name(empty, true), None, "{empty:?} on Windows");
+            assert_eq!(local_name(empty, false).as_deref(), Some(empty), "{empty:?} elsewhere");
+        }
+    }
+
+    #[test]
+    fn a_name_that_was_made_fit_is_fit_and_is_not_changed_again() {
+        for given in ["Zelda: Ocarina of Time.z64", "NUL.iso", "Game. ", "a:b:c", "x | y", "<<>>", "\"\"", "COM1", "con.txt.", "Nul : The Game"] {
+            let once = local_name(given, true).unwrap_or_else(|| panic!("{given:?} is a name"));
+            assert!(component_is_safe(&once, true), "{given:?} -> {once:?}");
+            assert_eq!(local_name(&once, true).as_deref(), Some(once.as_str()), "{given:?} -> {once:?} again");
+        }
+    }
+
+    #[test]
+    fn off_windows_a_name_is_taken_as_it_is_because_a_colon_or_a_device_name_is_an_ordinary_one_there() {
+        for same in ["Zelda: Ocarina of Time.z64", "NUL.iso", "what?.iso", "Game. ", "a:b", "x | y"] {
+            assert_eq!(local_name(same, false).as_deref(), Some(same), "{same:?}");
+            assert_eq!(local_name(same, false).is_some(), component_is_safe(same, false));
+        }
+    }
+
+    #[test]
+    fn safe_rel_hands_back_the_name_it_was_given() {
+        assert_eq!(safe_rel("a/b.txt"), Some(PathBuf::from("a/b.txt")));
+        assert_eq!(safe_rel("Game.iso"), Some(PathBuf::from("Game.iso")));
+        assert_eq!(safe_rel("a/b.txt").unwrap().components().count(), 2);
     }
 
     #[test]

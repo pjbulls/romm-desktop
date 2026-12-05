@@ -8,7 +8,7 @@ use romm_core::paths::{Os, PathCtx};
 use romm_core::resolve::Resolver;
 use romm_core::saves::md5_bytes;
 use serde_json::json;
-use wiremock::matchers::{method, path, query_param};
+use wiremock::matchers::{method, path, query_param, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn client(s: &MockServer) -> RommClient {
@@ -162,6 +162,11 @@ async fn a_platform_or_folder_name_that_leaves_the_rom_folder_is_refused_before_
         ("a nested game folder", rom_named(true, "psx", "Game", "x/y")),
         ("no game folder name at all", rom_named(true, "psx", "", "")),
         ("a game folder that is only the fallback name, and `..`", rom_named(true, "psx", "..", "")),
+        ("a ROM file that climbs out of the platform folder", rom_named(false, "psx", "../../x.iso", "x")),
+        ("a ROM file that climbs out from under a folder", rom_named(false, "psx", "a/../../x.iso", "x")),
+        ("an absolute ROM file", rom_named(false, "psx", &format!("{elsewhere}/x.iso"), "x")),
+        ("no ROM file name at all", rom_named(false, "psx", "", "")),
+        ("a ROM file name with depth, which the download could not ask for", rom_named(false, "psx", "USA/Game.iso", "Game")),
     ];
     for (what, rom) in cases {
         let server = willing_server().await;
@@ -368,4 +373,244 @@ fn a_damaged_archive_entry_is_an_error_not_a_quietly_broken_file() {
 
     let err = extract_zip(&zip_path, &t.path().join("out")).unwrap_err();
     assert!(err.to_string().to_lowercase().contains("checksum") || err.to_string().to_lowercase().contains("crc"), "{err}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// An archive that fails part-way leaves no half-unpacked game behind
+// ---------------------------------------------------------------------------------------------
+
+/// A zip of stored entries, in order. With `damage`, the bytes of the entry named `disc.bin` are changed
+/// after its checksum was written, so that unpacking gets as far as that entry and then fails on it.
+fn zip_with(entries: &[(&str, &[u8])], damage: bool) -> Vec<u8> {
+    let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, data) in entries {
+        zw.start_file(*name, opts).unwrap();
+        zw.write_all(data).unwrap();
+    }
+    let mut bytes = zw.finish().unwrap().into_inner();
+    if damage {
+        let at = bytes.windows(4).position(|w| w == [0x55; 4]).expect("an entry of 0x55 bytes") + 100;
+        bytes[at] ^= 0xFF;
+    }
+    bytes
+}
+
+const DISC: [u8; 4096] = [0x55; 4096];
+
+/// Entries that are fine, then one that is not: whatever is written before the failure is what is left.
+fn damaged_game() -> Vec<u8> {
+    zip_with(&[("Game.cue", b"FILE \"disc.bin\" BINARY"), ("extras/readme.txt", b"hello"), ("disc.bin", &DISC)], true)
+}
+
+#[test]
+fn an_archive_that_fails_after_some_entries_were_written_leaves_nothing_of_the_game() {
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("bad.zip");
+    std::fs::write(&zip_path, damaged_game()).unwrap();
+    let platform = t.path().join("library/psx");
+    let dest = platform.join("Game");
+
+    let err = extract_zip(&zip_path, &dest).unwrap_err().to_string().to_lowercase();
+
+    assert!(err.contains("checksum") || err.contains("crc"), "{err}");
+    assert!(!dest.exists(), "a half-unpacked game must not be left under the game's name");
+    assert!(names_in(&platform).is_empty(), "nor beside it under a hidden one: {:?}", names_in(&platform));
+}
+
+#[test]
+fn an_unsafe_entry_after_good_ones_leaves_nothing_either() {
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("evil.zip");
+    std::fs::write(&zip_path, zip_with(&[("Game.cue", b"x"), ("sub/a.bin", b"y"), ("../escaped.txt", b"nope")], false)).unwrap();
+    let platform = t.path().join("library/psx");
+
+    let err = extract_zip(&zip_path, &platform.join("Game")).unwrap_err();
+
+    assert!(err.to_string().contains("unsafe path in ROM archive"), "{err}");
+    assert!(names_in(&platform).is_empty(), "{:?}", names_in(&platform));
+    assert!(!t.path().join("library/escaped.txt").exists() && !t.path().join("escaped.txt").exists());
+}
+
+#[test]
+fn something_that_is_not_an_archive_touches_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let not_a_zip = t.path().join("not.zip");
+    std::fs::write(&not_a_zip, b"<html>502 Bad Gateway</html>").unwrap();
+    let dest = t.path().join("library/psx/Game");
+
+    assert!(extract_zip(&not_a_zip, &dest).is_err());
+    assert!(!t.path().join("library").exists(), "not even the folders above the game are made");
+}
+
+#[test]
+fn a_game_already_in_the_folder_is_still_there_when_unpacking_a_new_one_fails() {
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("bad.zip");
+    std::fs::write(&zip_path, damaged_game()).unwrap();
+    let platform = t.path().join("psx");
+    let dest = platform.join("Game");
+    std::fs::create_dir_all(dest.join("sub")).unwrap();
+    std::fs::write(dest.join("Game.cue"), b"the old one").unwrap();
+    std::fs::write(dest.join("sub/saves.dat"), b"kept").unwrap();
+
+    assert!(extract_zip(&zip_path, &dest).is_err());
+
+    assert_eq!(std::fs::read(dest.join("Game.cue")).unwrap(), b"the old one");
+    assert_eq!(std::fs::read(dest.join("sub/saves.dat")).unwrap(), b"kept");
+    assert_eq!(names_in(&platform), ["Game"], "no leftovers beside it");
+}
+
+#[test]
+fn a_good_archive_takes_the_place_of_what_was_in_the_folder_instead_of_mixing_with_it() {
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("game.zip");
+    std::fs::write(&zip_path, zip_with(&[("Game.cue", b"new"), ("Disc 2/disc2.bin", b"d2")], false)).unwrap();
+    let platform = t.path().join("psx");
+    let dest = platform.join("Game");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("leftover-of-a-failed-install.bin"), b"stale").unwrap();
+    std::fs::write(dest.join("Game.cue"), b"old").unwrap();
+
+    extract_zip(&zip_path, &dest).unwrap();
+
+    assert_eq!(std::fs::read(dest.join("Game.cue")).unwrap(), b"new");
+    assert_eq!(std::fs::read(dest.join("Disc 2/disc2.bin")).unwrap(), b"d2");
+    assert!(!dest.join("leftover-of-a-failed-install.bin").exists(), "{:?}", names_in(&dest));
+    assert_eq!(names_in(&platform), ["Game"], "no staging or backup folder is left");
+}
+
+#[test]
+fn what_an_earlier_crash_left_in_the_staging_place_does_not_get_into_the_game() {
+    let t = tempfile::tempdir().unwrap();
+    let zip_path = t.path().join("game.zip");
+    std::fs::write(&zip_path, zip_with(&[("Game.cue", b"new")], false)).unwrap();
+    let platform = t.path().join("psx");
+    let stale = platform.join(".Game.extracting");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("half.bin"), b"from the crash").unwrap();
+
+    extract_zip(&zip_path, &platform.join("Game")).unwrap();
+
+    assert_eq!(names_in(&platform.join("Game")), ["Game.cue"]);
+    assert_eq!(names_in(&platform), ["Game"]);
+}
+
+#[tokio::test]
+async fn a_multi_file_rom_whose_archive_is_damaged_installs_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/roms/21/content/Game")).respond_with(ResponseTemplate::new(200).set_body_bytes(damaged_game())).mount(&server).await;
+    let root = tempfile::tempdir().unwrap();
+    let rom = rom_named(true, "psx", "Game", "Game");
+
+    let err = install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await.unwrap_err().to_string().to_lowercase();
+
+    assert!(err.contains("checksum") || err.contains("crc"), "{err}");
+    // The download, its temporary zip, the game folder and the staging folder: none of them is left.
+    assert!(names_in(&root.path().join("psx")).is_empty(), "{:?}", names_in(&root.path().join("psx")));
+}
+
+#[tokio::test]
+async fn a_bios_name_that_leaves_the_bios_folder_is_refused_before_anything_is_fetched() {
+    let server = willing_server().await;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("bios");
+    for name in ["../escaped.bin", "a/../../escaped.bin", "/tmp/escaped.bin", "sub/scph.bin", "", ".."] {
+        let platform: Platform = serde_json::from_value(json!({
+            "id": 5, "slug": "psx", "fs_slug": "psx", "name": "PlayStation",
+            "firmware": [{"id": 9, "platform_id": 5, "file_name": name, "md5_hash": ""}]
+        }))
+        .unwrap();
+        let err = install_bios(&client(&server), &platform, &dir, &mut |_, _| {}).await.unwrap_err().to_string();
+        assert!(err.contains("unsafe firmware name"), "{name:?}: {err}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(!t.path().join("escaped.bin").exists() && !dir.exists());
+}
+
+// ---------------------------------------------------------------------------------------------
+// A name the server has that Windows would mangle is made into one it takes; the server is still
+// asked for the game by its own name
+// ---------------------------------------------------------------------------------------------
+
+/// What the server's `name` is on this machine's disk: as it is anywhere but Windows, where a colon would make a stream.
+fn on_disk(name: &str, windows_name: &str) -> String {
+    if cfg!(windows) { windows_name } else { name }.to_string()
+}
+
+#[tokio::test]
+async fn a_single_file_rom_with_a_colon_is_asked_for_by_its_name_and_saved_under_one_the_disk_takes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path_regex(r"^/api/roms/21/content/Zelda:%20Ocarina%20of%20Time\.z64$")).respond_with(ResponseTemplate::new(200).set_body_bytes(b"ROMDATA".to_vec())).mount(&server).await;
+    let root = tempfile::tempdir().unwrap();
+    let rom = rom_named(false, "n64", "Zelda: Ocarina of Time.z64", "Zelda: Ocarina of Time");
+
+    let installed = install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await.unwrap();
+
+    let want = on_disk("Zelda: Ocarina of Time.z64", "Zelda - Ocarina of Time.z64");
+    assert_eq!(names_in(&root.path().join("n64")), [want.clone()]);
+    assert_eq!(installed.launch_path, root.path().join("n64").join(&want));
+    assert_eq!(installed.path, installed.launch_path);
+    assert_eq!(installed.stem, want.trim_end_matches(".z64"), "an emulator names its saves after this");
+    assert_eq!(std::fs::read(&installed.launch_path).unwrap(), b"ROMDATA");
+}
+
+#[tokio::test]
+async fn a_second_install_of_a_rom_with_a_colon_finds_the_file_the_first_one_made() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path_regex(r"^/api/roms/21/content/Zelda:%20Ocarina%20of%20Time\.z64$")).respond_with(ResponseTemplate::new(200).set_body_bytes(b"ROMDATA".to_vec())).mount(&server).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut rom = rom_named(false, "n64", "Zelda: Ocarina of Time.z64", "Zelda: Ocarina of Time");
+    rom.fs_size_bytes = 7;
+
+    install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await.unwrap();
+    install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await.unwrap();
+
+    assert_eq!(server.received_requests().await.unwrap().len(), 1, "the file is already there, under the name on disk");
+}
+
+#[tokio::test]
+async fn a_multi_file_rom_with_a_colon_is_unpacked_into_a_folder_the_disk_takes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path_regex(r"^/api/roms/21/content/Final%20Fantasy%20VII:%20Disc%201$")).respond_with(ResponseTemplate::new(200).set_body_bytes(zip_with(&[("FF7.cue", b"FILE \"FF7.bin\" BINARY"), ("FF7.bin", b"data")], false))).mount(&server).await;
+    let root = tempfile::tempdir().unwrap();
+    let rom = rom_named(true, "psx", "Final Fantasy VII: Disc 1", "Final Fantasy VII: Disc 1");
+
+    let installed = install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await.unwrap();
+
+    let folder = on_disk("Final Fantasy VII: Disc 1", "Final Fantasy VII - Disc 1");
+    assert_eq!(names_in(&root.path().join("psx")), [folder.clone()], "and no download or staging file beside it");
+    assert_eq!(installed.path, root.path().join("psx").join(&folder));
+    assert_eq!(installed.launch_path, installed.path.join("FF7.cue"), "what is inside the archive keeps its names");
+}
+
+#[tokio::test]
+async fn a_bios_with_a_name_windows_would_mangle_is_installed_under_one_the_disk_takes() {
+    let data = b"BIOSBYTES".to_vec();
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path_regex(r"^/api/firmware/9/content/scph:%205501\.bin$")).respond_with(ResponseTemplate::new(200).set_body_bytes(data.clone())).mount(&server).await;
+    let platform: Platform = serde_json::from_value(json!({
+        "id": 5, "slug": "psx", "fs_slug": "psx", "name": "PlayStation",
+        "firmware": [{"id": 9, "platform_id": 5, "file_name": "scph: 5501.bin", "md5_hash": md5_bytes(&data)}]
+    }))
+    .unwrap();
+    let t = tempfile::tempdir().unwrap();
+
+    let out = install_bios(&client(&server), &platform, t.path(), &mut |_, _| {}).await.unwrap();
+
+    assert_eq!(out[0].status, BiosStatus::Installed);
+    assert_eq!(names_in(t.path()), [on_disk("scph: 5501.bin", "scph - 5501.bin")]);
+}
+
+#[tokio::test]
+async fn a_rom_name_that_is_not_one_files_name_is_still_refused_however_it_could_be_changed() {
+    // A change can make `Zelda: Ocarina` a name, not `a/b` or `..`: nothing is fetched and nothing written.
+    let server = willing_server().await;
+    let root = tempfile::tempdir().unwrap();
+    for rom in [rom_named(false, "n64", "a/../../x: y.z64", "x"), rom_named(false, "n64", "???", "x"), rom_named(true, "n64", "x", "../y: z")] {
+        let ok_on_linux = !cfg!(windows) && rom.fs_name == "???";
+        let r = install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await;
+        assert!(ok_on_linux || r.is_err(), "{:?}", rom.fs_name);
+    }
+    assert!(!root.path().parent().unwrap().join("y: z").exists());
 }

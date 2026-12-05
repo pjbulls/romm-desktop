@@ -7,7 +7,9 @@
 //! the page was doing, and whether it was still reporting after the screen went dark, which is
 //! the difference between a web view that stopped painting and one that crashed or hung.
 //!
-//! It only ever holds counts and timings, never names or addresses, and it is capped.
+//! It only ever holds counts and timings, never names or addresses, and it is capped. That holds for
+//! errors too: one is written here with `Error::for_log`, never with its `Display`, which carries the
+//! address that was asked and the start of what the server answered.
 
 use std::fs;
 use std::io::Write;

@@ -922,3 +922,173 @@ async fn a_heartbeat_read_once_is_not_forgotten_when_the_next_one_fails() {
     assert!(c.capabilities().await.unwrap().snapshots);
     assert_eq!(count(&server, "GET", "/api/heartbeat").await, 1);
 }
+
+// ---- the answer to an upload is read with a time limit too ------------------------------------------
+//
+// Uploads are sent with a client that has no read timeout (see `an_upload_may_outlast_the_read_timeout...`),
+// so the body of the answer, read after the headers, had no limit at all: a server that sent the headers and
+// then stopped held the sync that was waiting for it for ever.
+
+/// A server that answers each request with `body`, sent in `pieces` with `gap` between them. With
+/// `finish: false` it claims more than it sends and then says nothing more, with the connection open.
+/// (Not a `MockServer`: that delays a whole response, and what is wanted here is a stop *after* the headers.)
+fn drip_server(body: String, pieces: usize, gap: std::time::Duration, finish: bool) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut sock) = conn else { return };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                // The request's headers; what it carries is of no interest.
+                let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let claimed = if finish { body.len() } else { body.len() + 1000 };
+                let _ = write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {claimed}\r\n\r\n");
+                for piece in body.as_bytes().chunks(body.len().div_ceil(pieces)) {
+                    let _ = sock.write_all(piece);
+                    let _ = sock.flush();
+                    std::thread::sleep(gap);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(30)); // the connection stays open
+            });
+        }
+    });
+    addr
+}
+
+fn manifest() -> romm_core::api::types::Manifest {
+    romm_core::api::types::Manifest {
+        rom_file_id: 70,
+        channel_id: "chan-1".into(),
+        label: None,
+        expected_current_id: None,
+        parent_snapshot_id: None,
+        save: romm_core::api::types::ManifestSave { hash: "h".into(), shape: "SINGLE".into(), format: "native".into() },
+        is_hardcore: false,
+        approve_hardcore_downgrade: false,
+        emulator: None,
+        emulator_version: None,
+        core: None,
+        core_version: None,
+    }
+}
+
+/// Every kind of upload, against `c`: each result, in the order of the calls. A call that has not come back
+/// after 5 seconds is reported as `None` instead of being waited for, so that a call with no time limit fails the
+/// test and does not hang it.
+async fn every_upload(c: &RommClient) -> Vec<Option<romm_core::Result<()>>> {
+    let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("a.state");
+    std::fs::write(&state, b"state").unwrap();
+    let within = |secs| std::time::Duration::from_secs(secs);
+    vec![
+        tokio::time::timeout(within(5), c.upload_save(&p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.replace_save(9, &p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.upload_state(1, "retroarch", None, "a.state", &state, None)).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.push_snapshot("dev-1", &manifest(), Some(("a.srm".into(), vec![1, 2, 3])))).await.ok().map(|r| r.map(drop)),
+    ]
+}
+
+#[tokio::test]
+async fn a_server_that_stops_in_the_middle_of_its_answer_to_an_upload_fails_the_upload_instead_of_hanging() {
+    let addr = drip_server(save_stored().to_string(), 1, std::time::Duration::ZERO, false);
+    let c = RommClient::new(&format!("http://{addr}"), Some("rmm_t".into()), false).unwrap().with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let started = std::time::Instant::now();
+
+    let results = every_upload(&c).await;
+
+    for (i, r) in results.into_iter().enumerate() {
+        let r = r.unwrap_or_else(|| panic!("upload {i} was still waiting for the end of the answer after 5 s"));
+        let err = r.expect_err("an answer that never ends is not a success").to_string();
+        assert!(err.contains("stopped in the middle of its answer"), "upload {i}: {err}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "four uploads took {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn an_answer_to_an_upload_that_keeps_coming_is_not_cut_off_however_long_it_takes() {
+    // Each wait is shorter than the read timeout, though all of them together are longer: it is going on, not stuck.
+    let addr = drip_server(save_stored().to_string(), 5, std::time::Duration::from_millis(150), true);
+    let c = RommClient::new(&format!("http://{addr}"), Some("rmm_t".into()), false).unwrap().with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
+    let started = std::time::Instant::now();
+    let saved = c.upload_save(&p, vec![1, 2, 3]).await.expect("a slow answer that moves is an answer");
+    assert_eq!(saved.id, 1);
+    assert!(started.elapsed() > std::time::Duration::from_millis(600), "the answer really was slower than the timeout: {:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn an_answer_to_an_upload_is_judged_as_before_once_it_has_been_read() {
+    // The answer is read in full before it is looked at; a refusal still reaches its caller as a status error with
+    // the server's words. (A 200 that is not JSON used to be reported as a network error, "error decoding response
+    // body", though the network had done its part; it is now said to be invalid JSON.)
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(409).set_body_string("slot taken")).mount(&server).await;
+    Mock::given(method("PUT")).and(path("/api/saves/9")).respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>")).mount(&server).await;
+    let c = authed(&server);
+    let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
+    match c.upload_save(&p, vec![1]).await.unwrap_err() {
+        romm_core::Error::Status { status, body, .. } => assert_eq!((status, body.as_str()), (409, "slot taken")),
+        other => panic!("{other:?}"),
+    }
+    let err = c.replace_save(9, &p, vec![1]).await.unwrap_err();
+    assert!(err.to_string().contains("invalid JSON"), "a 200 that is not JSON is an error, not a save: {err}");
+}
+
+#[tokio::test]
+async fn a_snapshot_push_the_server_refuses_with_an_error_page_reports_a_bounded_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/api/snapshots")).respond_with(ResponseTemplate::new(404).set_body_string("é".repeat(600))).mount(&server).await;
+    match authed(&server).push_snapshot("dev-1", &manifest(), None).await.unwrap_err() {
+        romm_core::Error::Status { status: 404, body, .. } => assert_eq!(body, "é".repeat(500), "the first 500 characters"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// ---- play time is not repeated ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn play_time_is_reported_once_because_a_second_report_could_count_it_twice() {
+    // `send_retrying` is for calls that are safe to make twice. This one is not: a 502 or a 504 can come from
+    // a proxy after RomM took the report, and nothing in it tells the repeat from a new session.
+    let play = romm_core::api::types::PlaySession {
+        rom_id: 1,
+        save_slot: None,
+        start_time: "2026-01-09T14:00:00Z".into(),
+        end_time: "2026-01-09T14:30:00Z".into(),
+        duration_ms: 1_800_000,
+    };
+    for status in [500u16, 502, 503, 504] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST")).and(path("/api/play-sessions")).respond_with(ResponseTemplate::new(status).set_body_string("Bad Gateway")).mount(&server).await;
+        let err = authed(&server).ingest_play_sessions("dev-1", std::slice::from_ref(&play)).await.unwrap_err();
+        assert_eq!(err.status(), Some(status), "the real status reaches the caller: {err}");
+        assert_eq!(count(&server, "POST", "/api/play-sessions").await, 1, "{status}: one attempt, not three");
+    }
+}
+
+#[tokio::test]
+async fn play_time_that_the_server_takes_is_sent_as_documented() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST")).and(path("/api/play-sessions")).respond_with(ResponseTemplate::new(201).set_body_json(json!({}))).mount(&server).await;
+    let play = romm_core::api::types::PlaySession {
+        rom_id: 7,
+        save_slot: Some("autosave".into()),
+        start_time: "2026-01-09T14:00:00Z".into(),
+        end_time: "2026-01-09T14:30:00Z".into(),
+        duration_ms: 1_800_000,
+    };
+    authed(&server).ingest_play_sessions("dev-1", &[play]).await.unwrap();
+    let body: Value = server.received_requests().await.unwrap()[0].body_json().unwrap();
+    assert_eq!(body["device_id"], "dev-1");
+    assert_eq!(body["sessions"][0]["rom_id"], 7);
+    assert_eq!(body["sessions"][0]["duration_ms"], 1_800_000);
+}

@@ -23,7 +23,7 @@ use romm_core::state::{LocalRom, State};
 use romm_core::states::{self, StateOptions, StateReport, StateView};
 use romm_core::session::SyncCtx;
 use romm_core::sync::{saves_overview, ConflictPolicy, SaveView, SyncReport};
-use romm_core::{browse, platforms as plat, profiles, retroarch, session, versions};
+use romm_core::{browse, covers, platforms as plat, profiles, retroarch, session, versions};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State as TauriState};
 use tokio::sync::{Mutex, RwLock};
@@ -163,6 +163,12 @@ impl AppState {
 
     /// The signed-in user, from the short-lived cache unless `force`.
     async fn me(&self, client: &RommClient, force: bool) -> CmdResult<Me> {
+        self.me_or_error(client, force).await.map_err(s)
+    }
+
+    /// `me` with the error itself, for a caller that writes what went wrong to the diagnostics log: that
+    /// is done with `Error::for_log`, and `me` has already turned the error into the text for the screen.
+    async fn me_or_error(&self, client: &RommClient, force: bool) -> Result<Me, romm_core::Error> {
         if !force {
             if let Some((at, me)) = &*self.ra_me.lock().await {
                 if at.elapsed() < RA_ME_TTL {
@@ -170,7 +176,7 @@ impl AppState {
                 }
             }
         }
-        let me = client.me().await.map_err(s)?;
+        let me = client.me().await?;
         *self.ra_me.lock().await = Some((Instant::now(), me.clone()));
         Ok(me)
     }
@@ -218,8 +224,9 @@ impl AppState {
                 Ok(Loaded { roms, refresh_error: None })
             }
             Err(e) => {
+                // The screen gets the whole error; the log only what `for_log` keeps of it (no address, no body).
+                self.diag.app(&format!("library failed after {} ms: {}", began.elapsed().as_millis(), e.for_log()));
                 let e = s(e);
-                self.diag.app(&format!("library failed after {} ms: {e}", began.elapsed().as_millis()));
                 let _ = app.emit("romm://library", LibraryEvent { phase: "failed", loaded: 0, total: None, error: Some(e.clone()) });
                 match &*slot {
                     Some(c) => Ok(Loaded { roms: c.roms.clone(), refresh_error: Some(e) }),
@@ -759,49 +766,49 @@ async fn load_library(app: AppHandle, st: TauriState<'_, AppState>, force: Optio
     }
 }
 
-fn mime_for(ext: &str) -> &'static str {
-    match ext {
-        "webp" => "image/webp",
-        "png" => "image/png",
-        "gif" => "image/gif",
-        _ => "image/jpeg",
-    }
-}
-
-fn data_url(bytes: &[u8], ext: &str) -> String {
-    format!("data:{};base64,{}", mime_for(ext), base64::engine::general_purpose::STANDARD.encode(bytes))
+fn data_url(bytes: &[u8], mime: &str) -> String {
+    format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Cover art as a data URL (cached on disk). `None` means "show a placeholder".
+///
+/// What is shown, and what is kept, is only what turns out to be an image (see `covers::image_mime`): a
+/// server can answer a path it has no cover for with a page and a 200, and that is not cached as a cover.
+/// The cache is per server (`covers::cache_file`), and a signed-out app has none.
 #[tauri::command]
 async fn cover(st: TauriState<'_, AppState>, rom_id: i64, path: String) -> CmdResult<Option<String>> {
-    let clean = path.split('?').next().unwrap_or(&path).to_string();
-    let ext = clean.rsplit('.').next().unwrap_or("jpg").to_ascii_lowercase();
-    let ext = if ["webp", "png", "gif", "jpg", "jpeg"].contains(&ext.as_str()) { ext } else { "jpg".to_string() };
-    let dir = st.dirs.data_dir.join("covers");
-    let mut hash = 0xcbf29ce484222325u64; // FNV-1a over the path so a changed cover invalidates the cache
-    for b in path.bytes() {
-        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
-    }
-    let file = dir.join(format!("{rom_id}-{hash:016x}.{ext}"));
+    // From the settings, not the client: what was cached is shown when the server can't be reached too.
+    let Some(server) = st.cfg.read().await.server_url.clone() else { return Ok(None) };
+    let file = covers::cache_file(&st.dirs.data_dir.join("covers"), &server, rom_id, &path);
     if let Ok(bytes) = std::fs::read(&file) {
-        return Ok(Some(data_url(&bytes, &ext)));
+        match covers::image_mime(&bytes) {
+            Some(mime) => return Ok(Some(data_url(&bytes, mime))),
+            // Not what it should be (damaged, or kept by something else): not shown, and not kept.
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
     }
     let Ok(client) = st.client().await else { return Ok(None) };
     match client.fetch_asset(&path).await {
-        Ok((bytes, _)) if !bytes.is_empty() => {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(&file, &bytes);
-            Ok(Some(data_url(&bytes, &ext)))
-        }
-        _ => Ok(None),
+        Ok((bytes, _)) => match covers::image_mime(&bytes) {
+            Some(mime) => {
+                // Only under the server it came from: the client can be one signed in to another while this ran.
+                if client.base_url() == server {
+                    let _ = romm_core::saves::write_atomic(&file, &bytes);
+                }
+                Ok(Some(data_url(&bytes, mime)))
+            }
+            None => Ok(None),
+        },
+        Err(_) => Ok(None),
     }
 }
 
 // ------------------------------------------------------------------ RetroAchievements
 //
 // Badge images need no command of their own: they are ordinary server assets, so the UI loads
-// them through `cover` (authenticated fetch + on-disk cache keyed by path).
+// them through `cover` (authenticated fetch + on-disk cache keyed by server and path).
 
 fn ra_cache_file(dirs: &AppDirs, rom_id: i64) -> PathBuf {
     dirs.data_dir.join("achievements").join(format!("{rom_id}.json"))
@@ -861,10 +868,10 @@ async fn refresh_ra_after_play(app: &AppHandle, st: &AppState) {
     // its own result.
     let Ok(_busy) = st.busy(RA_REFRESH) else { return };
     let Ok(client) = st.client().await else { return }; // not signed in
-    let me = match st.me(&client, false).await {
+    let me = match st.me_or_error(&client, false).await {
         Ok(me) => me,
         Err(e) => {
-            st.diag.app(&format!("ra refresh after play: couldn't read the profile: {e}"));
+            st.diag.app(&format!("ra refresh after play: couldn't read the profile: {}", e.for_log()));
             return;
         }
     };
@@ -882,7 +889,7 @@ async fn refresh_ra_after_play(app: &AppHandle, st: &AppState) {
             st.ra_refresh_refused.store(true, Ordering::Relaxed);
             st.diag.app("ra refresh after play: RomM refused (this token lacks me.write); not asking again until the next sign-in");
         }
-        Err(e) => st.diag.app(&format!("ra refresh after play: failed: {e}")),
+        Err(e) => st.diag.app(&format!("ra refresh after play: failed: {}", e.for_log())),
     }
 }
 
@@ -1354,6 +1361,8 @@ pub fn run() {
             // A state from before servers were recorded is that of the one signed in to.
             let db = State::load_for(&dirs.state_file(), cfg.server_url.as_deref())?;
             let client = cfg.client(&dirs);
+            // Covers kept before the cache was per server belong to no server and are never read again.
+            covers::remove_unkeyed_entries(&dirs.data_dir.join("covers"));
             let diag = Arc::new(Diag::new(&dirs));
             if let Err(why) = &client {
                 diag.app(&format!("not signed in: {why}"));

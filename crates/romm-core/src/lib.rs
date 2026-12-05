@@ -4,6 +4,7 @@ pub mod achievements;
 pub mod api;
 pub mod browse;
 pub mod config;
+pub mod covers;
 pub mod detect;
 pub mod diagnostics;
 pub mod emu_settings;

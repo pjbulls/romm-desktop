@@ -50,10 +50,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a response may go silent between two reads of its body. A download that is moving, however
 /// slowly, is never cut off by this; one that has stopped is.
 ///
-/// Not for uploads. `reqwest` also applies it to the wait for the response *headers*, as one timer
-/// that starts with the request and that nothing resets, and an upload's headers come only after its
-/// whole body has gone out and the server has dealt with it. Uploads are sent with `upload_http`,
-/// which has no read timeout, and are bounded by `upload_limit` instead (see `send_upload`).
+/// Not for sending an upload. `reqwest` also applies it to the wait for the response *headers*, as one
+/// timer that starts with the request and that nothing resets, and an upload's headers come only after
+/// its whole body has gone out and the server has dealt with it. Uploads are sent with `upload_http`,
+/// which has no read timeout, and are bounded by `upload_limit` instead (see `send_upload`). That leaves
+/// the *answer's* body with no limit at all, so `send_upload` reads it itself, with this timeout between
+/// reads, as soon as the headers are in (see `UploadAnswer`).
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a server may take to begin answering (its response headers). `reqwest` has no timeout
 /// for this step that leaves the body alone, and everything that holds a turn (see `send`) is
@@ -128,11 +130,60 @@ pub fn cleartext_warning(base_url: &str) -> Option<String> {
     ))
 }
 
+/// The error for a response that says no: its status and address, and at most the first 500 bytes of its
+/// body (an error page can be anything), cut where a character ends. `String::truncate` panics when handed
+/// an offset inside one, and an error page is exactly where a multibyte character can land on byte 500.
+fn status_error(status: u16, url: String, mut body: String) -> Error {
+    body.truncate(body.floor_char_boundary(500));
+    Error::Status { status, url, body }
+}
+
+/// What a server answered an upload with, read in full by `RommClient::send_upload`.
+///
+/// It stands in for the `Response`, whose body would be read with no time limit on it (see `READ_TIMEOUT`),
+/// and has what the callers read from one: the status, the body as JSON or as text, and the error a
+/// refusal makes.
+struct UploadAnswer {
+    status: u16,
+    url: String,
+    body: Vec<u8>,
+}
+
+impl UploadAnswer {
+    fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// This answer, or the error it is when it is not a success (as `RommClient::check` does for a response).
+    fn check(self) -> Result<Self> {
+        if self.is_success() {
+            Ok(self)
+        } else {
+            Err(self.error())
+        }
+    }
+
+    fn error(&self) -> Error {
+        status_error(self.status, self.url.clone(), self.text())
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+}
+
 #[derive(Clone)]
 pub struct RommClient {
     http: reqwest::Client,
     /// What uploads are sent with: the same as `http` but with no read timeout. See `READ_TIMEOUT`.
     upload_http: reqwest::Client,
+    /// How long the answer to an upload may go silent between two reads of its body; `http`'s read timeout
+    /// does that for everything else. See `UploadAnswer`.
+    read_timeout: Duration,
     /// Whether `http` was built to accept certificates it can't verify; kept so `with_read_timeout` can
     /// rebuild it.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -227,6 +278,7 @@ impl RommClient {
         Ok(Self {
             http: build_http(accept_invalid_certs, Some(READ_TIMEOUT))?,
             upload_http: build_http(accept_invalid_certs, None)?,
+            read_timeout: READ_TIMEOUT,
             #[cfg(any(test, feature = "test-hooks"))]
             accept_invalid_certs,
             base: normalize_base_url(base_url)?,
@@ -303,7 +355,11 @@ impl RommClient {
     ///
     /// `rb` must come from `upload_http`: that limit is the only one an upload has, and a request from
     /// `http` would be cut off by `READ_TIMEOUT` long before it for anything slow or large.
-    async fn send_upload(&self, rb: reqwest::RequestBuilder, bytes: u64) -> Result<Response> {
+    ///
+    /// What comes back is the answer read to its end, not a response with its body still to be read:
+    /// `upload_http` has no read timeout, so a server that sent the headers and then stopped would hold
+    /// whoever read the body for ever. The body is read here, once, with `read_timeout` between reads.
+    async fn send_upload(&self, rb: reqwest::RequestBuilder, bytes: u64) -> Result<UploadAnswer> {
         let turn = self.gate.lock().await;
         let other_programs = self.process_turn().await;
         let limit = upload_limit(bytes);
@@ -322,8 +378,23 @@ impl RommClient {
         })
         .await;
         match done {
-            Ok(r) => Ok(r?),
+            Ok(r) => self.read_answer(r?).await,
             Err(_) => Err(Error::msg(format!("the upload did not finish within {} seconds", limit.as_secs()))),
+        }
+    }
+
+    /// The body of an upload's answer, read in full, giving up when `read_timeout` passes with nothing coming.
+    async fn read_answer(&self, mut resp: Response) -> Result<UploadAnswer> {
+        let (status, url) = (resp.status().as_u16(), resp.url().to_string());
+        let mut body = Vec::new();
+        loop {
+            match tokio::time::timeout(self.read_timeout, resp.chunk()).await {
+                Ok(chunk) => match chunk? {
+                    Some(chunk) => body.extend_from_slice(&chunk),
+                    None => return Ok(UploadAnswer { status, url, body }),
+                },
+                Err(_) => return Err(Error::msg(format!("the server stopped in the middle of its answer to the upload (nothing came for {:?})", self.read_timeout))),
+            }
         }
     }
 
@@ -364,8 +435,10 @@ impl RommClient {
     /// token (the CLI, a second window) or from RomM's own background work.
     ///
     /// Only for calls that are safe to make twice: reads, registering a device, negotiating and
-    /// completing a sync session. Never for uploads, which could be stored twice. A request whose
-    /// body cannot be copied is sent once.
+    /// completing a sync session. Never for uploads, which could be stored twice, and never for
+    /// reporting play time (`ingest_play_sessions`): a report carries nothing that tells a second copy
+    /// of it from a second session, and an error from a proxy can come after the server took the first,
+    /// so repeating it could count the time twice. A request whose body cannot be copied is sent once.
     async fn send_retrying(&self, rb: reqwest::RequestBuilder) -> Result<Response> {
         let mut waits = RETRY_WAITS_MS.iter();
         loop {
@@ -388,11 +461,7 @@ impl RommClient {
         }
         let status = resp.status().as_u16();
         let url = resp.url().to_string();
-        let mut body = resp.text().await.unwrap_or_default();
-        // At most 500 bytes, cut where a character ends: `truncate` panics when handed an offset
-        // inside one, and an error page is exactly where a multibyte character can land on byte 500.
-        body.truncate(body.floor_char_boundary(500));
-        Err(Error::Status { status, url, body })
+        Err(status_error(status, url, resp.text().await.unwrap_or_default()))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, segments: &[&str], query: &[(&str, String)]) -> Result<T> {
@@ -649,10 +718,10 @@ impl RommClient {
         let size = bytes.len() as u64;
         let part = multipart::Part::bytes(bytes).file_name(p.file_name.clone());
         let form = multipart::Form::new().part("saveFile", part);
-        let resp = self
+        let answer = self
             .send_upload(self.authed(self.upload_http.post(self.url(&["saves"])?).query(&q).multipart(form)), size)
             .await?;
-        Ok(Self::check(resp).await?.json().await?)
+        answer.check()?.json()
     }
 
     /// Replace a save this device created. RomM applies no conflict guard here.
@@ -661,10 +730,10 @@ impl RommClient {
         let size = bytes.len() as u64;
         let part = multipart::Part::bytes(bytes).file_name(p.file_name.clone());
         let form = multipart::Form::new().part("saveFile", part);
-        let resp = self
+        let answer = self
             .send_upload(self.authed(self.upload_http.put(self.url(&["saves", &save_id.to_string()])?).query(&q).multipart(form)), size)
             .await?;
-        Ok(Self::check(resp).await?.json().await?)
+        answer.check()?.json()
     }
 
     /// The URL of a server-relative path (`/assets/...`, `/api/saves/3/content?...`) as the server named it.
@@ -714,18 +783,17 @@ impl RommClient {
             form = form.part("save", multipart::Part::bytes(bytes).file_name(name).mime_str("application/octet-stream").map_err(Error::Http)?);
         }
         let url = self.url(&["snapshots"])?;
-        let resp = self.send_upload(self.authed(self.upload_http.post(url).query(&[("device_id", device_id)]).multipart(form)), size).await?;
-        let status = resp.status().as_u16();
+        let answer = self.send_upload(self.authed(self.upload_http.post(url).query(&[("device_id", device_id)]).multipart(form)), size).await?;
+        let status = answer.status;
         match status {
-            200 | 201 => Ok(PushOutcome::Written { snapshot: resp.json().await?, created: status == 201 }),
+            200 | 201 => Ok(PushOutcome::Written { snapshot: answer.json()?, created: status == 201 }),
             409 => {
-                let conflict: PushConflict = resp.json().await.unwrap_or_default();
+                let conflict: PushConflict = answer.json().unwrap_or_default();
                 Ok(if conflict.hardcore_downgrade { PushOutcome::HardcoreDowngrade } else { PushOutcome::Conflict(Box::new(conflict)) })
             }
             400 | 404 => {
                 // Both carry a body that says what to do next; anything else about them is an error.
-                let url = resp.url().to_string();
-                let body = resp.text().await.unwrap_or_default();
+                let body = answer.text();
                 if status == 400 {
                     #[derive(serde::Deserialize)]
                     struct Missing {
@@ -738,9 +806,10 @@ impl RommClient {
                 } else if body.contains("Parent snapshot not found") {
                     return Ok(PushOutcome::ParentMissing);
                 }
-                Err(Error::Status { status, url, body: body.chars().take(500).collect() })
+                Err(Error::Status { status, url: answer.url, body: body.chars().take(500).collect() })
             }
-            _ => Err(Self::check(resp).await.err().unwrap_or_else(|| Error::msg(format!("unexpected answer {status} to a snapshot push")))),
+            _ if answer.is_success() => Err(Error::msg(format!("unexpected answer {status} to a snapshot push"))),
+            _ => Err(answer.error()),
         }
     }
 
@@ -757,9 +826,14 @@ impl RommClient {
 
     /// Reports play sessions on their own, which RomM 5.5 takes apart from a sync session (snapshot sync
     /// has none, and the older way of reporting them rode on one).
+    ///
+    /// Sent once, not through `send_retrying`: this is not one of the calls that are safe to make twice.
+    /// Nothing in the report tells a second copy of it from a new session, and a 502 or 504 can come from
+    /// a proxy after RomM stored the first, so a repeat could add the play time again. A failure is
+    /// reported to the caller, who says so in the sync report.
     pub async fn ingest_play_sessions(&self, device_id: &str, sessions: &[PlaySession]) -> Result<()> {
         let body = serde_json::json!({ "device_id": device_id, "sessions": sessions });
-        let resp = self.send_retrying(self.authed(self.http.post(self.url(&["play-sessions"])?).json(&body))).await?;
+        let resp = self.send(self.authed(self.http.post(self.url(&["play-sessions"])?).json(&body))).await?;
         Self::check(resp).await?;
         Ok(())
     }
@@ -802,8 +876,8 @@ impl RommClient {
                 .post(self.url(&["states"])?)
                 .query(&[("rom_id", rom_id.to_string()), ("emulator", emulator.to_string())]),
         };
-        let resp = self.send_upload(self.authed(rb.multipart(form)), size).await?;
-        Ok(Self::check(resp).await?.json().await?)
+        let answer = self.send_upload(self.authed(rb.multipart(form)), size).await?;
+        answer.check()?.json()
     }
 
     pub async fn download_state(
@@ -873,9 +947,11 @@ impl RommClient {
         self
     }
 
-    /// Replaces the read timeout of ordinary calls; uploads have none (see `READ_TIMEOUT`).
+    /// Replaces the read timeout of ordinary calls and of the answers to uploads. Sending an upload has
+    /// none (see `READ_TIMEOUT`).
     pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
         self.http = build_http(self.accept_invalid_certs, Some(timeout))?;
+        self.read_timeout = timeout;
         Ok(self)
     }
 }

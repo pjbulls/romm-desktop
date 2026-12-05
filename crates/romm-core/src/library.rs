@@ -10,7 +10,7 @@ use crate::api::types::{Platform, Rom};
 use crate::api::RommClient;
 use crate::error::{Error, Result};
 use crate::resolve::Resolver;
-use crate::saves::{md5_file, safe_component, safe_rel};
+use crate::saves::{local_component, md5_file, safe_component};
 use crate::state::LocalRom;
 use crate::sync::EmuEnv;
 
@@ -51,15 +51,39 @@ pub fn find_launch_file(dir: &Path) -> Option<PathBuf> {
 /// Unpacks a multi-file ROM's zip into `dest`, entry by entry, straight from the file on disk to
 /// the files it holds. Neither the archive nor any one entry is ever held in memory: a disc image
 /// is several GB, and the machine this runs on is somebody's desktop.
+///
+/// All or nothing. The entries go into a hidden folder beside `dest` (`.<name>.extracting`) and that
+/// folder takes `dest`'s place only once every entry is out, so an archive that turns out to be
+/// damaged, unsafe or too big for the disk leaves no half-unpacked game behind for `find_launch_file`
+/// to pick a file from. A `dest` that is already there is replaced, not added to (a leftover from an
+/// install that failed before this was so would otherwise mix with the new one); if it can't be put in
+/// place, what was there is put back.
 pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
+    let staging = sibling(dest, ".extracting").ok_or_else(|| Error::msg(format!("{} has no folder name to unpack into", dest.display())))?;
+    // Opened first, so that a file that is not an archive at all touches nothing.
+    let mut ar = zip::ZipArchive::new(BufReader::new(fs::File::open(zip_path)?))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // What a crash in the middle of an earlier unpacking left.
+    remove_any(&staging);
+    fs::create_dir(&staging)?;
+    let placed = unpack(&mut ar, &staging).and_then(|()| put_in_place(&staging, dest));
+    if placed.is_err() {
+        remove_any(&staging);
+    }
+    placed
+}
+
+/// Writes every entry of `ar` under `root`.
+fn unpack(ar: &mut zip::ZipArchive<BufReader<fs::File>>, root: &Path) -> Result<()> {
     /// Large enough to keep the disk busy, small enough to be nothing next to a disc image.
     const COPY_BUF: usize = 1 << 20;
-    let mut ar = zip::ZipArchive::new(BufReader::new(fs::File::open(zip_path)?))?;
     for i in 0..ar.len() {
         let mut entry = ar.by_index(i)?;
         let rel = crate::saves::entry_path(&entry)
             .ok_or_else(|| Error::msg(format!("unsafe path in ROM archive: {}", crate::saves::entry_label(&entry))))?;
-        let out = dest.join(rel);
+        let out = root.join(rel);
         if entry.is_dir() {
             fs::create_dir_all(&out)?;
             continue;
@@ -76,6 +100,43 @@ pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Makes `staging` be `dest`. Whatever `dest` was is kept aside while that is done and removed after,
+/// or put back if it fails: the folder holds the old game or the new one, never neither.
+fn put_in_place(staging: &Path, dest: &Path) -> Result<()> {
+    let aside = sibling(dest, ".replaced").ok_or_else(|| Error::msg("no folder name"))?;
+    // `symlink_metadata`: a link that points nowhere is still in the way.
+    let replacing = fs::symlink_metadata(dest).is_ok();
+    if replacing {
+        remove_any(&aside);
+        fs::rename(dest, &aside)?;
+    }
+    if let Err(e) = fs::rename(staging, dest) {
+        if replacing {
+            let _ = fs::rename(&aside, dest);
+        }
+        return Err(e.into());
+    }
+    if replacing {
+        remove_any(&aside); // best effort: the game is installed either way
+    }
+    Ok(())
+}
+
+/// `.<name><tag>` in the folder `path` is in.
+fn sibling(path: &Path, tag: &str) -> Option<PathBuf> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name()?);
+    name.push(tag);
+    Some(path.with_file_name(name))
+}
+
+/// Removes a file, a folder or a link, if there is one; says nothing if there is not or it can't be.
+fn remove_any(path: &Path) {
+    if fs::remove_file(path).is_err() {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 /// Download a ROM into `<rom_dir>/<platform folder>/`.
 ///
 /// Single-file ROMs are saved as-is (a `.zip` ROM stays zipped; arcade sets need that).
@@ -88,14 +149,17 @@ pub async fn install_rom(
 ) -> Result<LocalRom> {
     // Both names come from the server and become directories under `rom_dir`. A name that climbs out
     // of it (`..`) or replaces it (an absolute path replaces the base in `join`) would put the
-    // download, and later the uninstall's `remove_dir_all`, anywhere the user can write.
+    // download, and later the uninstall's `remove_dir_all`, anywhere the user can write. The platform's
+    // is refused if it is not a name for one folder; the game's own folder or file is that too, but a
+    // name Windows would mangle (`Zelda: Ocarina of Time`) is made into one it takes (`local_component`).
+    // The server is still asked for the game by its own name, and the rest goes by the name on disk.
     let platform_dir = rom_dir.join(
         safe_component(&rom.platform_fs_slug)
             .ok_or_else(|| Error::msg(format!("the server gave an unsafe platform folder name ({:?}); nothing was downloaded", rom.platform_fs_slug)))?,
     );
     let (path, launch_path) = if rom.has_multiple_files {
         let folder_name = if rom.fs_name_no_ext.is_empty() { &rom.fs_name } else { &rom.fs_name_no_ext };
-        let folder_name = safe_component(folder_name)
+        let folder_name = local_component(folder_name)
             .ok_or_else(|| Error::msg(format!("the server gave an unsafe folder name for this ROM ({folder_name:?}); nothing was downloaded")))?;
         let folder_name = folder_name.to_string_lossy().into_owned();
         let folder = platform_dir.join(&folder_name);
@@ -111,7 +175,11 @@ pub async fn install_rom(
             .ok_or_else(|| Error::msg(format!("no playable file found in {}", folder.display())))?;
         (folder, launch)
     } else {
-        let dest = platform_dir.join(safe_rel(&rom.fs_name).ok_or_else(|| Error::msg("unsafe ROM file name"))?);
+        // One file name, as the download asks the server for it (a single path segment): `local_component`, not
+        // `safe_rel`, which would also let a name with depth through, and has nothing to find at the server.
+        let dest = platform_dir.join(
+            local_component(&rom.fs_name).ok_or_else(|| Error::msg(format!("the server gave an unsafe file name for this ROM ({:?}); nothing was downloaded", rom.fs_name)))?,
+        );
         let already = fs::metadata(&dest).map(|m| rom.fs_size_bytes > 0 && m.len() == rom.fs_size_bytes).unwrap_or(false);
         if !already {
             client.download_rom(rom, &dest, progress).await?;
@@ -222,8 +290,9 @@ pub async fn install_bios(
 ) -> Result<Vec<BiosOutcome>> {
     let mut out = Vec::new();
     for fw in platform.firmware.iter().filter(|f| !f.missing_from_fs) {
-        let rel = safe_rel(&fw.file_name).ok_or_else(|| Error::msg(format!("unsafe firmware name: {}", fw.file_name)))?;
-        let dest = dest_dir.join(rel);
+        // One file name, for the same reason as a ROM's in `install_rom`.
+        let name = local_component(&fw.file_name).ok_or_else(|| Error::msg(format!("unsafe firmware name: {}", fw.file_name)))?;
+        let dest = dest_dir.join(name);
         let want = fw.md5_hash.to_ascii_lowercase();
         if dest.is_file() && !want.is_empty() && md5_file(&dest)? == want {
             out.push(BiosOutcome { file: fw.file_name.clone(), status: BiosStatus::AlreadyPresent });
