@@ -559,7 +559,7 @@ unsafe extern "C" fn write_cb(ctx: *mut c_void, rel: *const c_char, data: *const
         let ctx = &*(ctx as *const FsCtx);
         let rel = CStr::from_ptr(rel).to_str().ok()?;
         let bytes: &[u8] = if len == 0 { &[] } else { std::slice::from_raw_parts(data, len) };
-        saves::write_atomic(&ctx.root.join(rel), bytes).ok()
+        crate::fsio::write_atomic(&ctx.root.join(rel), bytes).ok()
     }));
     if matches!(r, Ok(Some(()))) {
         0

@@ -176,7 +176,7 @@ export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
                         <li key={s.name}>
                           <div className="row-main">
                             <span className="row-name">{s.name}</span>
-                            <span className="muted small">{formatBytes(s.local_size ?? s.server_size)} · {timeAgo(s.local_modified ?? s.server_updated_at)}</span>
+                            <span className="muted small">{formatBytes(s.localSize ?? s.serverSize)} · {timeAgo(s.localModified ?? s.serverUpdatedAt)}</span>
                           </div>
                           <span className={`chip chip-${STATE_STATUS[s.status].tone}`}>{STATE_STATUS[s.status].label}</span>
                         </li>

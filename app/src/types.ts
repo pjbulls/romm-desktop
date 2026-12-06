@@ -1,4 +1,4 @@
-// Mirrors the DTOs in src-tauri/src/lib.rs (camelCase) and romm-core (snake_case for SaveView/StateView).
+// Mirrors the DTOs in src-tauri/src/lib.rs and romm-core, all camelCase except the achievements ones (snake_case: they are also kept on disk as the offline copy).
 
 export interface Status {
   loggedIn: boolean;
@@ -164,10 +164,10 @@ export type StateStatus = "in_sync" | "local_newer" | "server_newer" | "local_on
 
 export interface StateView {
   name: string;
-  local_size: number | null;
-  local_modified: string | null;
-  server_size: number | null;
-  server_updated_at: string | null;
+  localSize: number | null;
+  localModified: string | null;
+  serverSize: number | null;
+  serverUpdatedAt: string | null;
   status: StateStatus;
 }
 
@@ -245,7 +245,7 @@ export type SettingsTab = "general" | "controller" | "connection";
 /** The tabs of the Emulators & BIOS page. */
 export type EmulatorsTab = "executables" | "bios" | "mapping" | "settings";
 
-/** Mirrors `romm_core::achievements` (snake_case, passed through as-is like SaveView/StateView). */
+/** Mirrors `romm_core::achievements` (snake_case, passed through as-is; the offline copy on disk has the same names). */
 export type RaState = "ready" | "no_set" | "not_linked";
 
 export interface Achievement {

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::types::DeviceRegistration;
 use crate::api::{RommClient, CLIENT_SLUG};
 use crate::error::{Error, Result};
-use crate::saves::write_atomic;
+use crate::fsio::write_atomic;
 use crate::shared::{merge3, FileLock, LOCK_WAIT};
 use crate::states::StateOptions;
 pub use crate::token_store::{delete_token, load_token, read_token, store_token, TokenStorage};

@@ -1,5 +1,10 @@
 //! Tauri backend. Every command is a thin wrapper over `romm-core`; the long-running ones
 //! (install, play, sync) run as background jobs and report through `romm://…` events.
+//!
+//! What a sign-in changes, and what a sync of an installed game makes of its outcome, is decided in
+//! the core (`login::Connected::commit`, `session::sync_installed`), so the CLI, which does the same
+//! things, cannot do them differently. What is left here is what only the app has: its locks and busy
+//! claims, the copy of the records a sync works on, and the events.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -11,7 +16,7 @@ use base64::Engine;
 use romm_core::achievements::{self, AchievementsView};
 use romm_core::api::types::{Me, Platform, Rom};
 use romm_core::api::{normalize_base_url, RommClient};
-use romm_core::config::{delete_token, store_token, AppDirs, Config};
+use romm_core::config::{AppDirs, Config};
 use romm_core::detect::Installed;
 use romm_core::diagnostics::{self, LogFile, Watchdog};
 use romm_core::emu_settings;
@@ -21,7 +26,7 @@ use romm_core::report::TransferReport;
 use romm_core::resolve::Resolver;
 use romm_core::state::{LocalRom, State};
 use romm_core::states::{self, StateOptions, StateReport, StateView};
-use romm_core::session::SyncCtx;
+use romm_core::session::{GameOutcome, SyncCtx, SyncTotals};
 use romm_core::sync::{saves_overview, ConflictPolicy, SaveView, SyncReport};
 use romm_core::{browse, covers, platforms as plat, profiles, retroarch, session, versions};
 use serde::{Deserialize, Serialize};
@@ -236,9 +241,21 @@ impl AppState {
         }
     }
 
+    /// Changes the configuration and saves it, under one write lock. Every change to it goes through here
+    /// or `try_update_cfg`, so they all lock, change and save the same way.
     async fn update_cfg(&self, f: impl FnOnce(&mut Config)) -> CmdResult<()> {
+        self.try_update_cfg(|c| {
+            f(c);
+            Ok(())
+        })
+        .await
+    }
+
+    /// `update_cfg` for a change that can be refused: a change that fails is not saved (the closure
+    /// refuses before it changes anything, as `Config::set_emulator_path` and `plat::set_choice` do).
+    async fn try_update_cfg(&self, f: impl FnOnce(&mut Config) -> CmdResult<()>) -> CmdResult<()> {
         let mut cfg = self.cfg.write().await;
-        f(&mut cfg);
+        f(&mut cfg)?;
         cfg.save(&self.dirs).map_err(s)
     }
 
@@ -603,21 +620,22 @@ async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<Statu
     let connected = login::connect(&args.server, credentials, args.insecure).await.map_err(s)?;
     let client = connected.client.clone();
 
-    let stored = store_token(&st.dirs, &connected.token).map_err(s)?;
-    let url = client.base_url().to_string();
-    // Before anything else is committed: from here the app is on this server, and what it has recorded
-    // must be this server's. A different server than the records are of starts them afresh.
-    let fresh_start = st.db.lock().await.bind_server(&url, &st.dirs.state_file(), &st.dirs.previous_servers_dir());
-    st.update_cfg(|c| c.set_server(&url, args.insecure, args.device_name.clone().filter(|n| !n.trim().is_empty()))).await?;
+    // Keeping the token, moving the records over and pointing the configuration at the server are one step
+    // in the core, in the order it fixes (the CLI takes the same step). The configuration is locked first:
+    // waiting for it can mean waiting out a device registration, which is on the network, and nothing
+    // that reads the records should be held up behind that. Nothing here takes the two the other way round.
+    let done = {
+        let mut cfg = st.cfg.write().await;
+        let mut db = st.db.lock().await;
+        connected.commit(&st.dirs, &mut cfg, Some(&mut db), args.insecure, args.device_name.clone()).map_err(s)?
+    };
     *st.client.write().await = Some(client.clone());
     st.forget_ra().await;
     st.forget_library().await;
     st.device_id(&client).await?;
 
-    // Besides the server's own warnings: the token went to a file because the OS keychain was out of reach.
-    let mut warnings = connected.warnings();
-    warnings.extend(stored.warning(&st.dirs));
-    warnings.extend(fresh_start);
+    // The warnings and the notes about the records are shown alike.
+    let warnings = done.warnings.into_iter().chain(done.notes).collect();
     Ok(status_of(&st, warnings).await)
 }
 
@@ -626,21 +644,11 @@ async fn logout(st: TauriState<'_, AppState>) -> CmdResult<StatusDto> {
     // The connection is dropped whatever becomes of the token, since this app stops using it either way.
     // But a token that could not be removed (a locked keychain) is still a working credential for the
     // user's server, so that is reported rather than swallowed; the page shows it.
-    let removal = delete_token(&st.dirs);
     *st.client.write().await = None;
     st.forget_ra().await;
     st.forget_library().await;
-    st.update_cfg(|c| {
-        c.server_url = None;
-        c.device_id = None;
-    })
-    .await?;
-    let warnings = removal
-        .err()
-        .map(|e| format!("{e}. You can revoke the token in RomM under Profile \u{2192} Client API Tokens."))
-        .into_iter()
-        .collect();
-    Ok(status_of(&st, warnings).await)
+    let warning = login::sign_out(&st.dirs, &mut *st.cfg.write().await).map_err(s)?;
+    Ok(status_of(&st, warning.into_iter().collect()).await)
 }
 
 #[tauri::command]
@@ -649,7 +657,7 @@ async fn platforms(st: TauriState<'_, AppState>) -> CmdResult<Vec<PlatformDto>> 
     let list: Vec<Platform> = client.platforms().await.map_err(s)?;
     let cfg = st.cfg.read().await.clone();
     let resolver = Resolver::new(&cfg);
-    // Detect each emulator once, not once per platform.
+    // Detect each emulator once, not once per platform: everything below reads this, and none of it asks again.
     let installed: std::collections::HashMap<String, bool> =
         profiles::builtin().into_iter().map(|p| { let ok = resolver.installed(&p).is_some(); (p.id, ok) }).collect();
     // RetroArch cores count as installed only if the core file is actually present.
@@ -674,7 +682,7 @@ async fn platforms(st: TauriState<'_, AppState>) -> CmdResult<Vec<PlatformDto>> 
                 name: p.title().to_string(),
                 rom_count: games_per_platform.as_ref().map_or(p.rom_count, |m| m.get(&p.id).copied().unwrap_or(0)),
                 firmware_count: p.firmware.len(),
-                emulator_installed: profile.as_ref().is_some_and(|pr| resolver.installed(pr).is_some()),
+                emulator_installed: profile.as_ref().is_some_and(|pr| installed.get(&pr.id).copied().unwrap_or(false)),
                 emulator_name: profile.map(|pr| pr.name),
                 emulator: emu,
                 automatic_label: offered.first().map(plat::Choice::label),
@@ -795,7 +803,7 @@ async fn cover(st: TauriState<'_, AppState>, rom_id: i64, path: String) -> CmdRe
             Some(mime) => {
                 // Only under the server it came from: the client can be one signed in to another while this ran.
                 if client.base_url() == server {
-                    let _ = romm_core::saves::write_atomic(&file, &bytes);
+                    let _ = romm_core::fsio::write_atomic_cache(&file, &bytes);
                 }
                 Ok(Some(data_url(&bytes, mime)))
             }
@@ -1043,32 +1051,35 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
     Ok(())
 }
 
-async fn sync_one(st: &AppState, client: &RommClient, device: &str, rom: &LocalRom, cfg: &Config, opts: Option<&StateOptions>) -> CmdResult<(SyncReport, StateReport)> {
-    let env = Resolver::new(cfg).env_for_sync(&rom.platform_slug).map_err(s)?;
+/// Syncs one installed game and records what was exchanged. What the outcome is made of, and what counts as
+/// one, is `session::sync_installed`'s (the CLI uses it too); what is the app's own is that the sync works on
+/// a copy of the records, under the one-sync-at-a-time lock. An `Err` is only for the records not being
+/// saved afterwards.
+async fn sync_one(st: &AppState, client: &RommClient, device: &str, rom: &LocalRom, cfg: &Config, opts: Option<&StateOptions>) -> CmdResult<GameOutcome> {
     let backups = st.dirs.backups_dir();
     // The sync waits on the network, so it runs on a copy of the state: the `db` lock is held only to
     // take the copy and to hand back what the sync changed. One request that stalls then delays this
     // sync, not the game list and every panel that reads `db`.
     let _turn = st.sync_turn.lock().await;
     let mut work = st.db.lock().await.fork();
-    let round = SyncCtx { client, device_id: device, backup_dir: &backups, policy: cfg.conflict_policy, states: opts }.sync_game(&mut work.state, rom, &env, None).await;
-    // What was exchanged is recorded whether or not all of it worked, or the next sync would repeat it.
-    let saved = {
+    let cx = SyncCtx { client, device_id: device, backup_dir: &backups, policy: cfg.conflict_policy, states: opts };
+    let outcome = session::sync_installed(&cx, &Resolver::new(cfg), &mut work.state, rom).await;
+    // What was exchanged is recorded whether or not all of it worked, or the next sync would repeat it. A
+    // game that was not synced exchanged nothing: its copy is dropped, and the records are not rewritten.
+    if matches!(outcome, GameOutcome::Synced { .. }) {
         let mut db = st.db.lock().await;
         db.join(work);
-        db.save(&st.dirs.state_file())
-    };
-    saved.map_err(s)?;
-    let saves = round.saves.map_err(s)?;
-    let mut states = StateReport::default();
-    match round.states {
-        Some(Ok(r)) => states = r,
-        // The saves were synced and that stands: say what went wrong with the states instead of
-        // discarding the whole result.
-        Some(Err(e)) => states.failed.push(format!("states: {e}")),
-        None => {}
+        db.save(&st.dirs.state_file()).map_err(s)?;
     }
-    Ok((saves, states))
+    Ok(outcome)
+}
+
+/// What a sync that was asked for by name made of its outcome: the user wants to be told why, whatever it was.
+fn single_sync_result(outcome: GameOutcome) -> CmdResult<(SyncReport, StateReport)> {
+    match outcome {
+        GameOutcome::NothingToSync(why) | GameOutcome::Skipped(why) => Err(why),
+        GameOutcome::Synced { saves, states } => Ok((saves.map_err(s)?, states)),
+    }
 }
 
 #[tauri::command]
@@ -1083,7 +1094,7 @@ async fn sync_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
     tauri::async_runtime::spawn(async move {
         let _busy = busy;
         emit_job::<()>(&app, "romm://sync", rom_id, "syncing", None, None);
-        match sync_one(&st, &client, &device, &rom, &cfg, opts.as_ref()).await {
+        match sync_one(&st, &client, &device, &rom, &cfg, opts.as_ref()).await.and_then(single_sync_result) {
             Ok((saves, states)) => emit_job(&app, "romm://sync", rom_id, "finished", None, Some(SyncSummary::of(&saves, &states))),
             Err(e) => emit_job::<()>(&app, "romm://sync", rom_id, "failed", Some(e), None),
         }
@@ -1113,28 +1124,24 @@ async fn sync_all(app: AppHandle, st: TauriState<'_, AppState>) -> CmdResult<()>
         emit_job::<()>(&app, "romm://sync-all", SYNC_ALL, "syncing", None, None);
         // Totalled as reports and turned into a summary once, so nothing a game's sync reports can
         // be left out of the total (a hand-copied list of fields once left out what was archived).
-        let (mut saves, mut states) = (SyncReport::default(), StateReport::default());
-        let mut skipped = vec![];
+        let mut totals = SyncTotals::default();
         for listed in &roms {
             // The same claim a play, install or uninstall makes on a game: a game that is being played
             // must not have its save replaced under the emulator, and one being uninstalled has
             // nothing to sync. Skipped games are reported, and the next sync picks them up.
             let Ok(_busy) = st.busy(listed.rom_id) else {
-                skipped.push(format!("{}: in use right now, skipped", listed.name));
+                totals.skipped.push(format!("{}: in use right now, skipped", listed.name));
                 continue;
             };
             // As it is now, not as it was when the list was taken: it may have been uninstalled since.
             let Some(rom) = st.db.lock().await.roms.get(&listed.rom_id).cloned() else { continue };
             match sync_one(&st, &client, &device, &rom, &cfg, opts.as_ref()).await {
-                Ok((game_saves, game_states)) => {
-                    saves.merge(game_saves);
-                    states.merge(game_states);
-                }
-                Err(e) => skipped.push(format!("{}: {e}", rom.name)),
+                Ok(outcome) => totals.add(&rom.name, outcome),
+                Err(e) => totals.skipped.push(format!("{}: {e}", rom.name)),
             }
         }
-        let summary = SyncSummary::of(&saves, &states);
-        emit_job(&app, "romm://sync-all", SYNC_ALL, "finished", None, Some(SyncAllResult { games: roms.len(), skipped, summary }));
+        let summary = SyncSummary::of(&totals.saves, &totals.states);
+        emit_job(&app, "romm://sync-all", SYNC_ALL, "finished", None, Some(SyncAllResult { games: roms.len(), skipped: totals.skipped, summary }));
     });
     Ok(())
 }
@@ -1248,31 +1255,27 @@ async fn emulation_schema(st: TauriState<'_, AppState>) -> CmdResult<Vec<Emulati
 
 #[tauri::command]
 async fn set_emulator_path(st: TauriState<'_, AppState>, id: String, path: Option<String>) -> CmdResult<()> {
-    let mut cfg = st.cfg.write().await;
-    cfg.set_emulator_path(&id, path.map(PathBuf::from)).map_err(s)?;
-    cfg.save(&st.dirs).map_err(s)
+    st.try_update_cfg(|c| c.set_emulator_path(&id, path.map(PathBuf::from)).map_err(s)).await
 }
 
 /// `choice` is a `Choice::value()`: `dolphin`, `retroarch:gambatte`, or None/"" for Automatic.
 #[tauri::command]
 async fn set_platform_choice(st: TauriState<'_, AppState>, slug: String, choice: Option<String>) -> CmdResult<()> {
-    let mut guard = st.cfg.write().await;
-    let cfg = &mut *guard;
-    plat::set_choice(&mut cfg.platform_emulators, &mut cfg.retroarch_cores, &slug, choice.as_deref())?;
-    cfg.save(&st.dirs).map_err(s)
+    st.try_update_cfg(|c| plat::set_choice(&mut c.platform_emulators, &mut c.retroarch_cores, &slug, choice.as_deref()).map_err(s)).await
 }
 
 /// Hides a platform, and all its games, from the game browser (or shows it again). Only what is
 /// listed changes: installed games stay installed and their saves still sync.
 #[tauri::command]
 async fn set_platform_hidden(st: TauriState<'_, AppState>, slug: String, hidden: bool) -> CmdResult<()> {
-    let mut cfg = st.cfg.write().await;
-    if hidden {
-        cfg.hidden_platforms.insert(slug);
-    } else {
-        cfg.hidden_platforms.remove(&slug);
-    }
-    cfg.save(&st.dirs).map_err(s)
+    st.update_cfg(|c| {
+        if hidden {
+            c.hidden_platforms.insert(slug);
+        } else {
+            c.hidden_platforms.remove(&slug);
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1444,7 +1447,7 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// One game's sync, as `sync_one` hands it to `sync_game` and `sync_all`.
+    /// One game's sync, as `session::sync_installed` hands it to `sync_game` and `sync_all`.
     fn game(n: &str) -> (SyncReport, StateReport) {
         let tag = |what: &str| format!("{n}.{what}");
         let conflict = |what: &str| PendingConflict { rom_id: 1, file_name: tag(what), server_updated_at: None, reason: None };

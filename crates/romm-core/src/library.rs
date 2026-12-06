@@ -303,7 +303,7 @@ pub async fn install_bios(
         let side = dest.with_file_name(format!(".{}.verifying", dest.file_name().unwrap_or_default().to_string_lossy()));
         client.download_firmware(fw, &side, progress).await?;
         if want.is_empty() {
-            fs::rename(&side, &dest)?;
+            crate::fsio::rename_durable(&side, &dest)?;
             out.push(BiosOutcome { file: fw.file_name.clone(), status: BiosStatus::InstalledUnverified });
             continue;
         }
@@ -322,7 +322,7 @@ pub async fn install_bios(
                 fw.file_name
             )));
         }
-        fs::rename(&side, &dest)?;
+        crate::fsio::rename_durable(&side, &dest)?;
         out.push(BiosOutcome { file: fw.file_name.clone(), status: BiosStatus::Installed });
     }
     Ok(out)

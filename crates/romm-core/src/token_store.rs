@@ -23,8 +23,6 @@
 //! keychain of whoever runs the tests.
 
 use std::fs;
-use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::AppDirs;
@@ -135,7 +133,7 @@ pub(crate) fn store_in(dirs: &AppDirs, token: &str, backend: &Backend) -> Result
             Err(why) => Some(why),
         },
     };
-    write_private_file(&dirs.token_file(), token.as_bytes())?;
+    crate::fsio::write_atomic_private(&dirs.token_file(), token.as_bytes())?;
     Ok(TokenStorage::File { why_not_keychain })
 }
 
@@ -260,41 +258,6 @@ fn remove_token_file(dirs: &AppDirs) -> std::io::Result<bool> {
     }
 }
 
-/// Writes `bytes` to `path` through a temp file that is created private (0600 on Unix) from the
-/// start. The earlier code wrote the file with the default mode and tightened it afterwards, which
-/// left the token readable to other users for a moment. On Windows the file keeps the ACL it inherits
-/// from the user's profile folder, which only the user, administrators and the system can read.
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut name = path.file_name().map(|n| n.to_owned()).unwrap_or_default();
-    name.push(format!(".{}-{}.romm-tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let tmp = path.with_file_name(name);
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let written = (|| {
-        let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, path)
-    })();
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
-}
-
 // ---------------------------------------------------------------------------- the OS keychain
 
 use keyring_core::api::CredentialStore;
@@ -376,6 +339,7 @@ fn entry_modifiers() -> Option<std::collections::HashMap<&'static str, &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::sync::Mutex;
 
     /// An in-memory keychain item that can be told to misbehave.

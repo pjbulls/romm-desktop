@@ -6,11 +6,11 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use romm_core::api::RommClient;
-use romm_core::config::{delete_token, store_token, AppDirs, Config};
+use romm_core::config::{AppDirs, Config};
 use romm_core::login::{self, Credentials};
 use romm_core::report::TransferReport;
-use romm_core::resolve::{Resolver, Unsyncable};
-use romm_core::session::SyncCtx;
+use romm_core::resolve::Resolver;
+use romm_core::session::{GameOutcome, SyncCtx};
 use romm_core::state::State;
 use romm_core::sync::ConflictPolicy;
 use romm_core::states::{self, StateOptions, StateStatus};
@@ -308,22 +308,22 @@ async fn main() -> Result<()> {
             let credentials = Credentials::from_inputs(code.as_deref(), token.as_deref())?;
             let connected = login::connect(&server, credentials, insecure).await?;
             let client = &connected.client;
-            // The records are of one server: a different one than they are of starts them afresh.
-            // (Before the configuration moves on, so that a state that records none is taken to be the
-            // server this was signed in to until now.)
-            match app.state() {
-                Ok(mut state) => {
-                    for note in state.bind_server(client.base_url(), &app.dirs.state_file(), &app.dirs.previous_servers_dir()) {
-                        eprintln!("note: {note}");
-                    }
+            // The records are of one server: a different one than they are of starts them afresh. They are
+            // read before the configuration moves on, so that a state that records none is taken to be the
+            // server this was signed in to until now. Records that can't be read are their own problem, and
+            // no reason not to sign in.
+            let mut state = match app.state() {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    eprintln!("note: couldn't read the sync records ({e}), so whether they are of this server wasn't checked.");
+                    None
                 }
-                // A state file that can't be read is its own problem, and no reason not to sign in.
-                Err(e) => eprintln!("note: couldn't read the sync records ({e}), so whether they are of this server wasn't checked."),
+            };
+            let done = connected.commit(&app.dirs, &mut app.cfg, state.as_mut(), insecure, device_name)?;
+            for note in &done.notes {
+                eprintln!("note: {note}");
             }
-            app.cfg.set_server(client.base_url(), insecure, device_name);
-            let stored = store_token(&app.dirs, &connected.token)?;
-            app.cfg.save(&app.dirs)?;
-            for w in connected.warnings().into_iter().chain(stored.warning(&app.dirs)) {
+            for w in &done.warnings {
                 eprintln!("warning: {w}");
             }
             let id = app.cfg.ensure_device_id(&app.dirs, client).await?;
@@ -334,15 +334,11 @@ async fn main() -> Result<()> {
             // Like the app: the connection is dropped whatever becomes of the token, but a token that
             // could not be removed (a keychain that is locked or out of reach) is said so, since it is
             // still a working credential on the server.
-            let removal = delete_token(&app.dirs);
-            app.cfg.server_url = None;
-            app.cfg.device_id = None;
-            app.cfg.save(&app.dirs)?;
-            match removal {
-                Ok(()) => println!("Signed out: the saved token has been removed."),
-                Err(e) => {
+            match login::sign_out(&app.dirs, &mut app.cfg)? {
+                None => println!("Signed out: the saved token has been removed."),
+                Some(warning) => {
                     println!("Signed out.");
-                    eprintln!("warning: {e}. You can revoke the token in RomM under Profile \u{2192} Client API Tokens.");
+                    eprintln!("warning: {warning}");
                 }
             }
         }
@@ -486,41 +482,29 @@ async fn main() -> Result<()> {
                 bail!("nothing installed to sync");
             }
             let (backups, state_opts) = (app.dirs.backups_dir(), app.state_opts(no_states));
+            let resolver = app.resolver();
+            let ctx = SyncCtx { client: &c, device_id: &device, backup_dir: &backups, policy: app.policy(on_conflict), states: state_opts.as_ref() };
             let mut any_failed = false;
             for rom in roms {
-                let env = match Resolver::new(&app.cfg).env_for_sync(&rom.platform_slug) {
-                    Ok(env) => env,
-                    // Nothing here keeps this platform's saves, so there is nothing to sync or to say.
-                    Err(Unsyncable::NoEmulator(_)) => continue,
-                    Err(e) => {
-                        println!("{}: skipped ({e})", rom.name);
-                        continue;
-                    }
-                };
-                println!("{}", rom.name);
-                let ctx = SyncCtx { client: &c, device_id: &device, backup_dir: &backups, policy: app.policy(on_conflict), states: state_opts.as_ref() };
-                let round = ctx.sync_game(&mut state, &rom, &env, None).await;
-                match &round.saves {
-                    Ok(r) => {
-                        any_failed |= !r.failed.is_empty();
-                        print_report(r, Kind::Saves)
-                    }
-                    Err(e) => {
-                        any_failed = true;
-                        println!("  ✗ {e}");
+                // What the outcomes mean is decided in `session::sync_installed`, for the app as well.
+                let outcome = session::sync_installed(&ctx, &resolver, &mut state, &rom).await;
+                match &outcome {
+                    // Nothing here keeps this platform's saves, so in a sweep there is nothing to say; a game
+                    // that was asked for by name gets told why nothing happened.
+                    GameOutcome::NothingToSync(why) if rom_id.is_some() => println!("{}: nothing to sync ({why})", rom.name),
+                    GameOutcome::NothingToSync(_) => {}
+                    GameOutcome::Skipped(why) => println!("{}: skipped ({why})", rom.name),
+                    GameOutcome::Synced { saves, states } => {
+                        println!("{}", rom.name);
+                        match saves {
+                            Ok(r) => print_report(r, Kind::Saves),
+                            Err(e) => println!("  ✗ {e}"),
+                        }
+                        print_report(states, Kind::States);
                     }
                 }
-                match &round.states {
-                    Some(Ok(r)) => {
-                        any_failed |= !r.failed.is_empty();
-                        print_report(r, Kind::States)
-                    }
-                    Some(Err(e)) => {
-                        any_failed = true;
-                        println!("  ✗ states: {e}");
-                    }
-                    None => {}
-                }
+                any_failed |= outcome.failed();
+                // Whatever was exchanged is recorded whether or not all of it worked, or the next sync would repeat it.
                 state.save(&app.dirs.state_file())?;
             }
             if any_failed {

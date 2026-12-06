@@ -8,7 +8,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
-use crate::saves::{self, write_atomic};
+use crate::fsio::write_atomic;
+use crate::saves;
 use crate::shared::{merge3, FileLock, LOCK_WAIT};
 use crate::unit::Identity;
 
@@ -70,7 +71,8 @@ pub struct SaveRecord {
 
 impl SaveRecord {
     /// The server and this machine now hold the same save: remember what was exchanged, so later
-    /// changes are measured from here. `save_id` is kept when the server didn't say which save it
+    /// changes are measured from here. Callers go through `State::save_exchanged`, which also tells the
+    /// snapshot engine's record that nothing is left pending (this clears it in this record only). `save_id` is kept when the server didn't say which save it
     /// was; a missing `updated_at` is taken to be now, so the save can never look newer than the
     /// server's copy.
     pub fn mark_synced(&mut self, hash: &str, save_id: Option<i64>, server_updated_at: Option<String>) {
@@ -248,6 +250,68 @@ impl State {
         if let Some(c) = self.channels.get_mut(&channel_key(rom_id)) {
             c.pending_hardcore = pending;
         }
+    }
+
+    /// A save was exchanged with the server (uploaded, downloaded, or found to be the same): this
+    /// install and the server hold one save now. Remembers it in the older engine's record, so later
+    /// changes are measured from it, and tells both engines' records whether it is a hardcore one and
+    /// that nothing is left pending. Everything that exchanges a save ends here, so the two records
+    /// cannot be left disagreeing because one site remembered to tell the other and one did not.
+    pub fn save_exchanged(&mut self, rom_id: i64, emulator: &str, hash: &str, save_id: Option<i64>, server_updated_at: Option<String>, hardcore: bool) {
+        self.save_record(rom_id, emulator).mark_synced(hash, save_id, server_updated_at);
+        self.note_exchanged(rom_id, emulator, hardcore);
+    }
+
+    /// Snapshot sync's exchange of `rom_id` ended with this install holding `held` (its `pending_hardcore`
+    /// is ignored: an exchange leaves nothing pending). `saved` is the save inside the snapshot, as
+    /// `save_exchanged` takes it, when the snapshot has one that names its hash.
+    ///
+    /// A snapshot with no such save (one of states alone, or a save the server gave no hash for) leaves
+    /// the older record's hashes alone, since there is nothing to measure from, but its hardcore memory is
+    /// still brought into line with the channel's. It was not: the older engine then went on believing
+    /// what it had been told before, and a hardcore marker (or a pending one) that the channel had let
+    /// go of survived in the record the older engine reads.
+    pub fn snapshot_held(&mut self, rom_id: i64, emulator: &str, held: ChannelRecord, saved: Option<(&str, Option<i64>, Option<String>)>) {
+        let hardcore = held.held_hardcore;
+        self.channels.insert(channel_key(rom_id), ChannelRecord { pending_hardcore: false, ..held });
+        match saved {
+            Some((hash, save_id, updated_at)) => self.save_exchanged(rom_id, emulator, hash, save_id, updated_at, hardcore),
+            None => self.note_exchanged(rom_id, emulator, hardcore),
+        }
+    }
+
+    /// Whether what is about to be pushed for `rom_id` counts as hardcore: the one answer for both
+    /// engines (each used to have its own copy of this, reading a different record).
+    ///
+    /// - Unchanged since it was last exchanged (`changed` is false): it is what that exchange made it.
+    /// - Changed during the play session that has just ended: hardcore when the emulator was set to
+    ///   play in hardcore mode (`session_is_hardcore`, only asked here). Remembered at once, so that a
+    ///   failed upload doesn't lose it.
+    /// - Changed outside a session (another program, or an upload that failed earlier): hardcore only
+    ///   if the session that made the changes was, as remembered. Nothing else can show a save was made
+    ///   in hardcore, and a casual save must never be passed off as one.
+    ///
+    /// What was made of the save before is whatever the engine that last exchanged it remembered
+    /// (`hardcore_memory`), so it counts on the first sync of a game the other engine had been syncing.
+    ///
+    /// The pending flag is kept by `note_pending`, in the save's own record and in the channel's if
+    /// there is one; it must not make one. A channel record says that this device has exchanged
+    /// something with the channel (see `ChannelRecord`), and the seed that lets a game the older engine
+    /// synced start from what it last exchanged is only asked while there is none. An empty record made
+    /// here took the seed away for good, and the retry of a failed push then found a conflict where
+    /// there was none.
+    pub fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, changed: bool, in_session: bool, session_is_hardcore: impl FnOnce() -> bool) -> bool {
+        let (was, pending) = self.hardcore_memory(rom_id, emulator);
+        if !changed {
+            return was;
+        }
+        if !in_session {
+            return pending;
+        }
+        // A casual session adds nothing to remember; only a hardcore one has something to.
+        let hardcore = session_is_hardcore();
+        self.note_pending(rom_id, emulator, hardcore);
+        hardcore
     }
 
     /// The content hash of what the older (slot-based) sync last exchanged for `emulator`'s save of
@@ -919,5 +983,192 @@ mod tests {
         let mut casual_only = State::default();
         casual_only.note_pending(7, "snes9x", false);
         assert!(casual_only.saves.is_empty(), "a casual session adds nothing to remember");
+    }
+
+    // -- the two engines' hardcore memory, against a model of what it is meant to be ----------------
+    //
+    // The memory is kept twice (`SaveRecord`, `ChannelRecord`) and told to both by hand, so the example
+    // tests above can pass while some order of events leaves the two apart. These drive every way the
+    // real code changes it, in every order up to a length, and compare with a model that has one
+    // memory and no records at all.
+
+    /// Everything that changes the memory, as the engines do it.
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        /// `note_exchanged` alone.
+        Exchanged(bool),
+        /// `note_pending` alone.
+        Pending(bool),
+        /// The older engine exchanged a save (`save_exchanged`).
+        OlderExchange(bool),
+        /// Snapshot sync exchanged one that holds a save (`snapshot_held` with one).
+        SnapshotWithSave(bool),
+        /// Snapshot sync exchanged one with no save to speak of: states alone, or no hash.
+        SnapshotNoSave(bool),
+        /// Either engine asks whether a push is hardcore (`push_is_hardcore`).
+        Push { changed: bool, in_session: bool, session_is_hardcore: bool },
+    }
+
+    fn all_ops() -> Vec<Op> {
+        let mut ops = vec![];
+        for b in [false, true] {
+            ops.extend([Op::Exchanged(b), Op::Pending(b), Op::OlderExchange(b), Op::SnapshotWithSave(b), Op::SnapshotNoSave(b)]);
+            for changed in [false, true] {
+                for in_session in [false, true] {
+                    ops.push(Op::Push { changed, in_session, session_is_hardcore: b });
+                }
+            }
+        }
+        ops
+    }
+
+    /// The memory with nothing to keep in step: `(held, pending)`.
+    type Model = (bool, bool);
+
+    /// What `op` does to the model, and what a push is told if `op` is one.
+    fn model_step(m: &mut Model, op: Op) -> Option<bool> {
+        match op {
+            Op::Exchanged(h) | Op::OlderExchange(h) | Op::SnapshotWithSave(h) | Op::SnapshotNoSave(h) => *m = (h, false),
+            Op::Pending(p) => m.1 = p,
+            Op::Push { changed, in_session, session_is_hardcore } => {
+                return Some(match (changed, in_session) {
+                    (false, _) => m.0,
+                    (true, false) => m.1,
+                    (true, true) => {
+                        m.1 = session_is_hardcore;
+                        session_is_hardcore
+                    }
+                });
+            }
+        }
+        None
+    }
+
+    fn apply(st: &mut State, op: Op) -> Option<bool> {
+        const ROM: i64 = 7;
+        let held = |h: bool| ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_snapshot_id: Some(5), held_hardcore: h, pending_hardcore: true, ..Default::default() };
+        match op {
+            Op::Exchanged(h) => st.note_exchanged(ROM, "snes9x", h),
+            Op::Pending(p) => st.note_pending(ROM, "snes9x", p),
+            Op::OlderExchange(h) => st.save_exchanged(ROM, "snes9x", "hash", Some(1), None, h),
+            Op::SnapshotWithSave(h) => st.snapshot_held(ROM, "snes9x", held(h), Some(("hash", Some(1), None))),
+            Op::SnapshotNoSave(h) => st.snapshot_held(ROM, "snes9x", held(h), None),
+            Op::Push { changed, in_session, session_is_hardcore } => return Some(st.push_is_hardcore(ROM, "snes9x", changed, in_session, || session_is_hardcore)),
+        }
+        None
+    }
+
+    /// Both records say what the model does, or are not there because the model has nothing to say.
+    fn check(st: &State, m: Model, history: &[Op]) {
+        assert_eq!(st.hardcore_memory(7, "snes9x"), m, "the answer, after {history:?}");
+        match st.saves.get(&save_key(7, "snes9x")) {
+            Some(r) => assert_eq!((r.hardcore, r.pending_hardcore), m, "the older engine's record, after {history:?}"),
+            None => assert_eq!(m, (false, false), "no older record, yet the model remembers something, after {history:?}"),
+        }
+        if let Some(c) = st.channels.get(&channel_key(7)) {
+            assert_eq!((c.held_hardcore, c.pending_hardcore), m, "the snapshot engine's record, after {history:?}");
+        }
+    }
+
+    fn run(history: &[Op]) {
+        let (mut st, mut m) = (State::default(), (false, false));
+        for (i, op) in history.iter().enumerate() {
+            let told = apply(&mut st, *op);
+            assert_eq!(told, model_step(&mut m, *op), "what a push was told, after {:?}", &history[..=i]);
+            check(&st, m, &history[..=i]);
+        }
+    }
+
+    #[test]
+    fn every_order_of_up_to_four_events_leaves_both_engines_remembering_what_a_single_memory_would() {
+        let ops = all_ops();
+        let mut seen = 0usize;
+        let mut histories: Vec<Vec<Op>> = vec![vec![]];
+        for _ in 0..4 {
+            let mut next = vec![];
+            for h in &histories {
+                for op in &ops {
+                    let mut longer = h.clone();
+                    longer.push(*op);
+                    run(&longer);
+                    seen += 1;
+                    next.push(longer);
+                }
+            }
+            histories = next;
+        }
+        assert_eq!(seen, ops.len() + ops.len().pow(2) + ops.len().pow(3) + ops.len().pow(4));
+    }
+
+    #[test]
+    fn long_random_runs_of_events_do_too() {
+        let ops = all_ops();
+        // A fixed generator, so a failure is the same failure next time.
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..3000 {
+            let history: Vec<Op> = (0..40).map(|_| ops[(next() % ops.len() as u64) as usize]).collect();
+            run(&history);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_with_no_save_in_it_still_brings_the_older_record_into_line_with_the_channel() {
+        // The sequence that used to leave them apart: a hardcore session's changes were left pending
+        // (the upload failed), then snapshot sync caught up with a snapshot that had no save in it.
+        let mut st = State::default();
+        st.note_pending(7, "snes9x", true);
+        st.note_exchanged(7, "snes9x", true);
+        assert_eq!(st.hardcore_memory(7, "snes9x"), (true, false));
+        let casual = ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_snapshot_id: Some(9), held_hardcore: false, ..Default::default() };
+        st.snapshot_held(7, "snes9x", casual, None);
+        let older = &st.saves[&save_key(7, "snes9x")];
+        assert!(!older.hardcore && !older.pending_hardcore, "the older engine would still have marked the next push as hardcore");
+        assert_eq!(st.hardcore_memory(7, "snes9x"), (false, false));
+    }
+
+    #[test]
+    fn a_push_is_not_hardcore_just_because_the_other_engine_was() {
+        // Both engines ask the same question now, and the answer is the one memory's: a game the older
+        // engine last exchanged as hardcore, pushed by snapshot sync next, and the other way round.
+        for (older_first, expect) in [(true, true), (false, false)] {
+            let mut st = State::default();
+            if older_first {
+                st.save_exchanged(7, "snes9x", "h", Some(1), None, expect);
+            } else {
+                let held = ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_snapshot_id: Some(1), held_hardcore: expect, ..Default::default() };
+                st.snapshot_held(7, "snes9x", held, Some(("h", Some(1), None)));
+            }
+            // Nothing changed since: it is what that exchange made it, whichever engine asks.
+            assert_eq!(st.push_is_hardcore(7, "snes9x", false, false, || unreachable!("no session asked")), expect);
+        }
+    }
+
+    #[test]
+    fn records_that_already_disagree_on_disk_are_settled_by_the_channel_for_either_engine() {
+        // State files written before the two were kept in step can hold a channel that let go of
+        // hardcore and an older record that did not. The channel is the newer of the two, so a push is
+        // judged by it whichever engine asks (the older engine used to read its own record only, and
+        // passed a casual save off as hardcore).
+        let mut st = State::default();
+        *st.save_record(7, "snes9x") = SaveRecord { hardcore: true, pending_hardcore: true, ..Default::default() };
+        st.channels.insert(channel_key(7), ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_hardcore: false, pending_hardcore: false, ..Default::default() });
+        assert!(!st.push_is_hardcore(7, "snes9x", false, false, || unreachable!()), "unchanged: what the channel's last exchange made it");
+        assert!(!st.push_is_hardcore(7, "snes9x", true, false, || unreachable!()), "changed outside a session: nothing pending, so casual");
+    }
+
+    #[test]
+    fn a_casual_session_never_makes_a_record_and_the_session_is_only_asked_when_one_just_ended() {
+        let mut st = State::default();
+        assert!(!st.push_is_hardcore(7, "snes9x", true, true, || false));
+        assert!(st.saves.is_empty() && st.channels.is_empty(), "a casual session adds nothing to remember");
+        assert!(!st.push_is_hardcore(7, "snes9x", true, false, || unreachable!("no session just ended")));
+        assert!(st.push_is_hardcore(7, "snes9x", true, true, || true));
+        assert!(st.saves[&save_key(7, "snes9x")].pending_hardcore && st.channels.is_empty(), "remembered at once, and no channel record made for it");
     }
 }

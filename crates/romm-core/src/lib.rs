@@ -9,6 +9,7 @@ pub mod detect;
 pub mod diagnostics;
 pub mod emu_settings;
 pub mod error;
+pub mod fsio;
 pub mod hardcore;
 pub mod launch;
 pub mod library;

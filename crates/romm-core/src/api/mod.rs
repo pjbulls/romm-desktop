@@ -412,21 +412,7 @@ impl RommClient {
     /// system drops it if a program dies. It never makes a request wait for good: a lock that can't
     /// be had within `lock_wait`, or a file that can't be locked at all, means going ahead without.
     async fn process_turn(&self) -> Option<std::fs::File> {
-        let path = self.process_lock.as_ref()?;
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path.as_path()).ok()?;
-        let give_up = std::time::Instant::now() + self.lock_wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(file),
-                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < give_up => {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                Err(_) => return None,
-            }
-        }
+        crate::shared::lock_file_async(self.process_lock.as_ref()?, self.lock_wait).await
     }
 
     /// `send`, repeated (twice at most, after a short wait) when the server answers with an error
@@ -651,13 +637,17 @@ impl RommClient {
                 progress(done, total);
             }
             file.flush().await?;
+            // On disk before the real name points at it: after a power cut a complete-looking file of
+            // zeros would count as installed (see `fsio`).
+            file.sync_all().await?;
             Ok(())
         }
         .await;
 
         match result {
             Ok(()) => {
-                tokio::fs::rename(&part, dest).await?;
+                let (from, to) = (part.clone(), dest.to_path_buf());
+                tokio::task::spawn_blocking(move || crate::fsio::rename_durable(&from, &to)).await.map_err(|e| Error::msg(e.to_string()))??;
                 Ok(())
             }
             Err(e) => {
@@ -806,6 +796,8 @@ impl RommClient {
                 } else if body.contains("Parent snapshot not found") {
                     return Ok(PushOutcome::ParentMissing);
                 }
+                // Characters, not bytes, unlike every other error body (`status_error`); pinned by
+                // `a_snapshot_push_the_server_refuses_with_an_error_page_reports_a_bounded_body`.
                 Err(Error::Status { status, url: answer.url, body: body.chars().take(500).collect() })
             }
             _ if answer.is_success() => Err(Error::msg(format!("unexpected answer {status} to a snapshot push"))),

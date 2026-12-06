@@ -22,7 +22,8 @@ import hashlib, io, json, os, re, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-SCOPES = ["me.read", "platforms.read", "roms.read", "firmware.read", "assets.read", "assets.write", "devices.read", "devices.write"]
+# What a token paired for this app has: the same list as REQUIRED_SCOPES in romm-core (a test there keeps them equal).
+SCOPES = ["me.read", "platforms.read", "roms.read", "firmware.read", "assets.read", "assets.write", "devices.read", "devices.write", "roms.user.write"]
 PAIRING_CODE = "12345678"
 
 

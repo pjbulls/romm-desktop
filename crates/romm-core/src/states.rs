@@ -471,7 +471,8 @@ async fn adopt_server(
         let dir = saves::backup_dir_for(ctx.backup_dir, &ctx.emu).join("states");
         backup_file(&target, &dir, name)?;
     }
-    std::fs::rename(&tmp, &target)?;
+    // The download was flushed to disk as it finished (`RommClient::download_state`); this makes the rename durable.
+    crate::fsio::rename_durable(&tmp, &target)?;
     let h = hash_local(&target, None)?;
     record(db, &state_key(ctx.rom.rom_id, &ctx.emu, name), s, &h);
     if ctx.env.save_mode_for_states() == Some(SaveMode::Diff) {
@@ -564,7 +565,10 @@ pub enum StateStatus {
     Managed,
 }
 
+/// Sent to the app's page, which reads it under these names: camelCase, as every other record the app's
+/// commands send (`app/src/types.ts`). `StateStatus` keeps its snake_case *values*, which are not names.
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StateView {
     pub name: String,
     pub local_size: Option<u64>,
@@ -639,6 +643,18 @@ mod tests {
     }
     fn base(hash: &str, updated: &str, size: u64) -> StateRecord {
         StateRecord { server_id: Some(1), local_hash: hash.into(), server_updated_at: updated.into(), server_size: size, ..Default::default() }
+    }
+
+    /// The names the page's `StateView` type (app/src/types.ts) reads: renaming one here without there
+    /// would make it silently `undefined` in the UI. Fields camelCase, values of `status` snake_case.
+    #[test]
+    fn a_state_view_is_sent_under_the_names_the_page_reads() {
+        let v = StateView { name: "a.state".into(), local_size: Some(1), local_modified: None, server_size: Some(2), server_updated_at: Some("t".into()), status: StateStatus::LocalNewer };
+        let json = serde_json::to_value(&v).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["localModified", "localSize", "name", "serverSize", "serverUpdatedAt", "status"]);
+        assert_eq!(json["status"], "local_newer");
     }
 
     #[test]

@@ -469,22 +469,7 @@ impl<'a> Syncer<'a> {
     /// (`State::hardcore_memory`), so it counts here even on the first snapshot sync of a game the
     /// older engine had been syncing.
     fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, env: &EmuEnv, dirty: bool, in_session: bool) -> bool {
-        let (was, pending) = self.state.hardcore_memory(rom_id, emulator);
-        if !dirty {
-            return was;
-        }
-        if !in_session {
-            return pending;
-        }
-        let hardcore = hardcore::session_is_hardcore(env);
-        // Remembered at once, so that a push that fails doesn't lose it. `note_pending` keeps it in the
-        // save's own record, and in the channel's if there is one; it must not make one. A channel record
-        // says that this device has exchanged something with the channel (see `ChannelRecord`), and the
-        // seed that lets a game the older engine synced start from what it last exchanged is only asked
-        // while there is none. An empty record made here took the seed away for good, and the retry of a
-        // failed push then found a conflict where there was none.
-        self.state.note_pending(rom_id, emulator, hardcore);
-        hardcore
+        self.state.push_is_hardcore(rom_id, emulator, dirty, in_session, || hardcore::session_is_hardcore(env))
     }
 
     /// Writes this device's save into the channel as a new snapshot.
@@ -635,24 +620,17 @@ impl<'a> Syncer<'a> {
     /// the older engine reads too, so it is told whether the save is a hardcore one: `marked` is proof
     /// that it is, besides the snapshot's own flag).
     fn record(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, snap: &Snapshot, hashes: Option<Hashes>, marked: bool) {
-        let rom_id = cx.rom.rom_id;
-        let hardcore = snap.is_hardcore || marked;
-        self.state.channels.insert(
-            channel_key(rom_id),
-            ChannelRecord {
-                channel_id: view.channel_id.clone(),
-                rom_file_id: view.file_id,
-                held_snapshot_id: Some(snap.id),
-                held_content_hash: hashes.as_ref().map(|h| h.content.clone()),
-                held_identity_hash: hashes.as_ref().map(|h| h.identity.clone()),
-                held_hardcore: hardcore,
-                pending_hardcore: false,
-            },
-        );
-        if let Some(h) = &hashes {
-            self.state.save_record(rom_id, &plan.label).mark_synced(&h.content, snap.save.as_ref().map(|s| s.id), snap.created_at.clone());
-            self.state.note_exchanged(rom_id, &plan.label, hardcore);
-        }
+        let held = ChannelRecord {
+            channel_id: view.channel_id.clone(),
+            rom_file_id: view.file_id,
+            held_snapshot_id: Some(snap.id),
+            held_content_hash: hashes.as_ref().map(|h| h.content.clone()),
+            held_identity_hash: hashes.as_ref().map(|h| h.identity.clone()),
+            held_hardcore: snap.is_hardcore || marked,
+            pending_hardcore: false,
+        };
+        let saved = hashes.as_ref().map(|h| (h.content.as_str(), snap.save.as_ref().map(|s| s.id), snap.created_at.clone()));
+        self.state.snapshot_held(cx.rom.rom_id, &plan.label, held, saved);
     }
 
     /// Sigil's state moves on only once a save has reached the server or been matched with it (see

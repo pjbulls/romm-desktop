@@ -289,7 +289,7 @@ fn apply_edit(e: &FileEdit, backup_dir: &Path) -> Result<(), String> {
         backup_once(&e.path, &e.scope, backup_dir)
             .map_err(|err| format!("{}: couldn't back up {} first ({err}), so it was left alone.", e.label, e.path.display()))?;
     }
-    crate::saves::write_atomic(&e.path, patched.as_bytes())
+    crate::fsio::write_atomic(&e.path, patched.as_bytes())
         .map_err(|err| format!("{}: couldn't write {}: {err}", e.label, e.path.display()))
 }
 

@@ -21,6 +21,7 @@ use tokio::process::Command;
 use crate::api::types::PlaySession;
 use crate::api::RommClient;
 use crate::error::{Error, Result};
+use crate::resolve::{Resolver, Unsyncable};
 use crate::saves::{self, StatSnapshot, SLOT};
 use crate::state::{LocalRom, State};
 use crate::states::{self, StateOptions, StateReport};
@@ -135,6 +136,82 @@ impl SyncCtx<'_> {
             None => None,
         };
         GameSync { saves, states }
+    }
+}
+
+/// How the sync of one installed game ended. The desktop app and the CLI both sync installed games, one
+/// by one or all of them, and both say the same things about how it went: this is where that is decided,
+/// so they cannot drift apart (they had: the app listed every game with no emulator as skipped, which
+/// the CLI, following `Unsyncable`'s own rule, never did).
+#[derive(Debug)]
+pub enum GameOutcome {
+    /// No emulator is set for the game's platform, so nothing here keeps its saves. Not worth a word
+    /// when syncing everything; a caller that was asked for this one game can say why.
+    NothingToSync(String),
+    /// An emulator is set but can't be used (not installed, or its data folder can't be worked out):
+    /// something the user will want to hear about.
+    Skipped(String),
+    /// The round ran. The saves failing as a whole is an `Err`. A failure of the states is not: the saves
+    /// were synced and that stands, so it is kept in `states.failed` as `states: <why>`.
+    Synced { saves: Result<SyncReport>, states: StateReport },
+}
+
+impl GameOutcome {
+    /// Whether something went wrong that a caller should count as a failure (an exit code, say): the
+    /// game was skipped for a problem, or a sync failed as a whole or for any of its files.
+    pub fn failed(&self) -> bool {
+        match self {
+            GameOutcome::NothingToSync(_) => false,
+            GameOutcome::Skipped(_) => true,
+            GameOutcome::Synced { saves, states } => saves.as_ref().map_or(true, |r| !r.failed.is_empty()) || !states.failed.is_empty(),
+        }
+    }
+}
+
+/// Syncs one installed game with the emulator set for its platform. Saves first, then states when
+/// `cx.states` is set; see `GameOutcome` for what the result says. The caller saves `state` afterwards,
+/// whatever the outcome: what was exchanged has to be recorded even when part of it failed, or the next
+/// sync would repeat it.
+pub async fn sync_installed(cx: &SyncCtx<'_>, resolver: &Resolver<'_>, state: &mut State, rom: &LocalRom) -> GameOutcome {
+    let env = match resolver.env_for_sync(&rom.platform_slug) {
+        Ok(env) => env,
+        Err(Unsyncable::NoEmulator(why)) => return GameOutcome::NothingToSync(why),
+        Err(Unsyncable::Unavailable(why)) => return GameOutcome::Skipped(why),
+    };
+    let round = cx.sync_game(state, rom, &env, None).await;
+    let mut states = StateReport::default();
+    match round.states {
+        Some(Ok(r)) => states = r,
+        Some(Err(e)) => states.failed.push(format!("states: {e}")),
+        None => {}
+    }
+    GameOutcome::Synced { saves: round.saves, states }
+}
+
+/// What a sweep over several games came to: the reports added up, and the games that could not be
+/// synced, each with the reason. Built by `add`ing each game's outcome, so every caller counts the
+/// same way.
+#[derive(Debug, Default)]
+pub struct SyncTotals {
+    pub saves: SyncReport,
+    pub states: StateReport,
+    /// `<game>: <why>`, for each game that was skipped or whose saves failed as a whole.
+    pub skipped: Vec<String>,
+}
+
+impl SyncTotals {
+    pub fn add(&mut self, game: &str, outcome: GameOutcome) {
+        match outcome {
+            GameOutcome::NothingToSync(_) => {}
+            GameOutcome::Skipped(why) => self.skipped.push(format!("{game}: {why}")),
+            GameOutcome::Synced { saves, states } => {
+                match saves {
+                    Ok(r) => self.saves.merge(r),
+                    Err(e) => self.skipped.push(format!("{game}: {e}")),
+                }
+                self.states.merge(states);
+            }
+        }
     }
 }
 

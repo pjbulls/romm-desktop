@@ -21,6 +21,9 @@ use serde_json::{Map, Value};
 /// then the save goes ahead without the lock, as it always did, rather than not saving.
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// How long to sleep between looks at a lock that someone else holds.
+const LOCK_POLL: Duration = Duration::from_millis(5);
+
 /// An exclusive lock on `<target>.lock`, held until it is dropped. The operating system releases it
 /// if the program dies, so it cannot be left behind.
 pub struct FileLock {
@@ -33,19 +36,64 @@ impl FileLock {
     pub fn acquire(target: &Path, wait: Duration) -> Option<FileLock> {
         let mut name = target.file_name()?.to_os_string();
         name.push(".lock");
-        let path = target.with_file_name(name);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        lock_file(&target.with_file_name(name), wait).map(|_file| FileLock { _file })
+    }
+}
+
+/// Takes an exclusive lock on the file at `path` (made if it isn't there, with its folder), waiting
+/// up to `wait` for whoever holds it. The lock lasts as long as the returned file is open, and the
+/// operating system drops it if the program dies. `None` is "could not be had": still held when
+/// `wait` ran out, or a file that cannot be locked here. The caller goes ahead without, since a lock
+/// that is only there to take turns must never be what stops the work.
+///
+/// This blocks the thread while it waits. Code on an async runtime uses `lock_file_async`: the two
+/// differ only in how they sleep, and share everything else (`LockAttempt`).
+pub fn lock_file(path: &Path, wait: Duration) -> Option<File> {
+    let (file, give_up) = open_lock_file(path, wait)?;
+    loop {
+        match attempt(&file, give_up) {
+            LockAttempt::Held => return Some(file),
+            LockAttempt::Retry => std::thread::sleep(LOCK_POLL),
+            LockAttempt::GiveUp => return None,
         }
-        let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).ok()?;
-        let give_up = Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Some(FileLock { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < give_up => std::thread::sleep(Duration::from_millis(5)),
-                Err(_) => return None,
-            }
+    }
+}
+
+/// `lock_file`, sleeping on the async runtime's timer rather than blocking its thread.
+pub async fn lock_file_async(path: &Path, wait: Duration) -> Option<File> {
+    let (file, give_up) = open_lock_file(path, wait)?;
+    loop {
+        match attempt(&file, give_up) {
+            LockAttempt::Held => return Some(file),
+            LockAttempt::Retry => tokio::time::sleep(LOCK_POLL).await,
+            LockAttempt::GiveUp => return None,
         }
+    }
+}
+
+/// What one look at the lock found.
+enum LockAttempt {
+    /// It is ours.
+    Held,
+    /// Someone else has it and there is time left: look again after a pause.
+    Retry,
+    /// Out of time, or the file cannot be locked at all.
+    GiveUp,
+}
+
+fn open_lock_file(path: &Path, wait: Duration) -> Option<(File, Instant)> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path).ok()?;
+    Some((file, Instant::now() + wait))
+}
+
+fn attempt(file: &File, give_up: Instant) -> LockAttempt {
+    match file.try_lock() {
+        Ok(()) => LockAttempt::Held,
+        Err(std::fs::TryLockError::WouldBlock) if Instant::now() < give_up => LockAttempt::Retry,
+        Err(_) => LockAttempt::GiveUp,
     }
 }
 
@@ -188,5 +236,48 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(50));
         drop(first);
         assert!(FileLock::acquire(&target, Duration::from_millis(60)).is_some(), "free again once dropped");
+    }
+
+    #[test]
+    fn a_lock_that_is_let_go_of_while_waiting_is_taken() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("api.lock");
+        let first = lock_file(&path, Duration::from_secs(1)).expect("free");
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(first);
+        });
+        assert!(lock_file(&path, Duration::from_secs(5)).is_some(), "the wait ends when the holder lets go, not at the deadline");
+        holder.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_async_wait_follows_the_same_rules_as_the_blocking_one() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("deeper/api.lock");
+        let first = lock_file_async(&path, Duration::from_secs(1)).await.expect("free, and its folder is made");
+        let started = Instant::now();
+        assert!(lock_file_async(&path, Duration::from_millis(60)).await.is_none(), "held: it waits and gives up");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        // A lock the blocking side holds is held for the async side too: it is one lock.
+        assert!(lock_file(&path, Duration::from_millis(20)).is_none());
+        let waiting = tokio::spawn({
+            let path = path.clone();
+            async move { lock_file_async(&path, Duration::from_secs(5)).await.is_some() }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(first);
+        assert!(waiting.await.unwrap(), "taken once the holder lets go");
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_made_is_no_lock_and_not_a_hang() {
+        let t = tempfile::tempdir().unwrap();
+        // A folder where the lock file should be: it cannot be opened for writing.
+        let path = t.path().join("a_dir");
+        std::fs::create_dir(&path).unwrap();
+        let started = Instant::now();
+        assert!(lock_file(&path, Duration::from_secs(5)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(1), "it gives up at once rather than waiting out the deadline");
     }
 }

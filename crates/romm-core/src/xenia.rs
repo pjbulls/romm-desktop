@@ -352,7 +352,7 @@ fn ensure_headers(saved: &Path, title_id: &str) -> Result<usize> {
             tracing::warn!("no metadata header written for {name}: Xenia's file name field holds 41 bytes at most");
             continue;
         };
-        saves::write_atomic(&path, &bytes)?;
+        crate::fsio::write_atomic(&path, &bytes)?;
         written += 1;
     }
     Ok(written)

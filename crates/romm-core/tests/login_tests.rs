@@ -3,7 +3,9 @@
 
 use romm_core::api::{RommClient, CLIENT_SLUG, REQUIRED_SCOPES};
 use romm_core::config::{default_device_name, register_device, AppDirs, Config};
-use romm_core::login::{connect, Connected, Credentials};
+use romm_core::login::{connect, sign_out, Connected, Credentials};
+use romm_core::state::{LocalRom, State};
+use romm_core::token_store::load_token;
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -56,15 +58,20 @@ async fn a_refused_registration_points_at_the_scope_that_is_probably_missing() {
     assert!(err.contains("devices.write"), "{err}");
 }
 
-/// The scopes are written out for people in two other places. They are prose, so nothing else
-/// would notice one drifting from what the code asks of the token.
+/// The scopes are written out in three other places: two for people (prose, which nothing else would
+/// notice drifting from what the code asks of the token) and the fake server the smoke and end-to-end
+/// runs sign in to, which had already lost one.
 #[test]
-fn the_scopes_the_docs_and_the_login_form_list_are_the_ones_required() {
+fn the_scopes_the_docs_the_login_form_and_the_fake_server_list_are_the_ones_required() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
     let login = std::fs::read_to_string(root.join("app/src/components/Login.tsx")).expect("Login.tsx");
+    let fake = std::fs::read_to_string(root.join("tests/fake_romm.py")).expect("tests/fake_romm.py");
     assert!(readme.contains(&format!("`{}`", REQUIRED_SCOPES.join(" "))), "README.md lists different scopes than REQUIRED_SCOPES");
     assert!(login.contains(&format!("{}.", REQUIRED_SCOPES.join(", "))), "Login.tsx lists different scopes than REQUIRED_SCOPES");
+    let line = fake.lines().find(|l| l.starts_with("SCOPES = [")).expect("a `SCOPES = [...]` line in tests/fake_romm.py");
+    let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+    assert_eq!(listed, REQUIRED_SCOPES, "tests/fake_romm.py lists different scopes than REQUIRED_SCOPES");
 }
 
 // ---- signing in (`login::connect`)
@@ -224,4 +231,127 @@ async fn a_registration_the_server_refuses_keeps_nothing_and_says_what_to_check(
     assert!(err.contains("devices.write"), "{err}");
     assert_eq!(cfg.device_id, None);
     assert!(!dirs(t.path()).config_file().exists(), "nothing was saved");
+}
+
+// ---------------------------------------------------------------------------------------------
+// `Connected::commit` and `sign_out`: what the CLI and the app both do after a sign-in succeeds, and
+// in the same order.
+// ---------------------------------------------------------------------------------------------
+
+fn installed_game() -> LocalRom {
+    LocalRom { rom_id: 1, name: "Game".into(), platform_slug: "psp".into(), path: "/roms/psp/g.iso".into(), root: None, launch_path: "/roms/psp/g.iso".into(), stem: "g".into(), cover_path: None, identity: None }
+}
+
+#[test]
+fn a_sign_in_keeps_the_token_moves_the_records_and_points_the_configuration_at_the_server() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let mut cfg = Config::default();
+    cfg.server_url = Some("http://old.example:8080".into());
+    cfg.device_id = Some("dev-old".into());
+    let mut state = State::default();
+    state.server = Some("http://old.example:8080".into());
+    state.roms.insert(1, installed_game());
+    state.save(&d.state_file()).unwrap();
+
+    let c = connected_to("http://192.168.1.10:8080", vec!["assets.write"]);
+    let done = c.commit(&d, &mut cfg, Some(&mut state), true, Some("Steam Deck".into())).unwrap();
+
+    assert_eq!(load_token(&d).as_deref(), Some("t"));
+    assert_eq!(cfg.server_url.as_deref(), Some("http://192.168.1.10:8080"));
+    assert!(cfg.accept_invalid_certs);
+    assert_eq!(cfg.device_name.as_deref(), Some("Steam Deck"));
+    assert_eq!(cfg.device_id, None, "the device of the old server means nothing to this one");
+    assert_eq!(Config::load(&d).unwrap().server_url, cfg.server_url, "and it was saved");
+    assert!(state.roms.is_empty() && state.server.as_deref() == Some("http://192.168.1.10:8080"), "another server starts the records afresh");
+    assert_eq!(done.notes.len(), 1, "{:?}", done.notes);
+    assert!(done.warnings.iter().any(|w| w.contains("assets.write")) && done.warnings.len() == 1, "{:?}", done.warnings);
+}
+
+#[test]
+fn signing_in_again_to_the_same_server_keeps_the_records() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let mut cfg = Config::default();
+    let mut state = State::default();
+    state.server = Some("http://192.168.1.10:8080".into());
+    state.roms.insert(1, installed_game());
+
+    let done = connected_to("http://192.168.1.10:8080", vec![]).commit(&d, &mut cfg, Some(&mut state), false, None).unwrap();
+
+    assert!(done.notes.is_empty() && state.roms.len() == 1);
+}
+
+#[test]
+fn a_blank_device_name_is_no_name_whichever_program_signed_in() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    for blank in [Some(String::new()), Some("   ".to_string()), None] {
+        let mut cfg = Config::default();
+        connected_to("http://192.168.1.10:8080", vec![]).commit(&d, &mut cfg, None, false, blank).unwrap();
+        assert_eq!(cfg.device_name, None);
+    }
+}
+
+#[test]
+fn records_that_could_not_be_read_do_not_stop_a_sign_in() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let mut cfg = Config::default();
+    let done = connected_to("http://192.168.1.10:8080", vec![]).commit(&d, &mut cfg, None, false, None).unwrap();
+    assert!(done.notes.is_empty());
+    assert_eq!(cfg.server_url.as_deref(), Some("http://192.168.1.10:8080"));
+}
+
+#[test]
+fn when_the_token_cannot_be_kept_nothing_else_has_changed() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    // A folder where the token file goes: it can be neither written nor replaced.
+    std::fs::create_dir_all(d.token_file()).unwrap();
+    let mut cfg = Config::default();
+    cfg.server_url = Some("http://old.example:8080".into());
+    let mut state = State::default();
+    state.server = Some("http://old.example:8080".into());
+    state.roms.insert(1, installed_game());
+
+    let err = connected_to("http://192.168.1.10:8080", vec![]).commit(&d, &mut cfg, Some(&mut state), false, None);
+
+    assert!(err.is_err());
+    assert_eq!(cfg.server_url.as_deref(), Some("http://old.example:8080"), "still signed in to the old server");
+    assert!(state.roms.len() == 1 && state.server.as_deref() == Some("http://old.example:8080"), "the old server's records are untouched, not archived");
+    assert!(!d.config_file().exists());
+}
+
+#[test]
+fn signing_out_forgets_the_server_the_device_and_the_token() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let mut cfg = Config::default();
+    connected_to("http://192.168.1.10:8080", vec![]).commit(&d, &mut cfg, None, false, None).unwrap();
+    cfg.device_id = Some("dev-1".into());
+    assert!(load_token(&d).is_some());
+
+    let warning = sign_out(&d, &mut cfg).unwrap();
+
+    assert_eq!(warning, None);
+    assert!(load_token(&d).is_none());
+    let back = Config::load(&d).unwrap();
+    assert!(back.server_url.is_none() && back.device_id.is_none(), "saved");
+}
+
+#[test]
+fn a_token_that_cannot_be_removed_is_a_warning_and_the_configuration_is_signed_out_all_the_same() {
+    let t = tempfile::tempdir().unwrap();
+    let d = dirs(t.path());
+    let mut cfg = Config::default();
+    cfg.server_url = Some("http://192.168.1.10:8080".into());
+    // A folder with something in it where the token file is: `remove_file` cannot take it away.
+    std::fs::create_dir_all(d.token_file()).unwrap();
+    std::fs::write(d.token_file().join("x"), b"x").unwrap();
+
+    let warning = sign_out(&d, &mut cfg).unwrap().expect("a token that is still there is said so");
+
+    assert!(warning.contains("revoke the token in RomM"), "{warning}");
+    assert!(cfg.server_url.is_none() && Config::load(&d).unwrap().server_url.is_none());
 }

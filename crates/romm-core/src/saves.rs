@@ -1,4 +1,4 @@
-//! Local file helpers: hashing, safe paths, atomic writes, state-file snapshots, and the reader
+//! Local file helpers: hashing, safe paths, state-file snapshots, and the reader
 //! for the zip "bundle" older romm-desktop versions uploaded.
 //!
 //! What a game's save *is*, and the format it travels in, is decided by `unit` (Sigil, as in
@@ -8,7 +8,7 @@
 //! Safety rules enforced here:
 //!   * restoring a bundle never writes outside the emulator's data root;
 //!   * any local file about to be overwritten is first copied to the backup dir;
-//!   * writes go through a temp file + rename, so a crash can't leave a torn memory card.
+//!   * writes go through `fsio::write_atomic` (temp file, fsync, rename), so a crash can't leave a torn memory card.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -319,31 +319,6 @@ pub fn backup_file(path: &Path, backup_dir: &Path, rel: &str) -> std::io::Result
     Ok(())
 }
 
-/// Write via temp file + rename in the same directory.
-///
-/// The temp name is the writer's own (process and counter), not one fixed name per destination:
-/// the desktop app and the CLI both rewrite `state.json` and `config.toml`, and with a shared temp
-/// name the second writer truncated the very file the first one had just renamed into place.
-pub fn write_atomic(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(p) = dest.parent() {
-        fs::create_dir_all(p)?;
-    }
-    let tmp = unique_temp(dest);
-    let written = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, dest));
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
-}
-
-fn unique_temp(dest: &Path) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut name = dest.file_name().map(|n| n.to_owned()).unwrap_or_default();
-    name.push(format!(".{}-{}.romm-tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    dest.with_file_name(name)
-}
-
 /// Restore an older romm-desktop bundle under `root`. Returns the relative paths written.
 pub fn unpack_bundle(bytes: &[u8], root: &Path, backup_dir: &Path) -> Result<Vec<String>> {
     unpack_bundle_within(bytes, root, backup_dir, MAX_ARCHIVE_ENTRIES, MAX_BUNDLE_BYTES)
@@ -387,7 +362,7 @@ fn unpack_bundle_within(bytes: &[u8], root: &Path, backup_dir: &Path, max_entrie
         if dest.is_file() && fs::read(&dest)? != data {
             backup_file(&dest, backup_dir, f)?;
         }
-        write_atomic(&dest, &data)?;
+        crate::fsio::write_atomic(&dest, &data)?;
         written.push(f.clone());
     }
     Ok(written)
@@ -803,36 +778,5 @@ mod tests {
         assert_eq!(root.join("/home/u/.ssh"), Path::new("/home/u/.ssh"));
         assert!(safe_component("/home/u/.ssh").is_none());
         assert!(safe_component("..").is_none());
-    }
-
-    #[test]
-    fn two_writers_of_one_file_never_share_a_temp_name() {
-        let dest = Path::new("/x/state.json");
-        let (a, b) = (unique_temp(dest), unique_temp(dest));
-        assert_ne!(a, b);
-        assert_eq!(a.parent(), dest.parent(), "the temp file sits beside the destination so the rename is atomic");
-        assert!(a.to_string_lossy().ends_with(".romm-tmp"));
-    }
-
-    #[test]
-    fn write_atomic_replaces_the_file_and_leaves_no_temp_behind() {
-        let t = tempfile::tempdir().unwrap();
-        let p = t.path().join("d/state.json");
-        write_atomic(&p, b"one").unwrap();
-        write_atomic(&p, b"two").unwrap();
-        assert_eq!(fs::read(&p).unwrap(), b"two");
-        let names: Vec<_> = fs::read_dir(p.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("state.json")]);
-    }
-
-    #[test]
-    fn a_failed_write_does_not_leave_its_temp_file_either() {
-        let t = tempfile::tempdir().unwrap();
-        // The destination is a directory, so the rename fails after the temp file was written.
-        let dest = t.path().join("a_dir");
-        fs::create_dir(&dest).unwrap();
-        assert!(write_atomic(&dest, b"x").is_err());
-        let names: Vec<_> = fs::read_dir(t.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("a_dir")]);
     }
 }

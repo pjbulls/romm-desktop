@@ -193,6 +193,8 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
             let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
             // A hardcore save came down with its marker, which the emulator's file doesn't keep, and
             // RomM hashed the whole file: the baseline is the hash of this file with the marker back.
+            // This reads the older record's own flag, not `State::hardcore_memory`, on purpose: `last`
+            // is that record's hash, and the flag says what form of the file that hash is of.
             let unchanged = last == Some(hash.as_str())
                 || match (rec.is_some_and(|r| r.hardcore), last) {
                     (true, Some(l)) => l == unit::content_hash(&hardcore::mark(&std::fs::read(path)?)),
@@ -748,7 +750,7 @@ impl<'a> Syncer<'a> {
                 if *exists {
                     saves::backup_file(path, &backup, &fname)?;
                 }
-                saves::write_atomic(path, body)?;
+                crate::fsio::write_atomic(path, body)?;
                 Ok(Placed { name: fname, marked })
             }
             Kind::Unit(route) => {
@@ -805,33 +807,16 @@ impl<'a> Syncer<'a> {
     /// Argosy's hardcore marker, which the save on disk doesn't keep; it is remembered so that the
     /// marker goes back up with the save.
     fn remember_download(&mut self, cx: &Cx<'_>, label: &str, hash: &str, save_id: i64, server_updated_at: Option<String>, hardcore: bool) {
-        self.state.save_record(cx.rom.rom_id, label).mark_synced(hash, Some(save_id), server_updated_at);
-        // Both engines' records are told (see `State::note_exchanged`): this install may use snapshot
+        // Both engines' records are told (see `State::save_exchanged`): this install may use snapshot
         // sync next, as it may have used it before.
-        self.state.note_exchanged(cx.rom.rom_id, label, hardcore);
+        self.state.save_exchanged(cx.rom.rom_id, label, hash, Some(save_id), server_updated_at, hardcore);
     }
 
     /// Whether the save about to be exchanged is a hardcore one, which is what Argosy wants to be told
-    /// and what it keeps apart from casual saves.
-    ///
-    /// - Unchanged since it was last exchanged: it is what that exchange made it.
-    /// - Changed during the play session that has just ended: hardcore when the emulator is set to
-    ///   play in hardcore mode. Remembered at once, so that a failed upload doesn't lose it.
-    /// - Changed outside a session (another program, or an upload that failed earlier): hardcore only
-    ///   if the session that made the changes was, as remembered. Nothing else can show a save was
-    ///   made in hardcore, and a casual save must never be passed off as one.
+    /// and what it keeps apart from casual saves. The rules are `State::push_is_hardcore`'s, shared with
+    /// snapshot sync.
     fn decide_hardcore(&mut self, rom: &LocalRom, env: &EmuEnv, label: &str, local: &LocalUnit, in_session: bool) -> bool {
-        let (was, pending) = self.state.saves.get(&save_key(rom.rom_id, label)).map_or((false, false), |r| (r.hardcore, r.pending_hardcore));
-        if !local.changed {
-            return was;
-        }
-        if !in_session {
-            return pending;
-        }
-        let hardcore = hardcore::session_is_hardcore(env);
-        // A casual session adds nothing to the state; only a hardcore one has something to remember.
-        self.state.note_pending(rom.rom_id, label, hardcore);
-        hardcore
+        self.state.push_is_hardcore(rom.rom_id, label, local.changed, in_session, || hardcore::session_is_hardcore(env))
     }
 
     fn upload_params(&self, cx: &Cx<'_>, emulator: &str, slot: Option<String>, content_hash: &str, file_name: &str) -> UploadParams {
@@ -895,8 +880,7 @@ impl<'a> Syncer<'a> {
     /// The save is now on the server: remember what was exchanged, and let Sigil's state catch up
     /// (it must not advance before this, or a failed upload would lose the change marker).
     fn record_synced(&mut self, cx: &Cx<'_>, local: &LocalUnit, hash: &str, save_id: Option<i64>, server_updated_at: Option<String>) {
-        self.state.save_record(cx.rom.rom_id, &local.emulator).mark_synced(hash, save_id, server_updated_at);
-        self.state.note_exchanged(cx.rom.rom_id, &local.emulator, local.marked);
+        self.state.save_exchanged(cx.rom.rom_id, &local.emulator, hash, save_id, server_updated_at, local.marked);
         if let (LocalKind::Unit(u), Some(Plan { kind: Kind::Unit(route), .. })) = (&local.kind, cx.plan) {
             self.state.set_sigil_state(&route.state_key(), &u.state);
         }
