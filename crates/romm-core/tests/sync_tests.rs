@@ -3307,6 +3307,96 @@ async fn a_psp_unit_from_argosy_is_restored_and_the_next_sync_is_quiet() {
     assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty());
 }
 
+// -- Game Boy Advance, as Argosy v3.1.2 and later push it ----------------------------------------------
+//
+// Argosy routes `mgba`, `vbam`, `gpsp` and `vba_next` through Sigil, so what it pushes for a GBA game is the save
+// chip as a neutral save, not the core's file. Here that has to be written in the form of the core this device runs.
+
+/// `GET /api/roms/7` for a GBA game: one game file, id 70.
+async fn mock_gba_rom_7(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/api/roms/7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": 7, "name": "Pokemon Emerald", "fs_name": "Pokemon Emerald.gba", "platform_id": 4, "platform_slug": "gba", "platform_fs_slug": "gba",
+            "files": [{"id": 70, "rom_id": 7, "file_name": "Pokemon Emerald.gba", "category": null, "missing_from_fs": false, "is_top_level": true}]
+        })))
+        .mount(server)
+        .await;
+}
+
+/// What the ROM of a game with a 32 KiB SRAM chip tells Sigil (`SIGIL_FEATURE_GBA_SRAM`).
+fn gba_sram_identity() -> Identity {
+    Identity { platform: "gba".into(), features: 1 << 2, ..Default::default() }
+}
+
+fn gba_chip() -> Vec<u8> {
+    (0..32 * 1024).map(|i| (i % 251) as u8).collect()
+}
+
+#[tokio::test]
+async fn a_gba_save_argosy_pushed_is_written_in_the_cores_own_form_and_the_next_sync_is_quiet() {
+    let chip = gba_chip();
+    let hash = saves::md5_bytes(&chip);
+    let t = tempfile::tempdir().unwrap();
+    let r = rom_file(&t.path().join("roms"), "Pokemon Emerald.gba", "gba");
+    let server = snapshot_server().await;
+    mock_gba_rom_7(&server).await;
+    let mut snap = snap_json(5, &hash, false);
+    snap["save"]["file_name"] = json!("save.sram");
+    snap["save"]["format"] = json!("neutral");
+    mock_channels(&server, vec![channel_json(Some(snap.clone()), false)]).await;
+    mock_get_snapshot(&server, snap).await;
+    mock_save_content(&server, 55, chip.clone()).await;
+
+    // gpSP keeps its save padded to 128 KiB with 0xFF, so that is the form this device has to be given.
+    let env = retroarch_env(&t.path().join("ra"), "gpsp");
+    let mut st = State::default();
+    with_identity(&mut st, &r, gba_sram_identity());
+    let c = client(&server);
+    let bak = t.path().join("bak");
+    let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+    assert!(rep.is_clean() && rep.downloaded.len() == 1, "a neutral GBA save is no longer turned away: {rep:?}");
+    let written = std::fs::read(t.path().join("ra/saves/Pokemon Emerald.srm")).unwrap();
+    assert_eq!(written.len(), 128 * 1024, "gpSP's form");
+    assert_eq!(&written[..chip.len()], &chip[..]);
+    assert!(written[chip.len()..].iter().all(|b| *b == 0xFF));
+
+    // What Sigil collects from what it just wrote is the same save, so nothing goes back up.
+    let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+    assert_eq!(rep.unchanged, 1, "{rep:?}");
+    assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_gba_core_pushes_just_the_save_chip_as_the_neutral_save_argosy_reads() {
+    let chip = gba_chip();
+    let t = tempfile::tempdir().unwrap();
+    let r = rom_file(&t.path().join("roms"), "Pokemon Emerald.gba", "gba");
+    let ra = t.path().join("ra");
+    let mut file = chip.clone();
+    file.resize(128 * 1024, 0xFF);
+    write(&ra, "saves/Pokemon Emerald.srm", &file);
+    let server = snapshot_server().await;
+    mock_gba_rom_7(&server).await;
+    mock_channels(&server, vec![]).await;
+    mock_push_ok(&server, snap_json(5, &saves::md5_bytes(&chip), false)).await;
+
+    let env = retroarch_env(&ra, "gpsp");
+    let mut st = State::default();
+    with_identity(&mut st, &r, gba_sram_identity());
+    let c = client(&server);
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+    assert!(rep.is_clean() && rep.uploaded.len() == 1, "{rep:?}");
+
+    let push = &reqs(&server, "POST", "/api/snapshots").await[0];
+    let m = manifest_of(push);
+    // The hash is the chip's, not the 128 KiB file's: another core's form of the same save has the same one.
+    assert_eq!(m["save"], json!({"hash": saves::md5_bytes(&chip), "shape": "SINGLE", "format": "neutral"}), "{m}");
+    assert_eq!(m["core"], "gpsp", "{m}");
+    // Named as Argosy names a GBA save (`SRAM_NAMED_SINGLE_PLATFORMS`), which a RomM before 5.5.0-beta.2 takes too.
+    assert!(contains(&push.body, b"filename=\"save.sram\""), "{}", String::from_utf8_lossy(&push.body[..push.body.len().min(400)]));
+}
+
 // -- play time a token may not report ------------------------------------------------------------------
 //
 // `POST /api/play-sessions` needs the `roms.user.write` scope, and since 5.5 so does `complete` with play

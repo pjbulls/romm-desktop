@@ -63,6 +63,10 @@ pub struct Plan {
 const RETROARCH_UNIT_CORES: &[(&str, &[&str])] = &[
     ("gb", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual"]),
     ("gbc", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual"]),
+    // Argosy routes these since v3.1.2. Sigil keeps the save chip's bytes whatever form the core wrote
+    // (gpSP's 128 KiB padding, VBA Next's 136 KiB file, mGBA's clock inside its buffer), so a GBA save
+    // pushed from any of them restores in the form of whichever core reads it.
+    ("gba", &["mgba", "vbam", "gpsp", "vba_next"]),
     ("n64", &["mupen64plus_next", "parallel_n64"]),
     ("dreamcast", &["flycast"]),
     ("segacd", &["genesis_plus_gx"]),

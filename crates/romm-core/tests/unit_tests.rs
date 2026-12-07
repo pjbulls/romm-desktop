@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use romm_core::saves;
 use romm_core::unit::{self, Identity, Route, Shape};
 
 
@@ -531,4 +532,124 @@ fn launching_and_identifying_a_cue_sheet_use_the_same_data_track() {
     let from_launched = unit::identify(&launched, "ps2");
     assert_eq!(from_sheet.save_id, "BASLUS-20370", "{from_sheet:?}");
     assert_eq!(from_sheet.save_id, from_launched.save_id);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Game Boy Advance: the save chip travels, and each core gets it back in the form it reads
+// ---------------------------------------------------------------------------------------------
+
+// Sigil's `SIGIL_FEATURE_*` bits (sigil.h): what a GBA ROM says about its save chip and clock.
+const FEATURE_RTC: u32 = 1 << 0;
+const FEATURE_GBA_SRAM: u32 = 1 << 2;
+const GBA_SRAM_LEN: usize = 32 * 1024;
+/// gpSP, and mGBA's libretro core under RetroArch, keep the save in a 128 KiB buffer.
+const GBA_PADDED_LEN: usize = 128 * 1024;
+/// VBA Next's file: 128 KiB, plus 8 KiB where an EEPROM's bytes go.
+const VBA_NEXT_LEN: usize = 0x22000;
+
+fn gba_identity(features: u32) -> Identity {
+    Identity { platform: "gba".into(), features, ..Default::default() }
+}
+
+fn sram_chip() -> Vec<u8> {
+    (0..GBA_SRAM_LEN).map(|i| (i % 251) as u8).collect()
+}
+
+/// `bytes`, then `fill` up to `len`.
+fn padded(bytes: &[u8], len: usize, fill: u8) -> Vec<u8> {
+    let mut v = bytes.to_vec();
+    v.resize(len, fill);
+    v
+}
+
+#[test]
+fn a_gba_save_travels_as_just_the_save_chip_whichever_core_wrote_it() {
+    let chip = sram_chip();
+    for (layout, file) in [
+        ("gpsp", padded(&chip, GBA_PADDED_LEN, 0xFF)),
+        ("vba_next", padded(&chip, VBA_NEXT_LEN, 0xFF)),
+        ("mgba", chip.clone()),
+        ("vbam", chip.clone()),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        write(t.path(), "Game.srm", &file);
+        let u = unit::collect(&route(layout, "gba", t.path()), &gba_identity(FEATURE_GBA_SRAM), "Game.gba", None)
+            .unwrap_or_else(|e| panic!("{layout}: {e}"))
+            .unwrap_or_else(|| panic!("{layout}: no save found"));
+        assert_eq!(u.shape, Shape::Single, "{layout}");
+        assert_eq!(u.data, chip, "{layout}: the chip, not the file around it");
+        assert_eq!(u.identity_hash, saves::md5_bytes(&chip), "{layout}");
+        assert_eq!(u.extension(), "srm", "{layout}");
+    }
+}
+
+#[test]
+fn a_gba_save_restores_in_the_form_of_the_core_that_reads_it() {
+    let chip = sram_chip();
+    let id = gba_identity(FEATURE_GBA_SRAM);
+    let src = tempfile::tempdir().unwrap();
+    write(src.path(), "Game.srm", &padded(&chip, GBA_PADDED_LEN, 0xFF));
+    let from = unit::collect(&route("gpsp", "gba", src.path()), &id, "Game.gba", None).unwrap().unwrap();
+
+    for (layout, len) in [("gpsp", GBA_PADDED_LEN), ("vba_next", VBA_NEXT_LEN), ("mgba", GBA_SRAM_LEN), ("vbam", GBA_SRAM_LEN)] {
+        let dst = tempfile::tempdir().unwrap();
+        let r = route(layout, "gba", dst.path());
+        unit::restore(&r, &id, "Game.gba", &from.data, None).unwrap_or_else(|e| panic!("{layout}: {e}"));
+
+        let written = std::fs::read(dst.path().join("Game.srm")).unwrap();
+        assert_eq!(written.len(), len, "{layout}: the length this core's file has");
+        assert_eq!(&written[..GBA_SRAM_LEN], &chip[..], "{layout}");
+        assert!(written[GBA_SRAM_LEN..].iter().all(|b| *b == 0xFF), "{layout}: whatever follows the chip is 0xFF");
+
+        let back = unit::collect(&r, &id, "Game.gba", None).unwrap().unwrap();
+        assert_eq!(back.identity_hash, from.identity_hash, "{layout}: the same save after the round trip");
+    }
+}
+
+#[test]
+fn a_gba_save_pushed_as_a_plain_file_before_sigil_still_restores() {
+    // This app, and Argosy up to v3.1.1, pushed a GBA core's file as it was (RomM's `native` format). Sigil reads
+    // that as well as its own unit, so the saves already on a server keep working once GBA is routed through it.
+    let chip = sram_chip();
+    let id = gba_identity(FEATURE_GBA_SRAM);
+    for (made_by, plain) in [("gpsp", padded(&chip, GBA_PADDED_LEN, 0xFF)), ("vba_next", padded(&chip, VBA_NEXT_LEN, 0xFF)), ("mgba", chip.clone())] {
+        let dst = tempfile::tempdir().unwrap();
+        let r = route("vba_next", "gba", dst.path());
+        unit::restore(&r, &id, "Game.gba", &plain, None).unwrap_or_else(|e| panic!("from {made_by}: {e}"));
+
+        let written = std::fs::read(dst.path().join("Game.srm")).unwrap();
+        assert_eq!(written.len(), VBA_NEXT_LEN, "from {made_by}");
+        assert_eq!(&written[..GBA_SRAM_LEN], &chip[..], "from {made_by}");
+        let back = unit::collect(&r, &id, "Game.gba", None).unwrap().unwrap();
+        assert_eq!(back.data, chip, "from {made_by}");
+    }
+}
+
+#[test]
+fn a_ticking_gba_clock_is_not_a_new_save() {
+    // mGBA's libretro core keeps a clock cart's clock inside its 128 KiB buffer, at the chip's size, and RetroArch
+    // writes the whole buffer back, so the file changes every session even if the player did nothing.
+    let chip = sram_chip();
+    let id = gba_identity(FEATURE_GBA_SRAM | FEATURE_RTC);
+    let file_at = |tick: u8| {
+        let mut f = padded(&chip, GBA_PADDED_LEN, 0xFF);
+        f[GBA_SRAM_LEN..GBA_SRAM_LEN + 16].copy_from_slice(&[tick; 16]);
+        f
+    };
+    let t = tempfile::tempdir().unwrap();
+    let r = route("mgba", "gba", t.path());
+
+    write(t.path(), "Game.srm", &file_at(1));
+    let first = unit::collect(&r, &id, "Game.gba", None).unwrap().unwrap();
+    assert_eq!(first.shape, Shape::Multi, "a clock cart's unit is a zip of the chip and the clock");
+    let mut names = entries(&first);
+    names.sort();
+    assert_eq!(names, ["clock.rtc", "save.sram"]);
+    assert_eq!(first.extension(), "zip");
+
+    write(t.path(), "Game.srm", &file_at(2));
+    let second = unit::collect(&r, &id, "Game.gba", Some(&first.state)).unwrap().unwrap();
+    assert_eq!(second.identity_hash, first.identity_hash, "the identity covers the chip only");
+    assert_ne!(second.content_hash, first.content_hash, "the bytes did differ");
+    assert!(!second.changed, "a clock that ticked is not a change Sigil reports");
 }

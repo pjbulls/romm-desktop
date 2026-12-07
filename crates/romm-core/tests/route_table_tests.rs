@@ -14,15 +14,17 @@ use romm_core::unit::Identity;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// Argosy's `SigilSaveHandler.LIBRETRO_LAYOUTS` (the cores it routes under RetroArch) at argosy-launcher `98284e0`
-/// (v3.1.1), which pins argosy-sigil `4d94424`, the one vendored here. Keyed by Sigil's platform: Argosy's `scd` is
-/// Sigil's `segacd`. Replace it, and look at the failures, when Argosy moves.
+/// Argosy's `SigilSaveHandler.LIBRETRO_LAYOUTS` (the cores it routes under RetroArch) at argosy-launcher `82e7b02`
+/// (v3.3.0), which pins argosy-sigil `8a2ed92`, the one vendored here. Keyed by Sigil's platform: Argosy's `scd` is
+/// Sigil's `segacd`. Replace it, and look at the failures, when Argosy moves. (`BUILTIN_LIBRETRO_LAYOUTS` is for
+/// Argosy's own libretro frontend on Android, not RetroArch, so it isn't here.)
 const ARGOSY_LIBRETRO_LAYOUTS: &[(&str, &[&str])] = &[
     ("saturn", &["mednafen_saturn", "kronos", "yabause", "yabasanshiro"]),
     ("segacd", &["genesis_plus_gx"]),
     ("dreamcast", &["flycast"]),
     ("gb", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual", "armgba"]),
     ("gbc", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual", "armgba"]),
+    ("gba", &["mgba", "vbam", "gpsp", "vba_next"]),
     ("n64", &["mupen64plus_next", "parallel_n64"]),
     ("wii", &["dolphin"]),
     ("psp", &["ppsspp"]),
@@ -65,15 +67,13 @@ fn this_apps_table_is_argosys_minus_the_gaps_that_are_on_purpose() {
 
 // ---- a bump of Sigil -----------------------------------------------------------------------------------
 
-/// Pairs argosy-sigil `ef9b51e` (what RomM pins) can turn into a unit and Argosy's table of `98284e0` doesn't
-/// route: its sync layer takes a platform's carts whatever the core (`sync.c`: GBA, NDS, Mega Drive/32X/Master
-/// System/Game Gear), and names the layouts `gpsp`, `vba_next`, `melonds`, `desmume`, `picodrive`. Where Argosy
-/// goes after a bump is its to say; these are the places to look, and what a core there does until then.
+/// Pairs argosy-sigil `8a2ed92` can turn into a unit and Argosy's table of `82e7b02` doesn't route: its sync layer
+/// takes a platform's carts whatever the core (`sync.c`: NDS, Mega Drive/32X/Master System/Game Gear, which RomM
+/// 5.5.0-beta.2 and later also convert on download), and names the layouts `melonds`, `desmume`, `picodrive`. GBA
+/// was on this list until Argosy v3.1.2 routed it. Where Argosy goes after a bump is its to say; these are the
+/// places to look, and what a core there does until then.
 const SIGIL_CAN_SYNC_BEYOND_ARGOSYS_TABLE: &[(&str, &str, &str)] = &[
     // (RomM's platform slug, core, Sigil's platform)
-    ("gba", "mgba", "gba"),
-    ("gba", "gpsp", "gba"),
-    ("gba", "vba_next", "gba"),
     ("nds", "melonds", "nds"),
     ("nds", "desmume", "nds"),
     ("genesis", "genesis_plus_gx", "genesis"),
