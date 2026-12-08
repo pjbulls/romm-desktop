@@ -240,6 +240,29 @@ mod choice_tests {
     }
 
     #[test]
+    fn neo_geo_aes_offers_fbneo_first_and_geolith_and_nothing_else() {
+        assert_eq!(values("neogeoaes"), ["retroarch:fbneo", "retroarch:geolith"]);
+        assert_eq!(choices_for("neogeoaes").iter().map(Choice::label).collect::<Vec<_>>(), ["RetroArch · FinalBurn Neo", "RetroArch · Geolith"]);
+        assert!(choices_for("neogeoaes").iter().all(|c| c.emulator == "retroarch"));
+        assert!(can_play("neogeoaes", "retroarch") && !can_play("neogeoaes", "dolphin"));
+        assert_eq!(emulator_for("neogeoaes", &Map::new()).as_deref(), Some("retroarch"));
+        assert!(!values("neo-geo-pocket").iter().any(|v| v.contains("fbneo") || v.contains("geolith")));
+    }
+
+    #[test]
+    fn a_geolith_choice_for_neo_geo_aes_is_kept_and_a_core_for_other_hardware_is_refused() {
+        let (mut emulators, mut cores) = (Map::new(), Map::new());
+        set_choice(&mut emulators, &mut cores, "neogeoaes", Some("retroarch:geolith")).unwrap();
+        assert_eq!(saved("neogeoaes", &emulators, &cores).choice.map(|c| c.value()).as_deref(), Some("retroarch:geolith"));
+        assert_eq!(emulator_for("neogeoaes", &emulators).as_deref(), Some("retroarch"));
+
+        let refused = set_choice(&mut Map::new(), &mut Map::new(), "neogeoaes", Some("retroarch:mednafen_ngp")).unwrap_err();
+        assert!(refused.contains("can't play 'neogeoaes'"), "{refused}");
+        set_choice(&mut emulators, &mut cores, "neogeoaes", None).unwrap();
+        assert!(emulators.is_empty() && cores.is_empty());
+    }
+
+    #[test]
     fn unsupported_platforms_offer_nothing() {
         assert!(choices_for("switch").is_empty());
         assert!(choices_for("not-a-platform").is_empty());

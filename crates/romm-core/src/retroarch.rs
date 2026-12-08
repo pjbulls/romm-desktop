@@ -31,6 +31,7 @@ pub const CORES: &[(&str, &[&str])] = &[
     ("wonderswan-color", &["mednafen_wswan"]),
     ("neo-geo-pocket", &["mednafen_ngp"]),
     ("neo-geo-pocket-color", &["mednafen_ngp"]),
+    ("neogeoaes", &["fbneo", "geolith"]),
     ("arcade", ARCADE_CORES),
     ("mame", &["mame2003_plus", "mame"]),
     ("fbneo", &["fbneo"]),
@@ -76,6 +77,7 @@ const CORE_LABELS: &[(&str, &str)] = &[
     ("mednafen_vb", "Beetle VB"),
     ("mednafen_wswan", "Beetle WonderSwan"),
     ("mednafen_ngp", "Beetle NeoPop"),
+    ("geolith", "Geolith"),
     ("fbneo", "FinalBurn Neo"),
     ("mame2003_plus", "MAME 2003-Plus"),
     ("mame", "MAME"),
@@ -393,11 +395,21 @@ mod tests {
             ("atari7800", "prosystem"), ("lynx", "handy"), ("tg16", "mednafen_pce_fast"),
             ("virtualboy", "mednafen_vb"), ("wonderswan", "mednafen_wswan"),
             ("wonderswan-color", "mednafen_wswan"), ("neo-geo-pocket", "mednafen_ngp"),
-            ("neo-geo-pocket-color", "mednafen_ngp"), ("arcade", "fbneo"), ("psx", "pcsx_rearmed"),
+            ("neo-geo-pocket-color", "mednafen_ngp"), ("neogeoaes", "fbneo"), ("arcade", "fbneo"),
+            ("psx", "pcsx_rearmed"),
         ] {
             assert_eq!(default_core(slug), Some(core), "{slug}");
         }
-        assert_eq!(supported_slugs().count(), 34);
+        assert_eq!(supported_slugs().count(), 35);
+    }
+
+    #[test]
+    fn neo_geo_aes_is_played_by_the_cores_that_can_load_what_romm_holds_for_it() {
+        assert_eq!(cores_for("neogeoaes"), ["fbneo", "geolith"]);
+        assert!(cores_for("neo-geo-aes").is_empty(), "that is not a slug RomM sends");
+        assert_eq!(default_core("neogeoaes"), Some("fbneo"));
+        assert_eq!(core_label("geolith"), "Geolith");
+        assert_eq!(cores_for("neo-geo-pocket"), ["mednafen_ngp"]);
     }
 
     #[test]

@@ -104,6 +104,8 @@ A game that exists as several files on your server (USA / Europe / Japan, revisi
 | Others | one *save unit* per game, cut out of the emulator's own files by game id (see below) | one file per slot in the emulator's state folder, synced individually |
 | Change detection | RomM's `content_hash` vs. server, plus Sigil's own change marker | local MD5 + server `updated_at`/size |
 
+**Not every RetroArch platform syncs saves.** The RetroArch rule looks for `<rom>.srm` / `.sav`, so a core that keeps its saves in other files plays without having them synced. That is the case for the arcade cores (their NVRAM) and for Neo Geo AES, where Geolith writes `.nv` (NVRAM) and `.mcr` (memory card) files. Syncing one of these needs a save rule for that platform and core, with the file names confirmed against a real install.
+
 ### Saves match Argosy's, byte for byte
 
 A game's save is not "whatever changed while you played". It is what [argosy-sigil](https://github.com/rommapp/argosy-sigil), the library Argosy uses, says it is, and this app embeds that same library (`crates/sigil-sys`, vendored at Argosy's pin, see its `VENDOR.md`). So a save uploaded here restores in Argosy, and the other way round:
@@ -140,6 +142,8 @@ The `emulator` RomM records is what Argosy records: the libretro core's name for
 Deletions never propagate. A state deleted locally won't resync unless the server's copy changes; one removed from the server isn't re-uploaded unless changed again.
 
 Emulator profiles are TOML in `crates/romm-core/src/profiles/`: detection, launch flags, per-OS/Flatpak/portable data folders, save and state rules. Adding an emulator is a new file, and its `platforms` list is what decides which systems offer it. RetroArch cores are the exception: they're listed per system in `CORES` in `crates/romm-core/src/retroarch.rs` (first entry is the default that "Automatic" uses).
+
+Neo Geo AES is `neogeoaes` in RomM (its `neogeo` folder alias resolves to it), not `neo-geo-aes`. It lists FBNeo first, because RomM files its games with the MAME/FinalBurn romsets (`.zip`) and FBNeo loads those, then Geolith, the dedicated AES core, which loads only `.neo`, `.cue` and `.chd` files and so is the choice for a library of those. The Neo Geo Pocket models keep their own core.
 
 **RomM 5.5 and older**: the app asks the server's heartbeat whether it has snapshot sync (a `SAVE_SYNC` section). If so, saves are synced through channels and snapshots the way Argosy does it, which is what lets Sigil-built units (PSP and others) and hardcore saves reach the other device; if not, or if the heartbeat can't be read, it uses the older save-slot sync exactly as before. Conflicts follow your policy: *keep both* stores your save as a branch on the server and takes the current one.
 
