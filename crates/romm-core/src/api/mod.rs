@@ -138,9 +138,16 @@ pub struct RommClient {
     header_wait: Duration,
     upload_turn: Duration,
     caps: Arc<StdMutex<Option<(Instant, Capabilities)>>>,
+    prefetched_files: PrefetchedFiles,
 }
 
+type PrefetchedFiles = Arc<StdMutex<std::collections::HashMap<i64, (Instant, Vec<RomFile>)>>>;
+
 const CAPABILITIES_TTL: Duration = Duration::from_secs(300);
+
+const PREFETCHED_FILES_TTL: Duration = Duration::from_secs(600);
+
+const ROM_IDS_PER_REQUEST: usize = 100;
 
 pub(crate) fn heartbeat_failure_is_transient(e: &Error) -> bool {
     match e {
@@ -152,6 +159,17 @@ pub(crate) fn heartbeat_failure_is_transient(e: &Error) -> bool {
 }
 
 const ROM_PAGE: i64 = 500;
+
+#[derive(Debug, Clone, Copy)]
+pub struct StateUpload<'a> {
+    pub rom_id: i64,
+    pub emulator: &'a str,
+    pub existing_id: Option<i64>,
+    pub name: &'a str,
+    pub path: &'a Path,
+    pub screenshot: Option<&'a Path>,
+    pub device_id: Option<&'a str>,
+}
 
 fn listing_query(limit: i64, offset: i64, with_files: bool) -> Vec<(&'static str, String)> {
     vec![
@@ -212,6 +230,7 @@ impl RommClient {
             header_wait: HEADER_WAIT,
             upload_turn: UPLOAD_TURN,
             caps: Arc::new(StdMutex::new(None)),
+            prefetched_files: Arc::new(StdMutex::new(std::collections::HashMap::new())),
         })
     }
 
@@ -412,6 +431,38 @@ impl RommClient {
 
     async fn rom_as<T: serde::de::DeserializeOwned>(&self, id: i64) -> Result<T> {
         self.get_json(&["roms", &id.to_string()], &[]).await
+    }
+
+    pub async fn prefetch_rom_files(&self, ids: &[i64]) {
+        if !matches!(self.capabilities().await, Ok(c) if c.snapshots) {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let ids: Vec<i64> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        for chunk in ids.chunks(ROM_IDS_PER_REQUEST) {
+            let mut q = listing_query(chunk.len() as i64, 0, true);
+            q.extend(chunk.iter().map(|id| ("rom_ids", id.to_string())));
+            let Ok(page) = self.get_json::<Page<Rom>>(&["roms"], &q).await else { return };
+            if page.total.is_some() {
+                return;
+            }
+            let wanted: std::collections::HashSet<i64> = chunk.iter().copied().collect();
+            if let Ok(mut held) = self.prefetched_files.lock() {
+                held.retain(|_, (at, _)| at.elapsed() < PREFETCHED_FILES_TTL);
+                let now = Instant::now();
+                for rom in page.items.into_iter().filter(|r| wanted.contains(&r.id)) {
+                    held.insert(rom.id, (now, rom.files));
+                }
+            }
+        }
+    }
+
+    pub async fn rom_files(&self, id: i64) -> Result<Vec<RomFile>> {
+        let read_ahead = self.prefetched_files.lock().ok().and_then(|mut held| held.remove(&id));
+        match read_ahead {
+            Some((at, files)) if at.elapsed() < PREFETCHED_FILES_TTL => Ok(files),
+            _ => Ok(self.rom(id).await?.files),
+        }
     }
 
     pub async fn rom_sizes(&self, ids: &[i64]) -> Vec<RomSize> {
@@ -633,16 +684,8 @@ impl RommClient {
         self.get_json(&["states"], &[("rom_id", rom_id.to_string())]).await
     }
 
-    pub async fn upload_state(
-        &self,
-        rom_id: i64,
-        emulator: &str,
-        existing_id: Option<i64>,
-        name: &str,
-        path: &Path,
-        screenshot: Option<&Path>,
-        device_id: Option<&str>,
-    ) -> Result<StateInfo> {
+    pub async fn upload_state(&self, up: &StateUpload<'_>) -> Result<StateInfo> {
+        let StateUpload { rom_id, emulator, existing_id, name, path, screenshot, device_id } = *up;
         async fn file_part(path: &Path, name: &str) -> Result<multipart::Part> {
             let file = tokio::fs::File::open(path).await?;
             let len = file.metadata().await?.len();

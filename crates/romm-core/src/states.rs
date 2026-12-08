@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::api::types::StateInfo;
-use crate::api::RommClient;
+use crate::api::{RommClient, StateUpload};
 use crate::error::{Error, Result};
 use crate::profiles::SaveMode;
 use crate::report::{PendingConflict, TransferReport};
@@ -16,11 +16,12 @@ use crate::sync::{ConflictPolicy, EmuEnv};
 #[derive(Debug, Clone)]
 pub struct StateOptions {
     pub max_bytes: u64,
+    pub device_id: Option<String>,
 }
 
 impl Default for StateOptions {
     fn default() -> Self {
-        StateOptions { max_bytes: 512 * 1024 * 1024 }
+        StateOptions { max_bytes: 512 * 1024 * 1024, device_id: None }
     }
 }
 
@@ -169,7 +170,6 @@ struct Ctx<'a> {
     policy: ConflictPolicy,
     opts: &'a StateOptions,
     emu: String,
-    device_id: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -217,19 +217,6 @@ pub async fn sync_states(
     policy: ConflictPolicy,
     opts: &StateOptions,
 ) -> Result<StateReport> {
-    sync_states_for_device(client, None, db, backup_dir, rom, env, policy, opts).await
-}
-
-pub async fn sync_states_for_device(
-    client: &RommClient,
-    device_id: Option<&str>,
-    db: &mut State,
-    backup_dir: &Path,
-    rom: &LocalRom,
-    env: &EmuEnv,
-    policy: ConflictPolicy,
-    opts: &StateOptions,
-) -> Result<StateReport> {
     let mut report = StateReport::default();
     if env.profile.states.is_none() {
         return Ok(report);
@@ -239,7 +226,7 @@ pub async fn sync_states_for_device(
     let locals = local_states(env, rom, db);
     let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).cloned().collect();
 
-    let ctx = Ctx { client, backup_dir, rom, env, policy, opts, emu, device_id };
+    let ctx = Ctx { client, backup_dir, rom, env, policy, opts, emu };
     for name in names {
         if let (true, Some(other)) = (locals.contains_key(&name), server.collision(&name)) {
             report.conflicts.push(collision_conflict(rom, &name, other));
@@ -349,7 +336,18 @@ async fn upload(
     };
     let png = png_path.exists().then_some(png_path);
     let upload_name = as_name.unwrap_or(name);
-    let info = match ctx.client.upload_state(ctx.rom.rom_id, &ctx.emu, existing_id, upload_name, path, png.as_deref(), ctx.device_id).await {
+    let info = match ctx.client
+        .upload_state(&StateUpload {
+            rom_id: ctx.rom.rom_id,
+            emulator: &ctx.emu,
+            existing_id,
+            name: upload_name,
+            path,
+            screenshot: png.as_deref(),
+            device_id: ctx.opts.device_id.as_deref(),
+        })
+        .await
+    {
         Ok(info) => info,
         Err(e) if as_name.is_none() && refused_by_channel(&e) => {
             report.managed.push(name.to_string());

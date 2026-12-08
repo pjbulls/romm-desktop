@@ -8,7 +8,7 @@ use romm_core::retroarch;
 use romm_core::saves::md5_bytes;
 use romm_core::state::{state_key, LocalRom, State, StateRecord};
 use romm_core::session::SyncCtx;
-use romm_core::states::{overview, overview_or_local, sync_states, sync_states_for_device, StateOptions, StateStatus};
+use romm_core::states::{overview, overview_or_local, sync_states, StateOptions, StateStatus};
 use romm_core::sync::{ConflictPolicy, EmuEnv};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, path_regex, query_param};
@@ -58,6 +58,7 @@ fn regex_lite(p: &str) -> impl Fn(&str) -> bool + '_ {
 fn client(s: &MockServer) -> RommClient { RommClient::new(&s.uri(), Some("rmm_t".into()), false).unwrap() }
 fn q(r: &Request) -> HashMap<String, String> { r.url.query_pairs().into_owned().collect() }
 fn opts() -> StateOptions { StateOptions::default() }
+fn as_device(id: &str) -> StateOptions { StateOptions { device_id: Some(id.into()), ..opts() } }
 
 fn write(p: &Path, b: &[u8]) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, b).unwrap(); }
 
@@ -174,7 +175,7 @@ async fn a_new_state_names_the_device_that_wrote_it() {
     let env = ra_env(&t.path().join("ra"));
     write(&t.path().join("ra/states/Zelda.state1"), b"v1");
     let mut db = State::default();
-    let rep = sync_states_for_device(&client(&server), Some("dev-1"), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &as_device("dev-1")).await.unwrap();
     assert_eq!(rep.uploaded, ["Zelda.state1"]);
     let up = &reqs(&server, "POST", "/api/states").await[0];
     assert_eq!((q(up)["rom_id"].as_str(), q(up)["emulator"].as_str(), q(up)["device_id"].as_str()), ("7", "retroarch", "dev-1"));
@@ -191,7 +192,7 @@ async fn a_replaced_state_names_the_device_too() {
     write(&t.path().join("ra/states/Zelda.state1"), b"v2");
     let mut db = State::default();
     baseline(&mut db, "Zelda.state1", b"v1", "T1", 2, 5);
-    let rep = sync_states_for_device(&client(&server), Some("dev-1"), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &as_device("dev-1")).await.unwrap();
     assert_eq!(rep.uploaded, ["Zelda.state1"]);
     let up = &reqs(&server, "PUT", "/api/states/5").await[0];
     assert_eq!(q(up).get("device_id").map(String::as_str), Some("dev-1"));
@@ -321,7 +322,7 @@ async fn oversized_states_are_skipped_in_both_directions() {
     let env = ra_env(&t.path().join("ra"));
     write(&t.path().join("ra/states/Zelda.state1"), &[0u8; 5000]);
     let mut db = State::default();
-    let small = StateOptions { max_bytes: 1000 };
+    let small = StateOptions { max_bytes: 1000, ..opts() };
     let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &small).await.unwrap();
     assert_eq!(rep.skipped, ["Zelda.state1", "Zelda.state2"]);
     assert!(reqs(&server, "POST", "/api/states").await.is_empty() && reqs(&server, "GET", "/api/states/8/content").await.is_empty());
@@ -627,7 +628,7 @@ async fn a_state_both_sides_have_but_never_compared_is_skipped_when_the_servers_
     write(&t.path().join("ra/states/Zelda.state1"), b"LOCAL");
     let mut db = State::default();
 
-    let small = StateOptions { max_bytes: 1000 };
+    let small = StateOptions { max_bytes: 1000, ..opts() };
     let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &small).await.unwrap();
 
     assert_eq!(rep.skipped, ["Zelda.state1"]);

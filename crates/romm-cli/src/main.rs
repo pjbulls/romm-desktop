@@ -472,6 +472,9 @@ async fn main() -> Result<()> {
             let resolver = app.resolver();
             let ctx = SyncCtx { client: &c, device_id: &device, backup_dir: &backups, policy: app.policy(on_conflict), states: state_opts.as_ref() };
             let mut any_failed = false;
+            if roms.len() > 1 {
+                c.prefetch_rom_files(&roms.iter().map(|r| r.rom_id).collect::<Vec<_>>()).await;
+            }
             for rom in roms {
                 let outcome = session::sync_installed(&ctx, &resolver, &mut state, &rom).await;
                 match &outcome {

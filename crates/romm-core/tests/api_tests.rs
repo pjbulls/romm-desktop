@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use romm_core::api::RommClient;
+use romm_core::api::{RommClient, StateUpload};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -716,7 +716,7 @@ async fn an_upload_may_outlast_the_read_timeout_that_ordinary_calls_have() {
     let state = dir.path().join("a.state");
     std::fs::write(&state, b"state").unwrap();
     Mock::given(method("POST")).and(path("/api/states")).respond_with(ResponseTemplate::new(200).set_body_json(state_stored()).set_delay(slow)).mount(&server).await;
-    c.upload_state(1, "retroarch", None, "a.state", &state, None, None).await.expect("a state may take longer than the read timeout");
+    c.upload_state(&StateUpload { rom_id: 1, emulator: "retroarch", existing_id: None, name: "a.state", path: &state, screenshot: None, device_id: None }).await.expect("a state may take longer than the read timeout");
     let manifest = romm_core::api::types::Manifest {
         rom_file_id: 70,
         channel_id: "chan-1".into(),
@@ -909,7 +909,7 @@ async fn every_upload(c: &RommClient) -> Vec<Option<romm_core::Result<()>>> {
     vec![
         tokio::time::timeout(within(5), c.upload_save(&p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
         tokio::time::timeout(within(5), c.replace_save(9, &p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
-        tokio::time::timeout(within(5), c.upload_state(1, "retroarch", None, "a.state", &state, None, None)).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.upload_state(&StateUpload { rom_id: 1, emulator: "retroarch", existing_id: None, name: "a.state", path: &state, screenshot: None, device_id: None })).await.ok().map(|r| r.map(drop)),
         tokio::time::timeout(within(5), c.push_snapshot("dev-1", &manifest(), Some(("a.srm".into(), vec![1, 2, 3])))).await.ok().map(|r| r.map(drop)),
     ]
 }
@@ -1000,4 +1000,127 @@ async fn play_time_that_the_server_takes_is_sent_as_documented() {
     assert_eq!(body["device_id"], "dev-1");
     assert_eq!(body["sessions"][0]["rom_id"], 7);
     assert_eq!(body["sessions"][0]["duration_ms"], 1_800_000);
+}
+
+fn rom_with_a_file(id: i64) -> Value {
+    let mut rom = rom_json(id);
+    rom["files"] = json!([{"id": id * 10, "rom_id": id, "file_name": format!("game{id}.sfc"), "file_size_bytes": 10, "is_top_level": true, "category": "game"}]);
+    rom
+}
+
+async fn heartbeat(server: &MockServer, body: Value) {
+    Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(server).await;
+}
+
+async fn serve_rom(server: &MockServer, id: i64) {
+    Mock::given(method("GET")).and(path(format!("/api/roms/{id}"))).respond_with(ResponseTemplate::new(200).set_body_json(rom_with_a_file(id))).mount(server).await;
+}
+
+async fn listing_values(server: &MockServer, key: &str) -> Vec<String> {
+    let reqs: Vec<_> = server.received_requests().await.unwrap().into_iter().filter(|r| r.method.as_str() == "GET" && r.url.path() == "/api/roms").collect();
+    assert_eq!(reqs.len(), 1, "one listing request");
+    reqs[0].url.query_pairs().filter(|(k, _)| k == key).map(|(_, v)| v.into_owned()).collect()
+}
+
+#[tokio::test]
+async fn a_sweep_reads_the_files_of_its_games_in_one_request_and_each_is_handed_out_once() {
+    let server = MockServer::start().await;
+    heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
+    Mock::given(method("GET")).and(path("/api/roms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1), rom_with_a_file(2)], "total": null, "limit": 2, "offset": 0})))
+        .mount(&server).await;
+    serve_rom(&server, 1).await;
+    let c = authed(&server);
+
+    c.prefetch_rom_files(&[1, 2, 2]).await;
+
+    assert_eq!(listing_values(&server, "rom_ids").await, ["1", "2"]);
+    assert_eq!(listing_values(&server, "with_files").await, ["true"]);
+    assert_eq!(listing_values(&server, "with_provider_metadata").await, ["false"]);
+    assert_eq!(listing_values(&server, "limit").await, ["2"]);
+    assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
+    assert_eq!(c.rom_files(2).await.unwrap()[0].id, 20);
+    assert_eq!(count(&server, "GET", "/api/roms/2").await, 0);
+    assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
+    assert_eq!(count(&server, "GET", "/api/roms/1").await, 1);
+}
+
+#[tokio::test]
+async fn nothing_is_read_ahead_from_a_server_without_snapshot_sync() {
+    let server = MockServer::start().await;
+    heartbeat(&server, json!({"SYSTEM": {"VERSION": "5.4.1"}})).await;
+    serve_rom(&server, 1).await;
+    let c = authed(&server);
+
+    c.prefetch_rom_files(&[1, 2]).await;
+
+    assert_eq!(count(&server, "GET", "/api/roms").await, 0);
+    assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
+    assert_eq!(count(&server, "GET", "/api/roms/1").await, 1);
+}
+
+#[tokio::test]
+async fn a_snapshot_server_that_ignores_rom_ids_is_left_to_the_read_of_each_rom() {
+    let server = MockServer::start().await;
+    heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
+    Mock::given(method("GET")).and(path("/api/roms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1), rom_with_a_file(9)], "total": 120, "limit": 2, "offset": 0})))
+        .mount(&server).await;
+    serve_rom(&server, 1).await;
+    let c = authed(&server);
+
+    c.prefetch_rom_files(&[1, 2]).await;
+
+    assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
+    assert_eq!(count(&server, "GET", "/api/roms/1").await, 1);
+}
+
+#[tokio::test]
+async fn a_rom_the_answer_leaves_out_is_read_on_its_own() {
+    let server = MockServer::start().await;
+    heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
+    Mock::given(method("GET")).and(path("/api/roms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1)], "total": null, "limit": 2, "offset": 0})))
+        .mount(&server).await;
+    serve_rom(&server, 2).await;
+    let c = authed(&server);
+
+    c.prefetch_rom_files(&[1, 2]).await;
+
+    assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
+    assert_eq!(count(&server, "GET", "/api/roms/1").await, 0);
+    assert_eq!(c.rom_files(2).await.unwrap()[0].id, 20);
+    assert_eq!(count(&server, "GET", "/api/roms/2").await, 1);
+}
+
+#[tokio::test]
+async fn many_games_are_asked_for_in_requests_a_proxy_will_take() {
+    let server = MockServer::start().await;
+    heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
+    Mock::given(method("GET")).and(path("/api/roms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [], "total": null, "limit": 0, "offset": 0})))
+        .mount(&server).await;
+    let c = authed(&server);
+
+    c.prefetch_rom_files(&(1..=250).collect::<Vec<i64>>()).await;
+
+    let sizes: Vec<usize> = server.received_requests().await.unwrap().into_iter()
+        .filter(|r| r.url.path() == "/api/roms")
+        .map(|r| r.url.query_pairs().filter(|(k, _)| k == "rom_ids").count())
+        .collect();
+    assert_eq!(sizes, [100, 100, 50]);
+}
+
+#[tokio::test]
+async fn a_read_ahead_that_fails_is_not_an_error_and_leaves_each_rom_to_be_read() {
+    let server = MockServer::start().await;
+    heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
+    Mock::given(method("GET")).and(path("/api/roms")).respond_with(ResponseTemplate::new(400)).mount(&server).await;
+    serve_rom(&server, 1).await;
+    let c = authed(&server);
+
+    c.prefetch_rom_files(&[1]).await;
+
+    assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
+    assert_eq!(count(&server, "GET", "/api/roms/1").await, 1);
 }

@@ -99,7 +99,10 @@ impl SyncCtx<'_> {
             s.sync_rom(rom, env, play).await
         };
         let states = match self.states {
-            Some(opts) => Some(states::sync_states_for_device(self.client, Some(self.device_id), state, self.backup_dir, rom, env, self.policy, opts).await),
+            Some(opts) => {
+                let opts = StateOptions { device_id: Some(self.device_id.to_string()), ..opts.clone() };
+                Some(states::sync_states(self.client, state, self.backup_dir, rom, env, self.policy, &opts).await)
+            }
             None => None,
         };
         GameSync { saves, states }

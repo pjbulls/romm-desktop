@@ -954,6 +954,7 @@ async fn sync_all(app: AppHandle, st: TauriState<'_, AppState>) -> CmdResult<()>
         let _busy = busy;
         emit_job::<()>(&app, "romm://sync-all", SYNC_ALL, "syncing", None, None);
         let mut totals = SyncTotals::default();
+        client.prefetch_rom_files(&roms.iter().map(|r| r.rom_id).collect::<Vec<_>>()).await;
         for listed in &roms {
             let Ok(_busy) = st.busy(listed.rom_id) else {
                 totals.skipped.push(format!("{}: in use right now, skipped", listed.name));

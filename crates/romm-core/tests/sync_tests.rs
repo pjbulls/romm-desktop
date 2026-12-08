@@ -2002,6 +2002,31 @@ async fn the_servers_ability_is_asked_once_not_per_game() {
     assert_eq!(reqs(&server, "GET", "/api/heartbeat").await.len(), 1);
 }
 
+#[tokio::test]
+async fn a_game_whose_files_were_read_ahead_is_not_asked_for_as_a_whole_rom() {
+    let server = snapshot_server().await;
+    mock_rom_7(&server).await;
+    mock_channels(&server, vec![]).await;
+    Mock::given(method("GET")).and(path("/api/roms")).respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        "items": [{"id": 7, "name": "Zelda", "fs_name": "Zelda.sfc", "platform_id": 1, "platform_slug": "snes", "platform_fs_slug": "snes",
+                   "files": [{"id": 70, "rom_id": 7, "file_name": "Zelda.sfc", "category": null, "missing_from_fs": false, "is_top_level": true}]}],
+        "total": null, "limit": 1, "offset": 0
+    }))).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    let mut st = State::default();
+
+    let plain = client(&server);
+    syncer(&plain, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
+    assert_eq!(reqs(&server, "GET", "/api/roms/7").await.len(), 1);
+
+    let sweeping = client(&server);
+    sweeping.prefetch_rom_files(&[7]).await;
+    syncer(&sweeping, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
+    assert_eq!(reqs(&server, "GET", "/api/roms/7").await.len(), 1);
+    assert_eq!(reqs(&server, "GET", "/api/channels").await.len(), 2);
+}
+
 fn save_part(req: &Request) -> (String, Vec<u8>) {
     let b = &req.body;
     let find = |from: usize, pat: &[u8]| from + b[from..].windows(pat.len()).position(|w| w == pat).expect("pattern in the body");

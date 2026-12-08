@@ -56,7 +56,7 @@ impl Default for Config {
 
 impl Config {
     pub fn state_options(&self) -> Option<StateOptions> {
-        self.sync_states.then(|| StateOptions { max_bytes: self.max_state_mb * 1024 * 1024 })
+        self.sync_states.then(|| StateOptions { max_bytes: self.max_state_mb * 1024 * 1024, ..Default::default() })
     }
 
     pub fn set_server(&mut self, url: &str, accept_invalid_certs: bool, device_name: Option<String>) {

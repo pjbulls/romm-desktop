@@ -235,9 +235,9 @@ impl<'a> Syncer<'a> {
 
     async fn sync_channel(&mut self, cx: &Cx<'_>, plan: &Plan, in_session: bool, report: &mut SyncReport) -> Result<()> {
         let rom_id = cx.rom.rom_id;
-        let server_rom = self.client.rom(rom_id).await?;
+        let files = self.client.rom_files(rom_id).await?;
         let launched = cx.rom.launch_path.file_name().map(|n| n.to_string_lossy().into_owned());
-        let file = channel_file(&server_rom.files, launched.as_deref())
+        let file = channel_file(&files, launched.as_deref())
             .ok_or_else(|| Error::msg("RomM lists no game file for this ROM, so its saves have no channel"))?;
 
         let channels = self.client.channels(&[file.id]).await?;
