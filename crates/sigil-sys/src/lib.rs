@@ -1,19 +1,6 @@
-//! Raw bindings to [argosy-sigil](https://github.com/rommapp/argosy-sigil), the library Argosy
-//! uses to decide what a game's save is and to put one back.
-//!
-//! Only the part of `sigil.h` that save sync needs is declared: identification, the save-unit
-//! request, and `sigil_collect` / `sigil_restore`. Every `#[repr(C)]` struct is a field-by-field
-//! transcription of the header; the tests at the bottom pin their size and offsets against a C
-//! compiler's output, so a header change that would break the layout fails loudly here instead
-//! of corrupting memory.
-//!
-//! Safe wrappers live in `romm_core::unit`.
-
 #![allow(non_camel_case_types)]
 
 use std::os::raw::{c_char, c_int, c_void};
-
-// ---- result codes ------------------------------------------------------------------------
 
 pub const SIGIL_OK: c_int = 0;
 pub const SIGIL_ERR_INVALID_ARG: c_int = -1;
@@ -34,23 +21,16 @@ pub const SIGIL_ERR_NO_TARGET: c_int = -15;
 pub const SIGIL_ERR_AMBIGUOUS: c_int = -16;
 pub const SIGIL_ERR_KEYS_INCOMPATIBLE: c_int = -17;
 
-// ---- struct versions ---------------------------------------------------------------------
-
 pub const SIGIL_RESULT_V4: u32 = 4;
 pub const SIGIL_SAVE_REQUEST_V1: u32 = 1;
 pub const SIGIL_SYNC_REQUEST_V1: u32 = 1;
-/// Adds `write_at`. This binding sends V1, so Sigil never reads it, and restore hands back whole files.
 pub const SIGIL_SYNC_REQUEST_V2: u32 = 2;
-
-// ---- sizes -------------------------------------------------------------------------------
 
 pub const SIGIL_SAVE_PATH_MAX: usize = 512;
 pub const SIGIL_SAVE_ENTRY_MAX: usize = 256;
 pub const SIGIL_PROFILE_ID_MAX: usize = 64;
 pub const SIGIL_PROFILE_NAME_MAX: usize = 64;
 pub const SIGIL_CARD_NAME_MAX: usize = 64;
-
-// ---- enums (C `int`) ---------------------------------------------------------------------
 
 pub type sigil_platform = c_int;
 pub const SIGIL_PLATFORM_AUTO: sigil_platform = 0;
@@ -68,8 +48,6 @@ pub const SIGIL_SAVE_SHAPE_FOLDER: c_int = 3;
 
 pub const SIGIL_SYNC_MANAGED: c_int = 0;
 pub const SIGIL_SYNC_UNMANAGED: c_int = 1;
-
-// ---- identification ----------------------------------------------------------------------
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -113,8 +91,6 @@ pub struct sigil_options {
     pub support: *const sigil_support,
     pub flags: u32,
 }
-
-// ---- save units --------------------------------------------------------------------------
 
 #[repr(C)]
 pub struct sigil_save_member {
@@ -184,8 +160,6 @@ pub struct sigil_save_unit {
     pub alternate_count: usize,
 }
 
-// ---- sync --------------------------------------------------------------------------------
-
 pub type sigil_save_write_fn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, data: *const u8, len: usize) -> c_int>;
 pub type sigil_save_remove_fn = Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char) -> c_int>;
@@ -225,7 +199,6 @@ pub struct sigil_sync_request {
     pub companions: *const sigil_sync_companion,
     pub companion_count: usize,
     pub repair: c_int,
-    /// Read only when `struct_version` is `SIGIL_SYNC_REQUEST_V2`; always `None` here.
     pub write_at: Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, offset: u64, data: *const u8, len: usize) -> c_int>,
 }
 
@@ -258,7 +231,6 @@ pub struct sigil_sync_result {
     pub alternate_count: usize,
     pub hardcore_marker: c_int,
     pub unowned_changed: usize,
-    /// `struct_version` >= 2, layouts with profiles (Xenia): the profile the saves' own records name. Not read here.
     pub maker_profile: [c_char; SIGIL_PROFILE_ID_MAX],
 }
 
@@ -302,10 +274,6 @@ extern "C" {
     pub fn sigil_version() -> *const c_char;
 }
 
-// Generated from `tests/layout_probe.c` compiled against the vendored `sigil.h`
-// (`scripts/check-sigil-layout.sh` prints these lines). If a Sigil bump changes any number, the
-// header changed shape and the structs above must be updated to match before anything else. They
-// hold on every 64-bit target Sigil supports (no `long` appears in the header).
 #[cfg(all(test, target_pointer_width = "64"))]
 mod layout_tests {
     use super::*;

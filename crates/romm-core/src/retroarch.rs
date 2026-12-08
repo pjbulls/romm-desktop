@@ -1,6 +1,3 @@
-//! RetroArch specifics: reading retroarch.cfg, locating cores and per-game saves,
-//! and the default platform → libretro core table.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -9,16 +6,8 @@ use walkdir::WalkDir;
 
 use crate::paths::{Os, PathCtx};
 
-/// What a generic arcade platform runs on: FinalBurn Neo first, then the MAME cores.
 const ARCADE_CORES: &[&str] = &["fbneo", "mame2003_plus", "mame"];
 
-/// Libretro cores that can run each RomM platform (core name without `_libretro`), best
-/// choice first. The first entry is the default and what "Automatic" uses, so reordering
-/// changes behaviour for everyone who hasn't picked a core.
-///
-/// This table is also what limits the choices offered for a system: a core is only
-/// offered for the platforms it's listed under, so e.g. Game Boy never shows an
-/// N64 or PlayStation core. A core can be listed under several platforms.
 pub const CORES: &[(&str, &[&str])] = &[
     ("nes", &["fceumm", "nestopia", "mesen", "quicknes"]),
     ("snes", &["snes9x", "bsnes"]),
@@ -43,15 +32,9 @@ pub const CORES: &[(&str, &[&str])] = &[
     ("neo-geo-pocket", &["mednafen_ngp"]),
     ("neo-geo-pocket-color", &["mednafen_ngp"]),
     ("arcade", ARCADE_CORES),
-    // RomM 5.5 gives MAME and FinalBurn sets platforms of their own, where it had folded them into `arcade`.
-    // The cores are the ones RomM itself runs them with (backend/utils/emulatorjs_cores.py): `mame` is for the
-    // 2003-era sets, so those cores come first there; `fba` sets run on FBNeo, which replaced FB Alpha. Nothing
-    // here for `mame-advmame` (AdvanceMAME sets): RomM maps no core to it either.
     ("mame", &["mame2003_plus", "mame"]),
     ("fbneo", &["fbneo"]),
     ("fba", &["fbneo"]),
-    // The MAME-only boards that servers before 5.5 list as platforms of their own. 5.5 moves them into `arcade`
-    // (migration 0155), so on an older server they were platforms nothing here could play.
     ("cps1", ARCADE_CORES),
     ("cps2", ARCADE_CORES),
     ("cps3", ARCADE_CORES),
@@ -59,11 +42,9 @@ pub const CORES: &[(&str, &[&str])] = &[
     ("system16", ARCADE_CORES),
     ("system32", ARCADE_CORES),
     ("system-32", ARCADE_CORES),
-    // PS1 alternatives to DuckStation (which is the default when installed):
     ("psx", &["pcsx_rearmed", "swanstation", "mednafen_psx"]),
 ];
 
-/// Human-readable core names for the UI; unknown cores fall back to their id.
 const CORE_LABELS: &[(&str, &str)] = &[
     ("fceumm", "FCEUmm"),
     ("nestopia", "Nestopia"),
@@ -103,12 +84,10 @@ const CORE_LABELS: &[(&str, &str)] = &[
     ("mednafen_psx", "Beetle PSX"),
 ];
 
-/// Cores that can run this platform, default first; empty if RetroArch can't play it.
 pub fn cores_for(slug: &str) -> &'static [&'static str] {
     CORES.iter().find(|(s, _)| *s == slug).map(|(_, c)| *c).unwrap_or(&[])
 }
 
-/// A core's name as RomM and Argosy label it: no `_libretro` suffix or library extension.
 pub fn core_slug(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let base = base.rsplit_once('.').filter(|(_, ext)| matches!(*ext, "so" | "dll" | "dylib")).map_or(base, |(b, _)| b);
@@ -119,7 +98,6 @@ pub fn default_core(slug: &str) -> Option<&'static str> {
     cores_for(slug).first().copied()
 }
 
-/// Every platform RetroArch has at least one core for.
 pub fn supported_slugs() -> impl Iterator<Item = &'static str> {
     CORES.iter().map(|(s, _)| *s)
 }
@@ -128,7 +106,6 @@ pub fn core_label(core: &str) -> String {
     CORE_LABELS.iter().find(|(c, _)| *c == core).map(|(_, l)| l.to_string()).unwrap_or_else(|| core.to_string())
 }
 
-/// Parses `key = "value"` lines.
 pub fn parse_cfg(text: &str) -> BTreeMap<String, String> {
     text.lines()
         .filter_map(|l| {
@@ -146,19 +123,13 @@ pub struct Layout {
     pub states: PathBuf,
     pub system: PathBuf,
     pub core_dirs: Vec<PathBuf>,
-    /// Where core `.info` files live (they name the folder RetroArch sorts a core's saves into).
     pub info_dirs: Vec<PathBuf>,
-    /// RetroArch files saves under per-core / per-content subfolders when these are on.
     pub sort_saves_by_core: bool,
     pub sort_saves_by_content: bool,
-    /// Same for save states; downloads can't be placed correctly when these are on.
     pub sort_states_by_core: bool,
     pub sort_states_by_content: bool,
-    /// Where per-core and per-game option files live (`rgui_config_directory`): `<name>/<name>.opt`.
     pub config_dir: PathBuf,
-    /// The one options file shared by every core (`core_options_path`, else `retroarch-core-options.cfg`).
     pub global_options: PathBuf,
-    /// "Use global core options": every core reads `global_options` and per-core files are ignored.
     pub global_core_options: bool,
 }
 
@@ -168,7 +139,6 @@ fn resolve_dir(value: Option<&String>, root: &Path, default_sub: &str, ctx: &Pat
         return root.join(default_sub);
     }
     if let Some(rest) = v.strip_prefix(':') {
-        // ":/saves" or ":\saves" = relative to RetroArch's own directory.
         return root.join(rest.trim_start_matches(['/', '\\']));
     }
     if let Some(rest) = v.strip_prefix('~') {
@@ -185,7 +155,6 @@ pub fn layout(root: &Path, os: Os, ctx: &PathCtx) -> Layout {
 
     let mut core_dirs = vec![resolve_dir(cfg.get("libretro_directory"), root, "cores", ctx)];
     if os == Os::Linux {
-        // Distro packages (e.g. Debian's libretro-* packages) install here.
         core_dirs.push(PathBuf::from("/usr/lib/libretro"));
         core_dirs.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"));
     }
@@ -223,7 +192,6 @@ pub fn find_core(layout: &Layout, core: &str, os: Os) -> Option<PathBuf> {
     layout.core_dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file())
 }
 
-/// Newest `<stem>.<ext>` anywhere under the saves dir (handles per-core/per-content sorting).
 pub fn find_save(layout: &Layout, stem: &str, ext: &str) -> Option<PathBuf> {
     let want = format!("{stem}.{ext}");
     WalkDir::new(&layout.saves)
@@ -235,14 +203,10 @@ pub fn find_save(layout: &Layout, stem: &str, ext: &str) -> Option<PathBuf> {
         .map(|e| e.into_path())
 }
 
-/// The raw save file for `stem`: `<stem>.srm`, else `<stem>.sav`, found as Argosy finds it
-/// (`.srm` wins even when a newer `.sav` exists), anywhere RetroArch's sorting may have put it.
 pub fn find_raw_save(layout: &Layout, stem: &str, extensions: &[String]) -> Option<PathBuf> {
     extensions.iter().find_map(|ext| find_save(layout, stem, ext))
 }
 
-/// The name RetroArch gives a core's folder when it sorts saves by core: the `corename` its `.info`
-/// file declares ("Snes9x", "Genesis Plus GX"), else the name this tool shows for the core.
 pub fn core_dir_name(layout: &Layout, core: &str) -> String {
     for dir in &layout.info_dirs {
         let Ok(text) = std::fs::read_to_string(dir.join(format!("{core}_libretro.info"))) else { continue };
@@ -253,9 +217,6 @@ pub fn core_dir_name(layout: &Layout, core: &str) -> String {
     core_label(core)
 }
 
-/// Directories RetroArch may keep this game's saves in, most likely first. RetroArch's own rule:
-/// the saves directory, then a folder named after the core when "Sort Saves into Folders by Core"
-/// is on, then one named after the content's folder when "...by Content Directory" is on.
 pub fn save_dirs(layout: &Layout, core: &str, content: &Path) -> Vec<PathBuf> {
     let mut sorted = layout.saves.clone();
     if layout.sort_saves_by_core {
@@ -267,16 +228,12 @@ pub fn save_dirs(layout: &Layout, core: &str, content: &Path) -> Vec<PathBuf> {
         }
     }
     let mut dirs = vec![sorted];
-    // Saves written before the user turned sorting on stay where they were.
     if !dirs.contains(&layout.saves) {
         dirs.push(layout.saves.clone());
     }
     dirs
 }
 
-/// The core options a layout's save file names can depend on, read the way RetroArch keeps them: a
-/// per-core `.opt` first, then the global options file. Only keys that belong to the core are
-/// returned (its own prefix, plus Flycast's historical `reicast_`).
 pub fn core_options(layout: &Layout, core: &str) -> Vec<(String, String)> {
     let name = core_dir_name(layout, core);
     let mut files = vec![layout.config_dir.join(&name).join(format!("{name}.opt"))];
@@ -294,15 +251,9 @@ pub fn core_options(layout: &Layout, core: &str) -> Vec<(String, String)> {
     found.into_iter().collect()
 }
 
-/// The file RetroArch will read a core's options from when no game- or folder-specific file
-/// overrides it (checked against RetroArch's `runloop_init_core_options_path`): the per-core
-/// `<config>/<name>/<name>.opt`, or the global file when "Use global core options" is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptionsTarget {
     pub path: PathBuf,
-    /// A per-core file that doesn't exist yet is created by RetroArch from the global file, not
-    /// from nothing. Whoever creates it first has to do the same, or the user's other options for
-    /// the core would quietly stop applying.
     pub seed: Option<PathBuf>,
 }
 
@@ -316,8 +267,6 @@ pub fn options_target(layout: &Layout, core: &str) -> OptionsTarget {
     OptionsTarget { path, seed }
 }
 
-/// Option files that take priority over a core's own: RetroArch's per-game and per-folder ones are
-/// the other `.opt` files in the core's config folder.
 pub fn overriding_option_files(layout: &Layout, core: &str) -> usize {
     let name = core_dir_name(layout, core);
     let own = format!("{name}.opt");
@@ -334,8 +283,6 @@ pub fn overriding_option_files(layout: &Layout, core: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Does `file_name` look like one of RetroArch's state files for `stem`?
-/// `<stem>.state`, `<stem>.state1`…`<stem>.stateNN`, `<stem>.state.auto` (not thumbnails).
 pub fn is_state_name(file_name: &str, stem: &str) -> bool {
     let Some(rest) = file_name.strip_prefix(stem).and_then(|r| r.strip_prefix(".state")) else {
         return false;
@@ -343,7 +290,6 @@ pub fn is_state_name(file_name: &str, stem: &str) -> bool {
     rest.is_empty() || rest == ".auto" || rest.chars().all(|c| c.is_ascii_digit())
 }
 
-/// All state files for a game (newest wins if the same name exists in several sorted subfolders).
 pub fn find_state_files(layout: &Layout, stem: &str) -> Vec<(String, PathBuf)> {
     let mut best: BTreeMap<String, (SystemTime, PathBuf)> = BTreeMap::new();
     for e in WalkDir::new(&layout.states).max_depth(3).into_iter().filter_map(|e| e.ok()) {
@@ -439,8 +385,6 @@ mod tests {
 
     #[test]
     fn defaults_are_unchanged_by_the_multi_core_table() {
-        // These were the single hard-wired cores before cores became selectable;
-        // "Automatic" must keep launching the same thing.
         for (slug, core) in [
             ("nes", "fceumm"), ("snes", "snes9x"), ("sfam", "snes9x"), ("n64", "mupen64plus_next"),
             ("gb", "gambatte"), ("gbc", "gambatte"), ("gba", "mgba"), ("nds", "melonds"),
@@ -453,18 +397,13 @@ mod tests {
         ] {
             assert_eq!(default_core(slug), Some(core), "{slug}");
         }
-        // 24 platforms, plus the three arcade set platforms RomM 5.5 added and the seven board slugs older servers send.
         assert_eq!(supported_slugs().count(), 34);
     }
 
-    /// RomM's arcade platforms (`ARCADE_SET_PLATFORMS` in backend/utils/arcade_platforms.py, as of 5.5.0-beta.1) and
-    /// the slugs 5.5 retired into `arcade` (migration 0155), which servers before 5.5 still send. A platform with no
-    /// core here is one the app reports as unplayable, so each of these is either playable or left out on purpose.
     #[test]
     fn arcade_platforms_romm_sends_are_playable_or_left_out_on_purpose() {
         const SET_PLATFORMS: &[&str] = &["arcade", "mame", "mame-advmame", "fbneo", "fba"];
         const RETIRED_INTO_ARCADE: &[&str] = &["cps1", "cps2", "cps3", "model1", "system16", "system32", "system-32"];
-        // RomM maps no core to these either (AdvanceMAME sets), so there is nothing to offer.
         const NO_CORE: &[&str] = &["mame-advmame"];
 
         for slug in SET_PLATFORMS.iter().chain(RETIRED_INTO_ARCADE) {
@@ -473,7 +412,6 @@ mod tests {
         for slug in RETIRED_INTO_ARCADE {
             assert_eq!(cores_for(slug), cores_for("arcade"), "{slug} is what 5.5 turns into `arcade`, so it plays like it");
         }
-        // The first core is what "Automatic" launches: RomM's own first choice for each.
         assert_eq!(default_core("arcade"), Some("fbneo"));
         assert_eq!(default_core("mame"), Some("mame2003_plus"));
         assert_eq!(default_core("fbneo"), Some("fbneo"));
@@ -492,14 +430,11 @@ mod tests {
                 assert!(!c.contains("_libretro") && !c.contains('/') && !c.contains(' '), "{c} should be a bare core name");
             }
         }
-        // Every core we offer has an explicit display name entry. (Checked by presence, not by
-        // "differs from the id": bsnes' official name is literally "bsnes".)
         for (_, cores) in CORES {
             for c in *cores {
                 assert!(CORE_LABELS.iter().any(|(id, _)| id == c), "{c} has no entry in CORE_LABELS");
             }
         }
-        // ...and no label is left over for a core that's no longer offered.
         let offered: std::collections::BTreeSet<&str> = CORES.iter().flat_map(|(_, c)| c.iter().copied()).collect();
         for (id, _) in CORE_LABELS {
             assert!(offered.contains(id), "CORE_LABELS has an unused entry for {id}");
@@ -553,11 +488,9 @@ mod tests {
         assert_eq!(dirs[0], t.path().join("saves/Snes9x/snes"));
         assert_eq!(dirs[1], t.path().join("saves"), "older, unsorted saves are still found");
 
-        // Without sorting there is one place.
         let t2 = tempfile::tempdir().unwrap();
         let l2 = layout(t2.path(), Os::Linux, &PathCtx::default());
         assert_eq!(save_dirs(&l2, "snes9x", Path::new("/roms/Zelda.sfc")), [t2.path().join("saves")]);
-        // A core with no .info falls back to the name shown in the UI.
         assert_eq!(core_dir_name(&l2, "mgba"), "mGBA");
     }
 

@@ -1,16 +1,3 @@
-//! Save units: what a game's save *is*, on disk and on the wire.
-//!
-//! RomM stores one file per save and Argosy decides what that file holds through
-//! [argosy-sigil](https://github.com/rommapp/argosy-sigil). To sync transparently with Argosy this
-//! tool has to produce, and accept, exactly the same bytes, so it asks the same library instead of
-//! guessing: PSP is a zip of the game's save folders each under its own name, a PS1 game is one
-//! per-game raw card cut out of a shared card, a Game Boy cart with a clock is a zip of `.srm` and
-//! `.rtc`, and so on. Sigil never touches the disk itself; this module lists the save root, opens
-//! members and writes/removes files for it, exactly as the reference Python binding does.
-//!
-//! Everything here is synchronous and holds raw pointers only for the duration of one call, so no
-//! future in the crate ever holds a non-`Send` value across an `.await`.
-
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Cursor;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -22,9 +9,6 @@ use sigil_sys as ffi;
 
 use crate::saves;
 
-/// RomM's `Save.content_hash`: the md5 of a plain file, or for a zip the md5 of the sorted
-/// `<entry name>:<entry md5>` lines (directories skipped). Entry names are part of the hash, so a
-/// stray `SAVEDATA/` prefix or a manifest entry makes a save unpairable with Argosy's.
 pub fn content_hash(bytes: &[u8]) -> String {
     zip_content_hash(bytes).unwrap_or_else(|| saves::md5_bytes(bytes))
 }
@@ -34,32 +18,21 @@ fn zip_content_hash(bytes: &[u8]) -> Option<String> {
     let mut entries: Vec<(String, String)> = Vec::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).ok()?;
-        // A name that can't be read can't be hashed as RomM would (it hashes the names), so this is
-        // "no zip hash", the same as for any other archive that can't be read.
         let name = f.name().ok()?.into_owned();
         if name.ends_with('/') {
             continue;
         }
         entries.push((name, saves::md5_reader(&mut f).ok()?));
     }
-    // RomM sorts by entry name (Python `sorted` on str = code point order = UTF-8 byte order).
     entries.sort();
     let lines: Vec<String> = entries.into_iter().map(|(n, h)| format!("{n}:{h}")).collect();
     Some(saves::md5_bytes(lines.join("\n").as_bytes()))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Identity
-// ---------------------------------------------------------------------------------------------
-
-/// What Sigil learned about a game from its ROM, kept so the ROM isn't read again on every sync.
-/// Argosy persists the same fields (`title_id`, `save_id`, cart features) per game.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
-    /// The file this was read from; a different launch path means the ROM changed.
     #[serde(default)]
     pub source: String,
-    /// Sigil's platform slug (`gamecube`, `psp`, ...).
     #[serde(default)]
     pub platform: String,
     #[serde(default)]
@@ -78,8 +51,6 @@ pub struct Identity {
     pub n64_md5_n64: String,
 }
 
-/// Systems whose saves Sigil finds by the game's id (a disc id, a title id): with no id there is no
-/// way to tell which of the emulator's files are this game's. Cartridge systems go by file name.
 pub fn needs_game_id(sigil_platform: &str) -> bool {
     matches!(sigil_platform, "psp" | "psx" | "ps2" | "gamecube" | "wii" | "3ds" | "psvita" | "wiiu" | "ps3" | "switch" | "xbox360")
 }
@@ -90,8 +61,6 @@ impl Identity {
     }
 }
 
-/// RomM's platform slug → the one Sigil takes. Sigil already knows most RomM names (`ngc`, `dc`,
-/// `sfam`, ...); `new-nintendo-3ds` it reads as "unknown", so it's normalised here.
 pub fn platform_slug(romm_slug: &str) -> String {
     match romm_slug {
         "new-nintendo-3ds" | "n3ds" => "3ds",
@@ -113,9 +82,6 @@ fn put(dst: &mut [c_char], s: &str) {
 }
 
 fn get(src: &[c_char]) -> String {
-    // Sigil's buffers are NUL-terminated, but the slice knows its own length, so the read is bounded
-    // by it instead of trusting the terminator to be there.
-    // SAFETY: `c_char` and `u8` have the same size and alignment, and the length is the slice's.
     let raw = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len()) };
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     String::from_utf8_lossy(&raw[..end]).into_owned()
@@ -138,9 +104,6 @@ fn platform_enum(slug: &str) -> ffi::sigil_platform {
     }
 }
 
-/// Reads the game's ids out of the ROM. Never fails: a ROM Sigil can't read (or a system with no
-/// ids, like SNES) gives an identity with no ids, which Sigil's layouts treat as "use the file
-/// name", the same fallback Argosy takes.
 pub fn identify(rom: &Path, romm_platform: &str) -> Identity {
     let platform = platform_slug(romm_platform);
     let mut id = Identity { source: rom.to_string_lossy().into_owned(), platform: platform.clone(), ..Default::default() };
@@ -166,17 +129,10 @@ pub fn identify(rom: &Path, romm_platform: &str) -> Identity {
     id
 }
 
-/// Whether `p` is a `.m3u` playlist.
 pub fn is_playlist(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
 }
 
-/// A `.m3u` playlist names the discs of one game, in order; this is its first disc, when that file
-/// exists. Anything else (not a playlist, unreadable, empty, or naming a disc that is not there)
-/// comes back unchanged, so a caller can tell by comparing.
-///
-/// Playlists in the wild are not tidy: a byte-order mark, Windows line ends and `\` separators all
-/// occur, and a stray byte that is not UTF-8 (in a comment, say) must not discard the whole file.
 pub fn resolve_playlist(p: &Path) -> PathBuf {
     if !is_playlist(p) {
         return p.to_path_buf();
@@ -190,8 +146,6 @@ pub fn resolve_playlist(p: &Path) -> PathBuf {
     if as_written.is_file() {
         return as_written;
     }
-    // A playlist made on Windows names `Sub\Disc 1.iso`; only convert when the name has no such
-    // character of its own (a backslash is legal in a Unix file name, so as-written wins above).
     let portable = dir.join(line.replace('\\', "/"));
     if portable.is_file() {
         return portable;
@@ -199,12 +153,10 @@ pub fn resolve_playlist(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-/// Whether `p` is a `.cue` sheet.
 pub fn is_cue_sheet(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cue"))
 }
 
-/// The next whitespace-separated token of a cue line, or a `"quoted name"` (which may hold spaces).
 fn cue_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
     let s = rest.trim_start_matches([' ', '\t']);
     let (tok, after) = if let Some(q) = s.strip_prefix('"') {
@@ -218,17 +170,11 @@ fn cue_token<'a>(rest: &mut &'a str) -> Option<&'a str> {
     (!tok.is_empty()).then_some(tok)
 }
 
-/// The file of a `.cue` sheet that holds the disc's data: the first `FILE` that has a `TRACK n MODE…`
-/// under it, so leading audio tracks are skipped and, for a disc dumped one file per track, it is
-/// the first track. This is the file Sigil reads when it identifies the game from the sheet
-/// (`sigil_sheet_data_track`, which is internal to the C library, so it is mirrored here). Comes back
-/// unchanged when `p` is not a sheet, is unreadable, or names no such file that exists beside it.
 pub fn resolve_cue_sheet(p: &Path) -> PathBuf {
     if !is_cue_sheet(p) {
         return p.to_path_buf();
     }
     let Ok(bytes) = std::fs::read(p) else { return p.to_path_buf() };
-    // Sigil reads at most 64 KiB; a sheet is a few hundred bytes.
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(64 * 1024)]).into_owned();
     let mut file: Option<String> = None;
     let mut data: Option<String> = None;
@@ -238,9 +184,7 @@ pub fn resolve_cue_sheet(p: &Path) -> PathBuf {
         if word.eq_ignore_ascii_case("FILE") {
             file = cue_token(&mut rest).map(str::to_owned);
         } else if word.eq_ignore_ascii_case("TRACK") && file.is_some() {
-            // TRACK <number> <type>: a data type starts with MODE (MODE1/2048, MODE2/2352, ...).
             let _number = cue_token(&mut rest);
-            // Compared as bytes: slicing the text at 4 panics inside a multi-byte character.
             if cue_token(&mut rest).is_some_and(|t| t.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"MODE"))) {
                 data = file.clone();
                 break;
@@ -249,7 +193,6 @@ pub fn resolve_cue_sheet(p: &Path) -> PathBuf {
     }
     let Some(name) = data else { return p.to_path_buf() };
     let dir = p.parent().unwrap_or(Path::new(""));
-    // As written first; a sheet made on Windows may use backslashes (see `resolve_playlist`).
     for candidate in [dir.join(&name), dir.join(name.replace('\\', "/"))] {
         if candidate.is_file() {
             return candidate;
@@ -258,25 +201,15 @@ pub fn resolve_cue_sheet(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-// ---------------------------------------------------------------------------------------------
-// Routes and results
-// ---------------------------------------------------------------------------------------------
-
-/// Where one game's saves live for one emulator, in Sigil's terms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Route {
-    /// Sigil layout id: a libretro core's name, or a standalone id such as `ppsspp_standalone`.
     pub layout: String,
-    /// Sigil platform slug.
     pub platform: String,
-    /// The folder the emulator keeps saves in; Sigil cuts it down to the emulator's own base.
     pub root: PathBuf,
-    /// Emulator settings the layout's file names depend on (`Card1Type`, `Slot1_Filename`, ...).
     pub options: Vec<(String, String)>,
 }
 
 impl Route {
-    /// Key of this route's sync state. Argosy keys it the same way (platform, layout, root).
     pub fn state_key(&self) -> String {
         format!("{}|{}|{}", self.platform, self.layout, self.root.to_string_lossy())
     }
@@ -284,35 +217,24 @@ impl Route {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
-    /// One raw file.
     Single,
-    /// A flat zip, members at the root.
     Multi,
-    /// A zip of the game's save folder(s), `<folder>/<file>`.
     Folder,
 }
 
-/// One game's saves gathered into the file that travels to RomM.
 #[derive(Debug, Clone)]
 pub struct Unit {
-    /// The file name Sigil gives the unit; only its extension matters on upload.
     pub artifact: String,
     pub shape: Shape,
     pub data: Vec<u8>,
-    /// RomM's `content_hash` of `data`.
     pub content_hash: String,
-    /// Hash of the saves themselves, unmoved by timestamps and placement.
     pub identity_hash: String,
-    /// Differs from what the last synced state saw.
     pub changed: bool,
-    /// Store this once the unit has reached the server (or the server already had it).
     pub state: Vec<u8>,
-    /// The emulator overwrote what the last restore wrote (a core does when it unloads).
     pub restore_again: bool,
 }
 
 impl Unit {
-    /// Extension of the file RomM stores: `zip` for a zip unit, else the member's own.
     pub fn extension(&self) -> String {
         Path::new(&self.artifact).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
     }
@@ -321,9 +243,6 @@ impl Unit {
 #[derive(Debug, Clone, Default)]
 pub struct Restored {
     pub state: Vec<u8>,
-    /// The unit ended in the hardcore marker Argosy appends to a hardcore save (still, as of Argosy
-    /// 3.0, on servers without snapshot sync). It is left out of the saves, so it has to be kept
-    /// and put back when the save goes up again: see `hardcore`.
     pub hardcore_marker: bool,
 }
 
@@ -343,7 +262,6 @@ pub enum ErrorKind {
     Other,
 }
 
-/// Why Sigil refused. `problem` names the file, save or candidates at fault.
 #[derive(Debug, Clone)]
 pub struct UnitError {
     pub code: i32,
@@ -413,7 +331,6 @@ fn strerror(code: c_int) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
-/// Sigil's own version string, for diagnostics.
 pub fn sigil_version() -> String {
     let p = unsafe { ffi::sigil_version() };
     if p.is_null() {
@@ -421,10 +338,6 @@ pub fn sigil_version() -> String {
     }
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
-
-// ---------------------------------------------------------------------------------------------
-// The save root: base, listing, files
-// ---------------------------------------------------------------------------------------------
 
 const SUBDIR_LIST_DEPTH: u32 = 12;
 const BASE_SEARCH_DEPTH: u32 = 5;
@@ -441,8 +354,6 @@ fn layout_top(layout: &CStr) -> Option<String> {
     (!p.is_null()).then(|| unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
-/// The emulator's base folder for `path` (a PSP memory stick's folder above `PSP/`, Azahar's above
-/// `sdmc/`, ...) when `path` lies inside it, else `path` itself; plus the profile folder it lies in.
 fn save_base(layout: &CStr, path: &Path) -> (PathBuf, Option<String>) {
     let Some(p) = path_cstring(path) else { return (path.to_path_buf(), None) };
     let mut base = vec![0 as c_char; PATH_BUF];
@@ -461,7 +372,6 @@ fn is_dir(p: &Path) -> bool {
     std::fs::metadata(p).map(|m| m.is_dir()).unwrap_or(false)
 }
 
-/// Root-relative folders under `root` that hold the layout's top folder (a card-less emulator tree).
 fn bases_below(root: &Path, top: &str) -> Vec<String> {
     fn walk(dir: &Path, rel: &str, depth: u32, top: &str, out: &mut Vec<String>) {
         if depth == 0 {
@@ -506,7 +416,6 @@ fn list_recursive(dir: &Path, rel: &str, depth: u32, out: &mut Vec<String>) {
     }
 }
 
-/// Root-relative paths of the files directly in `root` plus everything under the layout's subfolders.
 fn list_save_root(root: &Path, layout: &CStr) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {
@@ -583,11 +492,6 @@ unsafe extern "C" fn remove_cb(ctx: *mut c_void, rel: *const c_char) -> c_int {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Requests
-// ---------------------------------------------------------------------------------------------
-
-/// Owns every buffer a `sigil_sync_request` points at, for the length of one call.
 struct Call {
     _layout: CString,
     _platform: CString,
@@ -619,8 +523,6 @@ impl Call {
         let (root, implied_profile) = save_base(&layout, &route.root);
         let root_c = path_cstring(&root)?;
         let listing: Vec<CString> = list_save_root(&root, &layout).into_iter().filter_map(|p| CString::new(p).ok()).collect();
-        // Sigil rejects a NULL `listing` even when it is empty (a root with no files yet), so the
-        // array always carries a trailing NULL and is never empty; `listing_count` stays the real count.
         let mut listing_ptrs: Vec<*const c_char> = listing.iter().map(|c| c.as_ptr()).collect();
         listing_ptrs.push(ptr::null());
 
@@ -672,8 +574,6 @@ impl Call {
         })
     }
 
-    /// Valid only while `self` is alive and not moved out of (every pointer targets a heap buffer
-    /// owned by a field, so moving `Call` itself is fine; mutating the buffers is not).
     fn request(&self) -> ffi::sigil_sync_request {
         let mut r: ffi::sigil_sync_request = unsafe { std::mem::zeroed() };
         r.struct_version = ffi::SIGIL_SYNC_REQUEST_V1;
@@ -703,14 +603,9 @@ impl Call {
     }
 }
 
-/// Owns a `sigil_sync_result` and frees it on drop, so every early return is leak-free.
 struct Out(*mut ffi::sigil_sync_result);
 impl Out {
-    /// The result Sigil handed back, if it did. Borrowed from `self`, so it cannot outlive the free
-    /// in `drop`. Sigil sets it on success and on the refusals it documents, but whether it is there
-    /// is checked here rather than assumed.
     fn result(&self) -> Option<&ffi::sigil_sync_result> {
-        // SAFETY: null, or a result Sigil allocated that only `drop` frees.
         unsafe { self.0.as_ref() }
     }
 }
@@ -722,8 +617,6 @@ impl Drop for Out {
     }
 }
 
-/// Sigil said it succeeded but gave nothing back. Its contract rules this out; it is an error, not a
-/// crash, if a different Sigil ever does it.
 fn no_result() -> UnitError {
     UnitError::from_code(ffi::SIGIL_ERR_INVALID_ARG, "sigil reported success but returned no result".into(), 0)
 }
@@ -741,32 +634,20 @@ fn error_from(rc: c_int, out: &Out) -> UnitError {
     UnitError::from_code(rc, problem, blocks)
 }
 
-/// Systems whose shared volumes hold saves no rule can give a game (Sega CD's backup RAM,
-/// Dreamcast's VMU, Saturn's): the saves carry no game id. Until claimed they are `unowned`.
 pub fn has_unowned_saves(sigil_platform: &str) -> bool {
     matches!(sigil_platform, "segacd" | "dreamcast" | "saturn")
 }
 
-/// What a collect found: the game's unit, and the names of saves on the same shared volume that
-/// Sigil could give to no game.
 #[derive(Debug, Clone, Default)]
 pub struct Collected {
     pub unit: Option<Unit>,
-    /// Real saves of a game Sigil couldn't identify. A client claims one for the game just played by
-    /// passing its name back in `claimed`; the state Sigil returns remembers the owner from then on.
     pub unowned: Vec<String>,
 }
 
-/// Gathers one game's saves into the unit that travels to RomM. `Ok(None)` when the game has none.
-///
-/// `content_name` is the file name of what the emulator loads (Sigil names RetroArch-style saves
-/// after its stem). `state` is what the last successful sync stored for this route.
 pub fn collect(route: &Route, id: &Identity, content_name: &str, state: Option<&[u8]>) -> Result<Option<Unit>, UnitError> {
     Ok(collect_claiming(route, id, content_name, state, &[])?.unit)
 }
 
-/// `collect`, also taking ownership of the `claimed` unowned saves for this game, and reporting the
-/// unowned ones that remain.
 pub fn collect_claiming(route: &Route, id: &Identity, content_name: &str, state: Option<&[u8]>, claimed: &[String]) -> Result<Collected, UnitError> {
     if !is_dir(&route.root) {
         return Ok(Collected::default());
@@ -783,11 +664,9 @@ pub fn collect_claiming(route: &Route, id: &Identity, content_name: &str, state:
     let unowned: Vec<String> = if r.unowned.is_null() {
         Vec::new()
     } else {
-        // SAFETY: Sigil allocated `unowned_count` entries at `unowned`, alive until `out` drops.
         unsafe { std::slice::from_raw_parts(r.unowned, r.unowned_count) }.iter().map(|n| get(n)).collect()
     };
     if r.restore_again != 0 {
-        // Argosy only notes this too: the emulator overwrote what the last restore wrote.
         tracing::warn!("{}: the emulator overwrote what was just restored", route.layout);
     }
     let data = bytes(r.data, r.len);
@@ -812,8 +691,6 @@ pub fn collect_claiming(route: &Route, id: &Identity, content_name: &str, state:
     Ok(Collected { unit: Some(unit), unowned })
 }
 
-/// Puts a unit (from RomM, from any client) back into the emulator's files, replacing only this
-/// game's saves. Sigil reads the result back to verify before returning.
 pub fn restore(route: &Route, id: &Identity, content_name: &str, unit: &[u8], state: Option<&[u8]>) -> Result<Restored, UnitError> {
     let Some(call) = Call::new(route, id, content_name, state, &[]) else {
         return Err(UnitError::from_code(ffi::SIGIL_ERR_INVALID_ARG, "unusable path or name".into(), 0));
@@ -829,16 +706,6 @@ pub fn restore(route: &Route, id: &Identity, content_name: &str, unit: &[u8], st
     Ok(Restored { state: bytes(r.state, r.state_len), hardcore_marker: r.hardcore_marker != 0 })
 }
 
-/// When the files holding this game's saves were last written. RomM compares it with its own timestamps
-/// and the app shows it, so it has to be a real time, not "now". The most exact answer Sigil can give wins:
-///
-/// 1. the newest of the game's own files it names (a PSP save folder's files);
-/// 2. else the newest of the shared cards it names (a Dreamcast VMU is one file for every game on it);
-/// 3. else the newest file in the saves area it was shown. A Dolphin GCI folder is cut by the game code
-///    inside each file, which no path says, so only the folder is known to hold the save. That time is never
-///    earlier than the save's, since the save is in the area, and never later than now.
-///
-/// `None` when no file of those can be read.
 pub fn newest_mtime(route: &Route, id: &Identity, content_name: &str) -> Option<std::time::SystemTime> {
     if !is_dir(&route.root) {
         return None;
@@ -850,10 +717,7 @@ pub fn newest_mtime(route: &Route, id: &Identity, content_name: &str) -> Option<
     if rc != ffi::SIGIL_OK {
         return None;
     }
-    // Sigil sets `unit` on success; a null one would leave nothing to read or to free.
     let u = unsafe { unit.as_ref() }?;
-    // SAFETY: Sigil allocated `member_count` members at `members` and `unkeyed_count` paths at `unkeyed`,
-    // alive until `sigil_save_unit_free`.
     let members: &[ffi::sigil_save_member] = if u.members.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(u.members, u.member_count) } };
     let unkeyed: &[[c_char; ffi::SIGIL_SAVE_PATH_MAX]] = if u.unkeyed.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(u.unkeyed, u.unkeyed_count) } };
 
@@ -866,7 +730,6 @@ pub fn newest_mtime(route: &Route, id: &Identity, content_name: &str) -> Option<
     newest
 }
 
-/// The newest modification time among `paths` (relative to `root`) that can be read.
 fn newest_of(root: &Path, paths: impl IntoIterator<Item = String>) -> Option<std::time::SystemTime> {
     paths.into_iter().filter_map(|p| std::fs::metadata(root.join(p)).ok()?.modified().ok()).max()
 }
@@ -898,21 +761,16 @@ mod tests {
     #[test]
     fn zips_hash_by_entry_names_and_contents_not_bytes() {
         let a = zip_of(&[("G/DATA.BIN", b"aaa"), ("G/PARAM.SFO", b"bbb")]);
-        // Different entry order and an extra directory entry: same content hash.
         let b = zip_of(&[("G/", b""), ("G/PARAM.SFO", b"bbb"), ("G/DATA.BIN", b"aaa")]);
         assert_ne!(a, b);
         assert_eq!(content_hash(&a), content_hash(&b));
-        // The entry name is part of the hash: a stray prefix changes it.
         let prefixed = zip_of(&[("SAVEDATA/G/DATA.BIN", b"aaa"), ("SAVEDATA/G/PARAM.SFO", b"bbb")]);
         assert_ne!(content_hash(&a), content_hash(&prefixed));
-        // And it is not the md5 of the zip's bytes.
         assert_ne!(content_hash(&a), saves::md5_bytes(&a));
     }
 
     #[test]
     fn hash_matches_romms_algorithm_for_a_known_zip() {
-        // md5("DATA.BIN:<md5 of 'aaa'>\nPARAM.SFO:<md5 of 'bbb'>"), computed with RomM's
-        // hash_zip_contents in Python.
         let z = zip_of(&[("PARAM.SFO", b"bbb"), ("DATA.BIN", b"aaa")]);
         let lines = format!("DATA.BIN:{}\nPARAM.SFO:{}", saves::md5_bytes(b"aaa"), saves::md5_bytes(b"bbb"));
         assert_eq!(content_hash(&z), saves::md5_bytes(lines.as_bytes()));
@@ -943,7 +801,6 @@ mod tests {
         let id = Identity { source: "/r/a.iso".into(), platform: "psp".into(), title_id: "ULUS10064".into(), save_id: "ULUS10064".into(), ..Default::default() };
         let back: Identity = serde_json::from_str(&serde_json::to_string(&id).unwrap()).unwrap();
         assert_eq!(id, back);
-        // An old state file has none of these fields.
         assert_eq!(serde_json::from_str::<Identity>("{}").unwrap(), Identity::default());
     }
 
@@ -953,7 +810,6 @@ mod tests {
         std::fs::write(t.path().join("disc1.chd"), "x").unwrap();
         std::fs::write(t.path().join("game.m3u"), "# comment\n\ndisc1.chd\ndisc2.chd\n").unwrap();
         assert_eq!(resolve_playlist(&t.path().join("game.m3u")), t.path().join("disc1.chd"));
-        // A playlist naming a missing disc falls back to the playlist itself.
         std::fs::write(t.path().join("bad.m3u"), "gone.chd\n").unwrap();
         assert_eq!(resolve_playlist(&t.path().join("bad.m3u")), t.path().join("bad.m3u"));
     }
@@ -968,7 +824,6 @@ mod tests {
         t
     }
 
-    /// The playlist's own order decides which disc is first, not the file names' order.
     #[test]
     fn the_playlists_order_decides_the_first_disc() {
         let t = disc_dir(&["MyGame (Disk 1).iso", "MyGame (Disk 2).iso"]);
@@ -980,16 +835,12 @@ mod tests {
     fn untidy_playlists_still_resolve() {
         let t = disc_dir(&["Disk 1.iso", "Sub/Disk 1.iso"]);
         let m3u = t.path().join("g.m3u");
-        // A byte-order mark, Windows line ends, a comment and blank lines first.
         std::fs::write(&m3u, "\u{feff}#EXTM3U\r\n\r\n# the first disc\r\nDisk 1.iso\r\nDisk 2.iso\r\n").unwrap();
         assert_eq!(resolve_playlist(&m3u), t.path().join("Disk 1.iso"));
-        // A playlist made on Windows.
         std::fs::write(&m3u, "Sub\\Disk 1.iso\r\n").unwrap();
         assert_eq!(resolve_playlist(&m3u), t.path().join("Sub/Disk 1.iso"));
-        // A stray byte that is not UTF-8 in a comment does not discard the playlist.
         std::fs::write(&m3u, b"# made by \xff\xfe\nDisk 1.iso\n").unwrap();
         assert_eq!(resolve_playlist(&m3u), t.path().join("Disk 1.iso"));
-        // Names of the disc in another case, as written, are the file system's business: as-written wins.
         std::fs::write(&m3u, "Disk 1.iso").unwrap();
         assert_eq!(resolve_playlist(&m3u), t.path().join("Disk 1.iso"));
     }
@@ -1002,7 +853,6 @@ mod tests {
             std::fs::write(&m3u, body).unwrap();
             assert_eq!(resolve_playlist(&m3u), m3u, "{body:?}");
         }
-        // And something that is not a playlist at all is left alone, even if it is a file.
         assert_eq!(resolve_playlist(&t.path().join("Disk 1.iso")), t.path().join("Disk 1.iso"));
         assert_eq!(resolve_playlist(&t.path().join("missing.m3u")), t.path().join("missing.m3u"));
         assert!(is_playlist(Path::new("A.M3U")) && !is_playlist(Path::new("a.iso")));
@@ -1019,14 +869,11 @@ mod tests {
     fn a_cue_sheet_resolves_to_its_data_track_file() {
         let (t, sheet) = cue(&["My Game.bin"], "FILE \"My Game.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n");
         assert_eq!(resolve_cue_sheet(&sheet), t.path().join("My Game.bin"), "a quoted name may hold spaces");
-        // Unquoted, lower case, indented, tabs, a byte-order mark and Windows line ends.
         std::fs::write(&sheet, "\u{feff}REM GENRE x\r\n\tfile My.bin binary\r\n  track 01 mode2/2352\r\n").unwrap();
         std::fs::write(t.path().join("My.bin"), "x").unwrap();
         assert_eq!(resolve_cue_sheet(&sheet), t.path().join("My.bin"));
     }
 
-    /// The same rule Sigil uses to identify the game from the sheet: the first FILE that has a data
-    /// track under it, so a disc with leading audio, or one file per track, resolves to track 1's data.
     #[test]
     fn a_cue_sheet_skips_audio_and_takes_the_first_data_file() {
         let (t, sheet) = cue(
@@ -1034,7 +881,6 @@ mod tests {
             "FILE \"Track 01.bin\" BINARY\n TRACK 01 AUDIO\n FILE \"Track 02.bin\" BINARY\n TRACK 02 MODE2/2352\n FILE \"Track 03.bin\" BINARY\n TRACK 03 MODE2/2352\n",
         );
         assert_eq!(resolve_cue_sheet(&sheet), t.path().join("Track 02.bin"));
-        // The usual shape: data first, audio after.
         std::fs::write(&sheet, "FILE \"Track 01.bin\" BINARY\n TRACK 01 MODE2/2352\n FILE \"Track 02.bin\" BINARY\n TRACK 02 AUDIO\n").unwrap();
         assert_eq!(resolve_cue_sheet(&sheet), t.path().join("Track 01.bin"));
     }
@@ -1064,8 +910,6 @@ mod tests {
         assert!(is_cue_sheet(Path::new("A.CUE")) && !is_cue_sheet(Path::new("a.bin")));
     }
 
-    /// A sheet is user-supplied text. Odd bytes in it must never be able to crash a launch: a track
-    /// type is sliced by byte, which panics when byte 4 is inside a multi-byte character.
     #[test]
     fn a_hostile_cue_sheet_cannot_panic_the_parser() {
         let (_t, sheet) = cue(&["Game.bin"], "");
@@ -1081,7 +925,6 @@ mod tests {
         }
         std::fs::write(&sheet, b"\xff\xfe FILE \"Game.bin\" BINARY\n\xff TRACK 01 MODE2/2352\n").unwrap();
         let _ = resolve_cue_sheet(&sheet);
-        // A huge sheet is read only as far as Sigil reads it.
         std::fs::write(&sheet, "REM x\n".repeat(200_000)).unwrap();
         assert_eq!(resolve_cue_sheet(&sheet), sheet);
     }

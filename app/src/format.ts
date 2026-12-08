@@ -34,7 +34,6 @@ export function timeAgo(iso: string | null | undefined, now: number = Date.now()
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
-/** Plain-language lines describing what a sync did. Empty array = nothing changed. */
 export function summarizeSync({ saves, states }: SyncSummary): string[] {
   const lines: string[] = [];
   const add = (n: number, text: string) => n > 0 && lines.push(text);
@@ -81,26 +80,17 @@ export const POLICY_LABEL: Record<ConflictPolicy, { title: string; help: string 
   ask: { title: "Leave it alone", help: "Conflicting files aren't touched; you're told about them." },
 };
 
-/** Pairing codes are shown as "1234-5678"; the server wants digits only. */
 export function normalizeCode(input: string): string {
   return input.replace(/[^0-9a-zA-Z]/g, "").toUpperCase();
 }
 
-// ---------------------------------------------------------------------- RetroAchievements
-
-/** The earned/locked choice. "all" is neither chosen, which is how it starts. */
 export type AchFilter = "all" | "earned" | "locked";
 
-/**
- * The controls for it. Each is a toggle (pressing the one that's on turns it off, back to "all"), and choosing one swaps out
- * the other, so there's no button for "all".
- */
 export const ACH_FILTERS: { value: Exclude<AchFilter, "all">; label: string }[] = [
   { value: "earned", label: "Earned" },
   { value: "locked", label: "Locked" },
 ];
 
-/** How many rows to show before "Show all": a full set can run to hundreds. */
 export const ACH_PREVIEW = 8;
 
 export function filterAchievements(list: Achievement[], f: AchFilter): Achievement[] {
@@ -112,10 +102,6 @@ export function achievementCounts(list: Achievement[]): Record<AchFilter, number
   return { all: list.length, earned, locked: list.length - earned };
 }
 
-/**
- * What the achievements list is narrowed by: the earned/locked choice, the kinds to show (missable, progression),
- * and words to search for.
- */
 export interface AchQuery {
   status: AchFilter;
   missable: boolean;
@@ -123,31 +109,19 @@ export interface AchQuery {
   text: string;
 }
 
-/** Lower case with accents taken off, so "pokemon" finds "Pokémon". */
 export function foldText(s: string): string {
   return s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 }
 
-/** RetroAchievements marks an achievement `missable` when it can be lost for good (a one-time event, a point of no return). */
 export const isMissable = (a: Achievement): boolean => a.kind === "missable";
 
-/**
- * What the "Progression" filter shows: RetroAchievements' two story types, `progression` (a step along the way: a boss, a
- * stage, a story beat) and `win_condition` (the one that finishes the game).
- */
 export const isProgression = (a: Achievement): boolean => a.kind === "progression" || a.kind === "win_condition";
 
-/**
- * The achievements of the chosen kinds. An achievement has exactly one kind and the two groups (missable; progression and
- * win condition) don't overlap, so choosing both shows the ones that are either (asking for both at once could never match
- * anything). Choosing neither shows everything.
- */
 export function filterByKind(list: Achievement[], q: Pick<AchQuery, "missable" | "progression">): Achievement[] {
   if (!q.missable && !q.progression) return list;
   return list.filter((a) => (q.missable && isMissable(a)) || (q.progression && isProgression(a)));
 }
 
-/** The achievements whose title or description contains every word of `text`, in any order. No words: all of them. */
 export function searchAchievements(list: Achievement[], text: string): Achievement[] {
   const words = foldText(text).split(/\s+/).filter(Boolean);
   if (words.length === 0) return list;
@@ -157,19 +131,12 @@ export function searchAchievements(list: Achievement[], text: string): Achieveme
   });
 }
 
-/** Search, the kinds and the earned/locked choice, all at once. */
 export function queryAchievements(list: Achievement[], q: AchQuery): Achievement[] {
   return filterAchievements(filterByKind(searchAchievements(list, q.text), q), q.status);
 }
 
-/** Whether anything beyond the earned/locked choice is narrowing the list. */
 export const isNarrowed = (q: AchQuery): boolean => q.missable || q.progression || q.text.trim() !== "";
 
-/**
- * The number on each control: how many achievements choosing it would show, given the other controls. The kinds are
- * alternatives, so each counts its own achievements (within the search and the earned/locked choice) whether or not
- * the other kind is chosen; the earned/locked numbers follow whichever kinds are chosen.
- */
 export interface AchFacets {
   status: Record<AchFilter, number>;
   missable: number;
@@ -207,7 +174,6 @@ export const ACH_KIND: Record<string, { label: string; tone: "warn" | "muted" }>
   win_condition: { label: "Win condition", tone: "muted" },
 };
 
-/** Full local date and time, for tooltips; "" when the timestamp isn't parseable. */
 export function fullDate(iso: string | null | undefined): string {
   const t = iso ? Date.parse(iso) : NaN;
   return Number.isNaN(t) ? "" : new Date(t).toLocaleString();

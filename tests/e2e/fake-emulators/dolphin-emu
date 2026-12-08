@@ -28,7 +28,6 @@ header[0x34] = 4
 header[0x36:0x38] = struct.pack(">H", 5)
 header[0x38:0x3A] = struct.pack(">H", BLOCKS)
 header[0x3A:0x3C] = struct.pack(">H", 0xFFFF)
-# The contents say which device wrote them, so a sync between two devices has something to tell apart.
 body = f"card-written-on-{device}".encode().ljust(BLOCKS * 0x2000, b"\0")
 with open(f"{data}/GC/USA/Card A/01-GALE-melee_save.gci", "wb") as f:
     f.write(bytes(header) + body)

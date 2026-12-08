@@ -9,7 +9,6 @@ windows_exes = [
   "{localappdata}/Programs/DuckStation/duckstation-qt-x64-ReleaseLTCG.exe",
 ]
 
-# -batch exits when the game ends; "--" ends option parsing before the path.
 [launch]
 args = ["-batch", "--", "{rom}"]
 
@@ -20,8 +19,6 @@ windows = [
   "{documents}/DuckStation",
 ]
 
-# Memory cards are per-game or shared depending on user settings (Card1Type); the game's card is
-# cut out of them by game id (see unit.rs / route.rs).
 [saves]
 mode = "diff"
 
@@ -33,10 +30,6 @@ ignore_extensions = ["png", "jpg"]
 [bios]
 dir = "bios"
 
-# --- Settings the app can control (see emu_settings.rs) ---------------------------------------
-# Checked against DuckStation's source: `ResolutionScale` is in the `[GPU]` section of `settings.ini`
-# in the data folder (src/core/settings.cpp, src/core/core.cpp), 0 meaning "automatic" (by window
-# size); `-fullscreen` / `-nofullscreen` are its own flags (src/duckstation-qt/qthost.cpp).
 [[settings]]
 id = "resolution"
 label = "Internal resolution"
@@ -60,9 +53,6 @@ choices = [
   { value = "off", label = "Windowed", apply = [{ type = "args", args = ["-nofullscreen"] }] },
 ]
 
-# --- Hardcore mode (see hardcore.rs) -------------------------------------------------------------
-# A save made while this is on goes to RomM carrying Argosy's hardcore marker. Names and defaults are
-# from DuckStation's src/core/settings.cpp: `[Cheevos]` in settings.ini, both off by default.
 [hardcore]
 file = "settings.ini"
 section = "Cheevos"

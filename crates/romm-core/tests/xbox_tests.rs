@@ -1,7 +1,3 @@
-//! Xbox (xemu) save export, checked against implementations this crate shares no code with:
-//! the fixtures are built by libfatx and QEMU (`tests/fixtures/xbox/gen_fixtures.py`) and the
-//! expected contents come from re-reading them with libfatx, not from the inputs.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -27,7 +23,6 @@ fn expected_files(title: &Value) -> Files {
     title["files"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), (v["size"].as_u64().unwrap(), v["md5"].as_str().unwrap().to_string()))).collect()
 }
 
-/// Entries of an exported zip: (files by path relative to the root, directory entries, root names).
 fn read_zip(bytes: &[u8]) -> (Files, BTreeSet<String>, BTreeSet<String>) {
     let mut z = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let (mut files, mut dirs, mut roots) = (Files::new(), BTreeSet::new(), BTreeSet::new());
@@ -47,7 +42,6 @@ fn read_zip(bytes: &[u8]) -> (Files, BTreeSet<String>, BTreeSet<String>) {
     (files, dirs, roots)
 }
 
-/// RomM's content_hash computed from the manifest alone, the way RomM defines it.
 fn manifest_hash(root: &str, files: &Files) -> String {
     let mut lines: Vec<String> = files.iter().map(|(p, (_, md5))| format!("{root}/{p}:{md5}")).collect();
     lines.sort();
@@ -55,8 +49,6 @@ fn manifest_hash(root: &str, files: &Files) -> String {
 }
 
 const E_VARIANTS: [&str; 4] = ["hdd-v3.qcow2", "hdd-v2.qcow2", "hdd-compressed.qcow2", "hdd-4k.qcow2"];
-
-// ---- the reference fixtures ---------------------------------------------------------------
 
 #[test]
 fn every_qcow2_flavour_exports_exactly_what_libfatx_reads() {
@@ -118,7 +110,6 @@ fn the_zip_has_argosys_shape() {
     assert!(names.contains(&"4D530004/deep/er/est/".to_string()), "sub-folders get entries");
     assert!(names.iter().all(|n| n.starts_with("4D530004/")));
     assert_eq!(z.by_name("4D530004/TitleMeta.xbx").unwrap().compression(), zip::CompressionMethod::Deflated);
-    // deterministic: exporting twice gives identical bytes
     assert_eq!(zip, hdd.export_zip("4D530004").unwrap().unwrap());
 }
 
@@ -141,8 +132,6 @@ fn a_fat16_partition_at_an_explicit_offset() {
     let (files, ..) = read_zip(&hdd.export_zip("AABBCCDD").unwrap().unwrap());
     assert_eq!(files, expected_files(&small["titles"]["AABBCCDD"]));
 }
-
-// ---- qcow2 refusals -------------------------------------------------------------------------
 
 fn patched(f: impl FnOnce(&mut Vec<u8>)) -> XboxResult<Qcow2<Cursor<Vec<u8>>>> {
     let mut b = std::fs::read(fixture("hdd-v3.qcow2")).unwrap();
@@ -189,9 +178,6 @@ fn qcow2_reads_past_the_end_fail_and_unallocated_space_is_zero() {
     q.read_at(size, &mut empty).unwrap();
 }
 
-// ---- synthetic FATX: what the reference tools can't produce -----------------------------------
-
-/// A disk that only stores what is written, so tests can sit a partition at 2.7 GB.
 struct SparseDisk {
     size: u64,
     chunks: HashMap<u64, Vec<u8>>, // keyed by write offset
@@ -220,7 +206,6 @@ impl BlockRead for SparseDisk {
     }
 }
 
-/// Builds a small FAT16 FATX volume (16 KiB clusters) in memory.
 struct Vol {
     off: u64,
     img: SparseDisk,
@@ -268,12 +253,9 @@ fn entry(name: &[u8], attr: u8, first: u32, size: u32) -> Vec<u8> {
 }
 const DIR: u8 = 0x10;
 fn open_small(v: Vol) -> XboxResult<XboxHdd<SparseDisk>> {
-    // a retail-shaped disk would be 8 GB; for a tiny volume at its own offset use the region opener's logic
     XboxHdd::open_e(v.img)
 }
 
-/// A volume sitting where E: does, on a disk just big enough for it, so `open_e` has to fall back
-/// from the retail length to "the rest of the disk".
 fn e_volume(build: impl FnOnce(&mut Vol)) -> Vol {
     let size = 8 * 1024 * 1024;
     let mut v = Vol::new(E_OFFSET, size, E_OFFSET + size);
@@ -343,19 +325,12 @@ fn corrupt(build: impl FnOnce(&mut Vol)) -> XboxError {
 
 #[test]
 fn corrupt_volumes_are_errors() {
-    // a directory chain that loops
     assert!(matches!(corrupt(|v| { v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[entry(b"a", 0, 4, 1)]); v.fat(3, 4); v.fat(4, 3); v.cluster(4, b"x"); }), XboxError::Fatx(m) if m.contains("loops")));
-    // a file whose chain ends before its size does
     assert!(matches!(corrupt(|v| { v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[entry(b"a", 0, 4, 40000)]); v.fat(3, 0xFFFF); v.fat(4, 0xFFFF); }), XboxError::Fatx(m) if m.contains("claims")));
-    // a chain running into a free cluster
     assert!(matches!(corrupt(|v| { v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[entry(b"a", 0, 4, 20000)]); v.fat(3, 0xFFFF); v.fat(4, 9); }), XboxError::Fatx(m) if m.contains("free")));
-    // a chain pointing outside the volume
     assert!(matches!(corrupt(|v| { v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[entry(b"a", 0, 4, 20000)]); v.fat(3, 0xFFFF); v.fat(4, 0xEEEE); }), XboxError::Fatx(m) if m.contains("outside")));
-    // a name longer than the 42-byte field
     assert!(matches!(corrupt(|v| { let mut e = entry(b"a", 0, 4, 1); e[0] = 43; v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[e]); v.fat(3, 0xFFFF); }), XboxError::Fatx(m) if m.contains("43-byte")));
-    // a name that tries to leave the folder
     assert!(matches!(corrupt(|v| { v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[entry(b"..", DIR, 4, 0)]); v.fat(3, 0xFFFF); v.fat(4, 0xFFFF); }), XboxError::Fatx(m) if m.contains("unsafe")));
-    // a folder that contains itself
     assert!(matches!(corrupt(|v| { v.dir(2, &[entry(b"00000001", DIR, 3, 0)]); v.dir(3, &[entry(b"self", DIR, 3, 0)]); v.fat(3, 0xFFFF); }), XboxError::Fatx(m) if m.contains("loops")));
 }
 
@@ -369,8 +344,6 @@ fn not_a_fatx_volume() {
     assert_eq!(&head, b"QFI\xfb", "sanity: the fixtures really are qcow2");
 }
 
-// ---- where xemu keeps its disk -----------------------------------------------------------
-
 #[test]
 fn xemu_hdd_path_follows_xemu_toml_and_falls_back_to_the_stock_name() {
     let t = tempfile::tempdir().unwrap();
@@ -378,15 +351,12 @@ fn xemu_hdd_path_follows_xemu_toml_and_falls_back_to_the_stock_name() {
     let stock = root.join("xbox_hdd.qcow2");
     let set = |toml: &str| std::fs::write(root.join("xemu.toml"), toml).unwrap();
 
-    // No config, an empty one, one without the key, an empty value, and one that is not TOML.
     assert_eq!(xemu_hdd_path(root), stock);
     for text in ["", "[sys.files]\nbootrom_path = 'x'\n", "[sys.files]\nhdd_path = ''\n", "[sys.files\nhdd_path = ", "sys = 3\n"] {
         set(text);
         assert_eq!(xemu_hdd_path(root), stock, "{text:?}");
     }
 
-    // Relative paths are relative to xemu's folder (portable installs write bare names); absolute
-    // ones are taken as they are, and a Windows-style literal string survives as written.
     set("[sys.files]\nhdd_path = 'disks/mine.qcow2'\n");
     assert_eq!(xemu_hdd_path(root), root.join("disks/mine.qcow2"));
     let abs = t.path().join("elsewhere").join("hdd.qcow2");

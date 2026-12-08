@@ -1,5 +1,3 @@
-//! Save-state sync against a mock RomM server.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -53,7 +51,6 @@ async fn reqs(server: &MockServer, m: &str, re: &str) -> Vec<Request> {
     server.received_requests().await.unwrap().into_iter()
         .filter(|r| r.method.as_str() == m && re(r.url.path())).collect()
 }
-// tiny matcher: exact path, or prefix when the pattern ends with '*'
 fn regex_lite(p: &str) -> impl Fn(&str) -> bool + '_ {
     move |actual| match p.strip_suffix('*') { Some(pre) => actual.starts_with(pre), None => actual == p }
 }
@@ -167,8 +164,6 @@ async fn only_local_changed_replaces_the_server_copy_in_place() {
     assert_eq!((rec.server_updated_at.as_str(), rec.local_hash.as_str()), ("T2", md5_bytes(b"v2").as_str()));
 }
 
-// RomM 5.5 records the device that wrote a state, and its web player counts a state with no origin as its
-// own, so a RetroArch state uploaded without one could be offered to EmulatorJS. An earlier RomM ignores it.
 #[tokio::test]
 async fn a_new_state_names_the_device_that_wrote_it() {
     let server = MockServer::start().await;
@@ -187,7 +182,6 @@ async fn a_new_state_names_the_device_that_wrote_it() {
 
 #[tokio::test]
 async fn a_replaced_state_names_the_device_too() {
-    // RomM takes the origin from the PUT, and a PUT that names none leaves the state's origin unknown.
     let server = MockServer::start().await;
     mock_list(&server, vec![st(5, "Zelda.state1", 2, "T1", "retroarch")]).await;
     Mock::given(method("PUT")).and(path("/api/states/5"))
@@ -377,7 +371,6 @@ async fn overview_reports_each_status_without_changing_anything() {
     assert_eq!(status["Zelda.state5"], StateStatus::Unverified);
     assert_eq!(status["Zelda.state6"], StateStatus::LocalOnly);
     assert!(reqs(&server, "GET", "/api/states/*").await.is_empty(), "overview must not download anything");
-    // Offline: local files only.
     let off = overview(None, &db, &rom("Zelda"), &env).await.unwrap();
     assert!(off.iter().all(|v| matches!(v.status, StateStatus::LocalOnly | StateStatus::ServerOnly)));
 }
@@ -394,7 +387,6 @@ async fn an_unreachable_server_leaves_the_local_states_and_says_why() {
     assert_eq!(views.iter().map(|v| (v.name.as_str(), v.status)).collect::<Vec<_>>(), [("Zelda.state6", StateStatus::LocalOnly)]);
     assert!(why.is_some_and(|w| !w.is_empty()), "the caller needs the reason to tell the user");
 
-    // Asked for local files only, there is nothing to explain.
     let (_, why) = overview_or_local(None, &db, &rom("Zelda"), &env).await.unwrap();
     assert!(why.is_none());
 }
@@ -413,7 +405,6 @@ async fn dolphin_session_attributes_a_new_state_file_and_uploads_it() {
 
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("dolphin");
-    // A state belonging to another game already exists and must not be attributed to this one.
     write(&root.join("StateSaves/GM4E01.s01"), b"other game");
     let env = diff_env("dolphin", &root);
     let mut cmd = tokio::process::Command::new("sh");
@@ -435,7 +426,6 @@ async fn dolphin_session_attributes_a_new_state_file_and_uploads_it() {
     assert_eq!(q(up)["emulator"], "dolphin");
     assert!(String::from_utf8_lossy(&up.body).contains("slot1"));
     assert_eq!(db.state_names["7:dolphin"], ["GALE01.s01"]);
-    // Persisted for next launch.
     let again = State::load(&t.path().join("s.json")).unwrap();
     assert!(again.states.contains_key(&state_key(7, "dolphin", "GALE01.s01")));
 }
@@ -448,10 +438,6 @@ fn screenshots_stored_next_to_ppsspp_states_are_ignored() {
     assert!(!env.state_ignored("ULUS10336_1.01_0.ppst"));
     assert!(!diff_env("dolphin", t.path()).state_ignored("GALE01.s01"));
 }
-
-// ---------------------------------------------------------------------------------------------
-// SyncCtx::sync_game: one round over a game's saves, then its states
-// ---------------------------------------------------------------------------------------------
 
 async fn mock_empty_negotiate(server: &MockServer) {
     Mock::given(method("POST")).and(path("/api/sync/negotiate"))
@@ -479,7 +465,6 @@ async fn a_round_syncs_the_saves_and_then_the_states() {
     round.saves.expect("the saves half ran");
     assert_eq!(round.states.expect("states were on").expect("the states half ran").uploaded, ["Zelda.state1"]);
     assert_eq!(reqs(&server, "POST", "/api/sync/negotiate").await.len(), 1);
-    // The round's own device is the one named on the state it uploads.
     assert_eq!(q(&reqs(&server, "POST", "/api/states").await[0]).get("device_id").map(String::as_str), Some("dev"));
 }
 
@@ -503,8 +488,6 @@ async fn a_round_with_states_off_never_asks_the_server_about_them() {
 
 #[tokio::test]
 async fn saves_that_cannot_be_synced_do_not_stop_the_states() {
-    // The saves half fails outright (the server answers 500 to the negotiation). The states half is
-    // independent and must still run: neither is lost because the other was.
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/api/sync/negotiate")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
     mock_list(&server, vec![]).await;
@@ -538,11 +521,6 @@ async fn states_that_cannot_be_synced_do_not_discard_the_saves_result() {
     assert!(round.states.expect("states were on").is_err());
 }
 
-// ---------------------------------------------------------------------------------------------
-// What each decision does to the files and the record (the decision table itself is tested as a
-// pure function in states.rs)
-// ---------------------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn a_state_the_server_no_longer_has_is_left_alone_not_re_uploaded_and_not_deleted() {
     let server = MockServer::start().await;
@@ -563,9 +541,6 @@ async fn a_state_the_server_no_longer_has_is_left_alone_not_re_uploaded_and_not_
 
 #[tokio::test]
 async fn a_state_the_server_no_longer_has_stays_gone_on_every_sync_after_it_was_forgotten() {
-    // The sync that forgets a state is only the first of many. The ones after it see the same untouched
-    // local file and the same empty server list, and have to come to the same decision: a state somebody
-    // deleted on the server must not come back one sync later.
     let server = MockServer::start().await;
     mock_list(&server, vec![]).await;
     let t = tempfile::tempdir().unwrap();
@@ -584,7 +559,6 @@ async fn a_state_the_server_no_longer_has_stays_gone_on_every_sync_after_it_was_
 
 #[tokio::test]
 async fn a_state_the_server_lost_is_uploaded_again_if_it_changed_here() {
-    // The other side of the case above: what was changed after the last exchange is never dropped.
     let server = MockServer::start().await;
     mock_list(&server, vec![]).await;
     Mock::given(method("POST")).and(path("/api/states"))
@@ -626,8 +600,6 @@ async fn server_wins_replaces_the_local_state_after_keeping_a_copy_of_it() {
 
 #[tokio::test]
 async fn server_wins_on_first_sight_uses_the_copy_it_already_fetched_to_compare() {
-    // Never compared before and different: the server's file is downloaded once, to compare, and
-    // is then the one installed. It must not be fetched a second time.
     let server = MockServer::start().await;
     mock_list(&server, vec![st(5, "Zelda.state1", 6, "T2", "retroarch")]).await;
     mock_content(&server, 5, b"SERVER").await;
@@ -696,15 +668,9 @@ async fn an_absolute_state_name_cannot_replace_the_states_folder() {
         rep.failed
     );
 }
-// ---- RomM 5.5: a state a sync channel holds can be read but not written -------------------------------
-//
-// Argosy 3.0 pushes states inside snapshots. RomM then refuses to rewrite such a state (409), and lists it
-// with the `channel_id` of the channel that holds it. That is not a failure, and not a question for the user:
-// the state is left as the server has it, and said to be.
 
 const CHANNEL: &str = "6f1c1a52-6a4f-4a53-9d9e-3b6a4f6d2f10";
 
-/// A listed state that a sync channel holds.
 fn held(mut v: Value) -> Value {
     v["channel_id"] = json!(CHANNEL);
     v
@@ -718,7 +684,6 @@ fn refused(detail: &str) -> ResponseTemplate {
 async fn a_state_a_sync_channel_holds_is_left_alone_without_asking_to_rewrite_it() {
     let server = MockServer::start().await;
     mock_list(&server, vec![held(st(5, "Zelda.state1", 2, "T1", "retroarch"))]).await;
-    // If the app asked anyway, this is what RomM would say; the test is that it is never asked.
     Mock::given(method("PUT")).and(path("/api/states/5")).respond_with(refused("The state belongs to a sync channel.")).mount(&server).await;
     let t = tempfile::tempdir().unwrap();
     let env = ra_env(&t.path().join("ra"));
@@ -738,8 +703,6 @@ async fn a_state_a_sync_channel_holds_is_left_alone_without_asking_to_rewrite_it
 
 #[tokio::test]
 async fn a_write_romm_refuses_for_a_sync_channel_is_left_alone_when_the_listing_gave_no_warning() {
-    // The listing can't always say: a state held under another emulator's name is filtered out of it, so the
-    // app takes the file for a new one and creates it, and RomM refuses because that name is a channel's.
     let server = MockServer::start().await;
     mock_list(&server, vec![]).await;
     Mock::given(method("POST")).and(path("/api/states")).respond_with(refused("The upload would replace a state that belongs to a sync channel.")).mount(&server).await;
@@ -773,7 +736,6 @@ async fn an_update_romm_refuses_for_a_sync_channel_is_left_alone_too() {
 
 #[tokio::test]
 async fn a_409_that_is_not_about_a_sync_channel_is_still_a_failure() {
-    // `managed` is for exactly one refusal. Anything else RomM says must still reach the user.
     let server = MockServer::start().await;
     mock_list(&server, vec![st(5, "Zelda.state1", 2, "T1", "retroarch")]).await;
     Mock::given(method("PUT")).and(path("/api/states/5")).respond_with(refused("Something else is in the way.")).mount(&server).await;
@@ -808,7 +770,6 @@ async fn keeping_this_pcs_state_cannot_overwrite_one_a_sync_channel_holds() {
 
 #[tokio::test]
 async fn a_state_a_sync_channel_holds_is_still_downloaded_when_the_server_has_a_newer_one() {
-    // Held means unwritable, not unreadable: this is how an Argosy state reaches this PC.
     let server = MockServer::start().await;
     mock_list(&server, vec![held(st(5, "Zelda.state1", 6, "T2", "retroarch"))]).await;
     mock_content(&server, 5, b"newer!").await;
@@ -860,8 +821,6 @@ fn a_listed_state_is_held_by_a_channel_only_when_it_names_one() {
 }
 
 
-// -- a state RomM says changed when it didn't (5.5.0-beta.1 moves updated_at when a snapshot prune keeps a row) ----
-
 fn st_hashed(id: i64, name: &str, size: u64, updated: &str, content_hash: Option<&str>) -> Value {
     let mut v = st(id, name, size, updated, "retroarch");
     v["content_hash"] = json!(content_hash);
@@ -912,7 +871,6 @@ async fn a_pruned_state_deleted_on_purpose_stays_deleted() {
 
 #[tokio::test]
 async fn a_pruned_state_with_no_hash_is_downloaded_but_not_written_over_the_same_bytes() {
-    // A state RomM has not hashed (or a server with no hash at all) leaves only the bytes to say nothing changed.
     let server = MockServer::start().await;
     mock_list(&server, vec![st_hashed(1, "Zelda.state1", 2, "T-PRUNE", None)]).await;
     mock_content(&server, 1, b"v1").await;
@@ -929,7 +887,6 @@ async fn a_pruned_state_with_no_hash_is_downloaded_but_not_written_over_the_same
     assert_eq!(std::fs::metadata(&local).unwrap().modified().unwrap(), before, "the file was not replaced");
     assert!(!t.path().join("bak").exists(), "nor backed up");
     assert!(!t.path().join("ra/states/Zelda.state1.romm-dl").exists(), "the temp file is gone");
-    // The baseline now knows the moved updated_at, so the next sync does not fetch the file again.
     assert_eq!(db.states[&state_key(7, "retroarch", "Zelda.state1")].server_updated_at, "T-PRUNE");
     let again = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
     assert_eq!(again.unchanged, 1);
@@ -957,7 +914,6 @@ async fn a_state_that_did_change_is_still_downloaded_with_a_backup() {
 
 #[tokio::test]
 async fn two_sides_that_came_to_the_same_bytes_are_not_a_conflict() {
-    // The state was edited here, and RomM says it moved too (a prune): but the hash it gives is what is on disk.
     let now = md5_bytes(b"v2");
     let server = MockServer::start().await;
     mock_list(&server, vec![st_hashed(1, "Zelda.state1", 2, "T-PRUNE", Some(&now))]).await;
@@ -973,13 +929,6 @@ async fn two_sides_that_came_to_the_same_bytes_are_not_a_conflict() {
     assert!(reqs(&server, "POST", "/api/states").await.is_empty(), "no archive copy of a state the server already has");
     assert_eq!(db.states[&state_key(7, "retroarch", "Zelda.state1")].server_hash, now);
 }
-
-// ---- a name another emulator's state already has --------------------------------------------------------
-//
-// RomM keys a state by (user, ROM, file name): the emulator is no part of the key. An upload under a name that
-// is taken replaces that state and re-tags it, so a local file whose name another emulator (Argosy tags a
-// libretro state by its core) holds on the server is a conflict, not a new state to upload. The listing the
-// app already fetches says so; nothing needs to be tried.
 
 async fn collision_run(policy: ConflictPolicy, listed: Vec<Value>) -> (MockServer, romm_core::report::TransferReport, State, tempfile::TempDir) {
     let server = MockServer::start().await;
@@ -1039,7 +988,6 @@ async fn another_emulators_state_under_a_different_name_is_no_collision() {
 
 #[tokio::test]
 async fn a_state_a_sync_channel_holds_under_another_emulator_stays_managed_not_a_conflict() {
-    // RomM refuses to replace it, and says so; that is `managed`, as it was before names were compared.
     let server = MockServer::start().await;
     mock_list(&server, vec![held(st(3, "Zelda.state1", 6, "T1", "snes9x"))]).await;
     Mock::given(method("POST")).and(path("/api/states")).respond_with(refused("The upload would replace a state that belongs to a sync channel.")).mount(&server).await;
@@ -1056,7 +1004,6 @@ async fn a_state_a_sync_channel_holds_under_another_emulator_stays_managed_not_a
 
 #[tokio::test]
 async fn a_state_romm_no_longer_has_on_disk_is_not_a_collision() {
-    // Nothing is left there to replace; uploading the name puts a file back.
     let mut gone = st(3, "Zelda.state1", 6, "T1", "snes9x");
     gone["missing_from_fs"] = json!(true);
     let (_server, rep, _db, _t) = collision_run(ConflictPolicy::KeepBoth, vec![gone]).await;

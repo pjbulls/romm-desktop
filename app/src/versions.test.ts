@@ -8,7 +8,6 @@ const single: Game = {
   id: 1, name: "Solo", platformId: 1, platformSlug: "gba", installed: false, sizeBytes: 1, multiFile: false, coverPath: null, versions: [], versionLabel: null,
 };
 
-/** Primary is 10 (Europe); 11 (USA) and 12 (Japan) are the other copies. */
 const multi = (installedIds: number[] = []): Game => {
   const versions = [v(10, "Europe", { isDefault: true }), v(11, "USA"), v(12, "Japan")].map((x) => ({ ...x, installed: installedIds.includes(x.id) }));
   return { ...single, id: 10, name: "Multi", versions, installed: installedIds.length > 0 };

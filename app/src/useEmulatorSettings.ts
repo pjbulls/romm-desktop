@@ -4,12 +4,6 @@ import { sameChoices } from "./emulation";
 import { useStore } from "./store";
 import type { EmulationScope, EmulatorSettings } from "./types";
 
-/**
- * Everything the Emulator settings tab works with: what can be controlled for each emulator (asked for
- * once), what's chosen and saved, and the edits not saved yet. It belongs to the page rather than the
- * tab, so edits survive switching tabs. Nothing is asked for until `wanted` first turns true, which is
- * when the tab is first opened.
- */
 export function useEmulatorSettings(wanted: boolean) {
   const { push } = useStore();
   const [scopes, setScopes] = useState<EmulationScope[] | null>(null);
@@ -40,7 +34,6 @@ export function useEmulatorSettings(wanted: boolean) {
   }, [values, push]);
 
   return {
-    /** What can be controlled; null until both it and the saved choices have arrived, so nothing is edited before then. */
     scopes: scopes && saved ? scopes : null,
     error,
     values,

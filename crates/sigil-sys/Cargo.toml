@@ -4,7 +4,6 @@ description = "Raw bindings to argosy-sigil, the save-unit library Argosy uses (
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-# The glue (build.rs, src/) is GPL like the rest of the workspace; vendor/ keeps its own licences.
 license = "GPL-3.0-or-later AND MPL-2.0"
 links = "sigil"
 build = "build.rs"

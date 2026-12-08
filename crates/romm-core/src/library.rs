@@ -1,5 +1,3 @@
-//! Installing ROMs and BIOS/firmware files from RomM onto disk.
-
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -14,23 +12,14 @@ use crate::saves::{local_component, md5_file, safe_component};
 use crate::state::LocalRom;
 use crate::sync::EmuEnv;
 
-/// Which file in an extracted multi-file ROM the emulator should be pointed at
-/// (lower = preferred): playlists and cue sheets before the raw data they reference.
-///
-/// `zar` (a Xenia archive) ranks with the disc images and a bare `xex` last. An extracted Xbox 360
-/// disc is a folder of loose files (many of them `.bin`/`.img` data), so `BOOT_FILE` is checked first.
 const LAUNCH_PRIORITY: &[&str] = &[
     "m3u", "cue", "gdi", "chd", "cso", "iso", "zar", "rvz", "gcz", "wia", "wbfs", "pbp", "img", "bin", "ccd", "mds",
     "xex",
 ];
 
-/// The boot module of an extracted Xbox 360 disc: what Xenia must be pointed at, whatever else the
-/// folder holds. No other platform has a file by this name.
 const BOOT_FILE: &str = "default.xex";
 
 pub fn find_launch_file(dir: &Path) -> Option<PathBuf> {
-    // (0 for the boot module else 1, extension rank, depth of a boot module), then path: the smallest
-    // wins, so the boot module nearest the root is chosen.
     let mut best: Option<((u8, usize, usize), PathBuf)> = None;
     for e in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
         let ext = e.path().extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -48,24 +37,12 @@ pub fn find_launch_file(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// Unpacks a multi-file ROM's zip into `dest`, entry by entry, straight from the file on disk to
-/// the files it holds. Neither the archive nor any one entry is ever held in memory: a disc image
-/// is several GB, and the machine this runs on is somebody's desktop.
-///
-/// All or nothing. The entries go into a hidden folder beside `dest` (`.<name>.extracting`) and that
-/// folder takes `dest`'s place only once every entry is out, so an archive that turns out to be
-/// damaged, unsafe or too big for the disk leaves no half-unpacked game behind for `find_launch_file`
-/// to pick a file from. A `dest` that is already there is replaced, not added to (a leftover from an
-/// install that failed before this was so would otherwise mix with the new one); if it can't be put in
-/// place, what was there is put back.
 pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
     let staging = sibling(dest, ".extracting").ok_or_else(|| Error::msg(format!("{} has no folder name to unpack into", dest.display())))?;
-    // Opened first, so that a file that is not an archive at all touches nothing.
     let mut ar = zip::ZipArchive::new(BufReader::new(fs::File::open(zip_path)?))?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    // What a crash in the middle of an earlier unpacking left.
     remove_any(&staging);
     fs::create_dir(&staging)?;
     let placed = unpack(&mut ar, &staging).and_then(|()| put_in_place(&staging, dest));
@@ -75,9 +52,7 @@ pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<()> {
     placed
 }
 
-/// Writes every entry of `ar` under `root`.
 fn unpack(ar: &mut zip::ZipArchive<BufReader<fs::File>>, root: &Path) -> Result<()> {
-    /// Large enough to keep the disk busy, small enough to be nothing next to a disc image.
     const COPY_BUF: usize = 1 << 20;
     for i in 0..ar.len() {
         let mut entry = ar.by_index(i)?;
@@ -91,8 +66,6 @@ fn unpack(ar: &mut zip::ZipArchive<BufReader<fs::File>>, root: &Path) -> Result<
         if let Some(p) = out.parent() {
             fs::create_dir_all(p)?;
         }
-        // Copying to the end of the entry is also what makes the zip crate check its CRC, so a
-        // damaged archive is an error here, not a quietly broken disc image.
         let mut file = BufWriter::with_capacity(COPY_BUF, fs::File::create(&out)?);
         std::io::copy(&mut entry, &mut file)?;
         file.flush()?;
@@ -100,11 +73,8 @@ fn unpack(ar: &mut zip::ZipArchive<BufReader<fs::File>>, root: &Path) -> Result<
     Ok(())
 }
 
-/// Makes `staging` be `dest`. Whatever `dest` was is kept aside while that is done and removed after,
-/// or put back if it fails: the folder holds the old game or the new one, never neither.
 fn put_in_place(staging: &Path, dest: &Path) -> Result<()> {
     let aside = sibling(dest, ".replaced").ok_or_else(|| Error::msg("no folder name"))?;
-    // `symlink_metadata`: a link that points nowhere is still in the way.
     let replacing = fs::symlink_metadata(dest).is_ok();
     if replacing {
         remove_any(&aside);
@@ -122,7 +92,6 @@ fn put_in_place(staging: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `.<name><tag>` in the folder `path` is in.
 fn sibling(path: &Path, tag: &str) -> Option<PathBuf> {
     let mut name = std::ffi::OsString::from(".");
     name.push(path.file_name()?);
@@ -130,29 +99,18 @@ fn sibling(path: &Path, tag: &str) -> Option<PathBuf> {
     Some(path.with_file_name(name))
 }
 
-/// Removes a file, a folder or a link, if there is one; says nothing if there is not or it can't be.
 fn remove_any(path: &Path) {
     if fs::remove_file(path).is_err() {
         let _ = fs::remove_dir_all(path);
     }
 }
 
-/// Download a ROM into `<rom_dir>/<platform folder>/`.
-///
-/// Single-file ROMs are saved as-is (a `.zip` ROM stays zipped; arcade sets need that).
-/// Multi-file ROMs arrive from RomM as a zip and are extracted into their own folder.
 pub async fn install_rom(
     client: &RommClient,
     rom: &Rom,
     rom_dir: &Path,
     progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
 ) -> Result<LocalRom> {
-    // Both names come from the server and become directories under `rom_dir`. A name that climbs out
-    // of it (`..`) or replaces it (an absolute path replaces the base in `join`) would put the
-    // download, and later the uninstall's `remove_dir_all`, anywhere the user can write. The platform's
-    // is refused if it is not a name for one folder; the game's own folder or file is that too, but a
-    // name Windows would mangle (`Zelda: Ocarina of Time`) is made into one it takes (`local_component`).
-    // The server is still asked for the game by its own name, and the rest goes by the name on disk.
     let platform_dir = rom_dir.join(
         safe_component(&rom.platform_fs_slug)
             .ok_or_else(|| Error::msg(format!("the server gave an unsafe platform folder name ({:?}); nothing was downloaded", rom.platform_fs_slug)))?,
@@ -175,8 +133,6 @@ pub async fn install_rom(
             .ok_or_else(|| Error::msg(format!("no playable file found in {}", folder.display())))?;
         (folder, launch)
     } else {
-        // One file name, as the download asks the server for it (a single path segment): `local_component`, not
-        // `safe_rel`, which would also let a name with depth through, and has nothing to find at the server.
         let dest = platform_dir.join(
             local_component(&rom.fs_name).ok_or_else(|| Error::msg(format!("the server gave an unsafe file name for this ROM ({:?}); nothing was downloaded", rom.fs_name)))?,
         );
@@ -200,14 +156,6 @@ pub async fn install_rom(
     })
 }
 
-/// Whether uninstalling `rom` may delete what its `path` names. It may only if that is something an
-/// install puts under the ROM folder: inside the folder it was installed into (`rom.root`; for a
-/// game installed before that was recorded, `current_rom_dir`), with no `..` in the way, and below
-/// the platform folder: the ROM folder itself and a platform's folder are never a game.
-///
-/// The check is by path, not by following links, so a platform folder that is a symlink to another
-/// disk (a common setup) still works. `path` comes from `state.json`, which an older version filled
-/// from names the server chose, so this is the last line of defence and a cheap one.
 pub fn ensure_removable(rom: &LocalRom, current_rom_dir: &Path) -> Result<()> {
     let root = rom.root.as_deref().unwrap_or(current_rom_dir);
     let outside = || {
@@ -221,7 +169,6 @@ pub fn ensure_removable(rom: &LocalRom, current_rom_dir: &Path) -> Result<()> {
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return Err(outside());
     }
-    // A folder is `<platform>/<game>`; a single file may sit directly in the ROM folder in an old install.
     let shallowest = if rom.path.is_dir() { 2 } else { 1 };
     if rel.components().count() < shallowest {
         return Err(Error::msg(format!(
@@ -236,7 +183,6 @@ pub fn ensure_removable(rom: &LocalRom, current_rom_dir: &Path) -> Result<()> {
 pub enum BiosStatus {
     Installed,
     AlreadyPresent,
-    /// Downloaded, but RomM has no checksum to verify it against.
     InstalledUnverified,
 }
 
@@ -247,8 +193,6 @@ pub struct BiosOutcome {
 }
 
 impl EmuEnv {
-    /// Where this emulator looks for BIOS files: RetroArch's own `system` folder, else the profile's
-    /// folder under the emulator's data.
     pub fn bios_dir(&self) -> Result<PathBuf> {
         let rule = self.profile.bios.as_ref().ok_or_else(|| Error::msg(format!("{} has no known BIOS folder", self.profile.name)))?;
         Ok(match &self.retroarch {
@@ -258,8 +202,6 @@ impl EmuEnv {
     }
 }
 
-/// Installs the BIOS files RomM holds for `platform_slug` into the folder the emulator chosen for
-/// that platform reads them from. Returns that folder and what became of each file.
 pub async fn install_platform_bios(
     client: &RommClient,
     resolver: &Resolver<'_>,
@@ -281,7 +223,6 @@ pub async fn install_platform_bios(
     Ok((dir, outcomes))
 }
 
-/// Install a platform's firmware into `dest_dir`, verifying each file's MD5 against RomM's record.
 pub async fn install_bios(
     client: &RommClient,
     platform: &Platform,
@@ -290,7 +231,6 @@ pub async fn install_bios(
 ) -> Result<Vec<BiosOutcome>> {
     let mut out = Vec::new();
     for fw in platform.firmware.iter().filter(|f| !f.missing_from_fs) {
-        // One file name, for the same reason as a ROM's in `install_rom`.
         let name = local_component(&fw.file_name).ok_or_else(|| Error::msg(format!("unsafe firmware name: {}", fw.file_name)))?;
         let dest = dest_dir.join(name);
         let want = fw.md5_hash.to_ascii_lowercase();
@@ -298,8 +238,6 @@ pub async fn install_bios(
             out.push(BiosOutcome { file: fw.file_name.clone(), status: BiosStatus::AlreadyPresent });
             continue;
         }
-        // Beside the destination, not onto it: the file already there (it may be the one that works)
-        // is replaced only by a download that has been checked, never by one that then fails the check.
         let side = dest.with_file_name(format!(".{}.verifying", dest.file_name().unwrap_or_default().to_string_lossy()));
         client.download_firmware(fw, &side, progress).await?;
         if want.is_empty() {
@@ -378,14 +316,11 @@ mod tests {
         }
     }
 
-    /// An extracted Xbox 360 disc is loose files, plenty of them `.bin` data and several `.xex`.
     #[test]
     fn an_extracted_xbox_360_disc_launches_default_xex() {
         let t = tempfile::tempdir().unwrap();
         touch_all(t.path(), &["Game/Data/data0.bin", "Game/Data/data1.img", "Game/Mods/a.xex", "Game/default.xex", "Game/Zed/default.xex"]);
-        // `Zed/` sorts before `default.xex` by path, but the one at the root is the boot module.
         assert_eq!(find_launch_file(&t.path().join("Game")).unwrap(), t.path().join("Game/default.xex"));
-        // The boot module is matched without regard to case, as on the disc's own filesystem.
         let u = tempfile::tempdir().unwrap();
         touch_all(u.path(), &["G/a.bin", "G/DEFAULT.XEX"]);
         assert_eq!(find_launch_file(&u.path().join("G")).unwrap(), u.path().join("G/DEFAULT.XEX"));
@@ -446,9 +381,7 @@ mod tests {
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         touch_all(old.path(), &["psx/Game/Game.m3u"]);
-        // The user moved the ROM folder in settings; the game still lives in the old one.
         ensure_removable(&installed(Some(old.path()), &old.path().join("psx/Game")), new.path()).unwrap();
-        // One installed before the folder was recorded can only be judged against the current one.
         let e = ensure_removable(&installed(None, &old.path().join("psx/Game")), new.path()).unwrap_err().to_string();
         assert!(e.contains("not inside the ROM folder"), "{e}");
         ensure_removable(&installed(None, &old.path().join("psx/Game")), old.path()).unwrap();

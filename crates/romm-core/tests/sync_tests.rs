@@ -1,9 +1,3 @@
-//! End-to-end tests of the sync engine and play sessions against a mock RomM server.
-//!
-//! What a game's save is, and the bytes that travel, are checked against argosy-sigil's reference
-//! output in `unit_tests.rs`; these tests check the protocol around it: what is negotiated, what is
-//! uploaded and restored, and what is remembered afterwards.
-
 mod common;
 
 use std::collections::HashMap;
@@ -41,7 +35,6 @@ fn standalone_env(id: &str, root: &Path) -> EmuEnv {
     EmuEnv { profile: profiles::get(id).unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None, xdg_config: None }
 }
 
-/// A ROM that isn't on disk: fine for emulators whose saves are found by file name.
 fn rom(stem: &str, platform: &str) -> LocalRom {
     LocalRom {
         rom_id: 7,
@@ -54,8 +47,6 @@ fn rom(stem: &str, platform: &str) -> LocalRom {
     }
 }
 
-/// A ROM that exists (empty), named with its id the way RomM libraries often are, which is all
-/// Sigil's filename fallback needs to identify the game.
 fn rom_file(dir: &Path, file: &str, platform: &str) -> LocalRom {
     std::fs::create_dir_all(dir).unwrap();
     let p = dir.join(file);
@@ -71,15 +62,12 @@ fn rom_file(dir: &Path, file: &str, platform: &str) -> LocalRom {
     }
 }
 
-/// A ROM that is a real disc image, so the game is identified from inside it (not from its name).
 fn rom_disc(dir: &Path, file: &str, platform: &str, image: &[u8]) -> LocalRom {
     let r = rom_file(dir, file, platform);
     std::fs::write(&r.launch_path, image).unwrap();
     r
 }
 
-/// What Sigil would have read from the ROM, as if the game had been synced before. For systems
-/// whose ids live in the disc header (GameCube, 3DS) and so can't be faked with a file name.
 fn with_identity(st: &mut State, rom: &LocalRom, id: Identity) {
     let mut r = rom.clone();
     r.identity = Some(Identity { source: rom.launch_path.to_string_lossy().into_owned(), ..id });
@@ -90,12 +78,10 @@ fn save_json(id: i64, name: &str) -> Value {
     json!({"id": id, "rom_id": 7, "file_name": name, "file_size_bytes": 1, "emulator": "x", "slot": null, "content_hash": null})
 }
 
-/// A save as the server answers an upload: it has computed its own hash and timestamp.
 fn stored_json(id: i64, name: &str, hash: &str) -> Value {
     json!({"id": id, "rom_id": 7, "file_name": name, "file_size_bytes": 1, "emulator": "x", "slot": "autosave", "content_hash": hash, "updated_at": SERVER_TIME})
 }
 
-/// Mount a negotiate answer for the next request only; later ones fall through to whatever is mounted after.
 async fn mock_negotiate_once(server: &MockServer, ops: Vec<Value>) {
     Mock::given(method("POST"))
         .and(path("/api/sync/negotiate"))
@@ -162,10 +148,6 @@ fn psp_route(root: &Path) -> Route {
     Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![] }
 }
 
-// ============================================================================================
-// RetroArch: one raw file per game (cores Argosy has no layout for)
-// ============================================================================================
-
 #[tokio::test]
 async fn fresh_device_downloads_server_save() {
     let server = MockServer::start().await;
@@ -194,8 +176,6 @@ async fn fresh_device_downloads_server_save() {
     let body: Value = neg.body_json().unwrap();
     assert_eq!(body["device_id"], DEVICE);
     assert_eq!(body["rom_ids"], json!([7]));
-    // Argosy sends no emulator filter, and a filter would hide saves other clients wrote under
-    // another label (`ppsspp_gold`, a libretro core's name): there must be none.
     assert!(body.get("emulators").is_none(), "{body}");
     assert_eq!(body["saves"], json!([]));
     assert_eq!(neg.headers.get("authorization").unwrap().to_str().unwrap(), "Bearer rmm_test");
@@ -233,7 +213,6 @@ async fn local_save_is_negotiated_and_uploaded_labelled_with_the_core() {
     let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[0].body_json().unwrap();
     assert_eq!(neg["saves"][0]["content_hash"], md5.as_str());
     assert_eq!(neg["saves"][0]["slot"], "autosave");
-    // Argosy labels a RetroArch save with the libretro core's name, not "retroarch".
     assert_eq!(neg["saves"][0]["emulator"], "snes9x");
     assert_eq!(neg["saves"][0]["file_name"], "Zelda.srm");
 
@@ -257,7 +236,6 @@ async fn local_save_is_negotiated_and_uploaded_labelled_with_the_core() {
 
 #[tokio::test]
 async fn a_sav_file_is_found_and_uploaded_under_its_own_extension() {
-    // Argosy looks for <stem>.srm, then <stem>.sav, and uploads whichever it finds as it is.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![op("upload", None, "Zelda.sav")]).await;
     Mock::given(method("POST"))
@@ -281,8 +259,6 @@ async fn a_sav_file_is_found_and_uploaded_under_its_own_extension() {
 
 #[tokio::test]
 async fn a_save_unchanged_since_the_last_sync_is_reported_with_the_servers_hash_and_time() {
-    // While nothing changed, the server's own hash and timestamp go back to it (as Argosy does),
-    // so a save that was merely restored or touched can never look newer than the server's copy.
     let server = MockServer::start().await;
     let md5 = saves::md5_bytes(b"LOCAL");
     mock_negotiate_once(&server, vec![op("upload", None, "Zelda.srm")]).await;
@@ -313,9 +289,6 @@ async fn a_save_unchanged_since_the_last_sync_is_reported_with_the_servers_hash_
 
 #[tokio::test]
 async fn an_action_this_version_does_not_know_leaves_the_local_save_unsynced() {
-    // A newer RomM may word an operation this client has never heard of. That is not "the server
-    // already holds exactly this": recording the local save as exchanged would make every later
-    // change to it look unchanged, and it would never go up.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![op("reconcile", Some(11), "Zelda.srm")]).await;
     mock_complete(&server).await;
@@ -340,8 +313,6 @@ async fn an_action_this_version_does_not_know_leaves_the_local_save_unsynced() {
 
 #[tokio::test]
 async fn a_unit_from_another_client_is_never_written_into_a_plain_save_file() {
-    // Argosy uploaded a zip (a core with its own layout, e.g. Game Boy with a clock). This core
-    // keeps a plain file, so writing the zip there would corrupt the save: refuse, change nothing.
     let t = tempfile::tempdir().unwrap();
     let unit_zip = {
         let src = t.path().join("src");
@@ -391,12 +362,10 @@ async fn conflict_keep_both_archives_local_then_adopts_server() {
     let bak = t.path().join("bak");
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
 
-    // The local copy went to the server as an archival (slot-less) save...
     let up = &reqs(&server, "POST", "/api/saves").await[0];
     assert!(!query(up).contains_key("slot"), "archival saves must not claim the slot");
     let body = body_text(up);
     assert!(body.contains("conflict-") && body.contains("LOCAL-PROGRESS"), "{body}");
-    // ...and was also backed up on disk before being replaced by the server's.
     assert_eq!(std::fs::read(t.path().join("ra/saves/Zelda.srm")).unwrap(), b"SERVER");
     assert!(find_file_containing(&bak, b"LOCAL-PROGRESS"), "local save must be backed up");
     assert_eq!(rep.archived.len(), 1);
@@ -466,10 +435,6 @@ async fn upload_409_is_reported_as_conflict_not_failure() {
     assert!(rep.uploaded.is_empty());
 }
 
-// ============================================================================================
-// RetroArch cores Argosy routes as units (Game Boy)
-// ============================================================================================
-
 #[tokio::test]
 async fn a_game_boy_cart_with_a_clock_travels_as_a_zip_and_without_one_as_the_plain_srm() {
     for (features, expect_name, expect_zip) in [(1u32, "Pokemon Crystal.zip", true), (0, "Pokemon Crystal.srm", false)] {
@@ -495,21 +460,15 @@ async fn a_game_boy_cart_with_a_clock_travels_as_a_zip_and_without_one_as_the_pl
         if expect_zip {
             assert!(body.contains("save.sram"), "a zip unit, members named as Argosy's: {body}");
         } else {
-            // Exactly the file RetroArch wrote, byte for byte, so RomM's web player can read it too.
             assert_eq!(neg["saves"][0]["content_hash"], saves::md5_bytes(&[b'S'; 64]).as_str());
         }
     }
 }
 
-// ============================================================================================
-// Shared volumes whose saves carry no game id (Dreamcast VMU; Sega CD and Saturn work the same)
-// ============================================================================================
-
 fn play_session() -> romm_core::api::types::PlaySession {
     romm_core::api::types::PlaySession { rom_id: 7, save_slot: None, start_time: "2026-01-01T00:00:00Z".into(), end_time: "2026-01-01T00:10:00Z".into(), duration_ms: 600_000 }
 }
 
-/// A Dreamcast game under Flycast in RetroArch, with its (shared) VMU in the saves folder.
 struct Dc {
     t: tempfile::TempDir,
     rom: LocalRom,
@@ -546,13 +505,10 @@ async fn a_dreamcast_save_that_appears_during_a_session_is_claimed_for_that_game
     let c = client(&server);
     let bak = dc.t.path().join("bak");
 
-    // Before the game: nothing of this game's yet; the volume's other saves are only noted.
     let rep = syncer(&c, &mut dc.st, &bak, ConflictPolicy::KeepBoth).sync_rom(&dc.rom, &dc.env, None).await.unwrap();
     assert!(rep.is_clean() && rep.uploaded.is_empty(), "{rep:?}");
     assert_eq!(dc.st.sigil_unowned[&dc.key()], ["OTHER_SAV"]);
 
-    // The game is played: it writes its save to the shared VMU. After the session, that new save, and
-    // only that one, is the game's.
     dc.play(&vmu_with_both());
     let rep = syncer(&c, &mut dc.st, &bak, ConflictPolicy::KeepBoth).sync_rom(&dc.rom, &dc.env, Some(play_session())).await.unwrap();
     assert_eq!(rep.uploaded, ["Some Game.bin"], "{rep:?}");
@@ -576,8 +532,6 @@ async fn nothing_is_claimed_the_first_time_a_volume_is_seen_or_outside_a_play_se
     mock_complete(&server).await;
     let c = client(&server);
 
-    // First time this volume is seen, even right after a session: there is no "since", so the saves
-    // already on it must not be handed to whichever game happens to be running.
     let mut dc = Dc::new(&vmu_with_both());
     let bak = dc.t.path().join("bak");
     syncer(&c, &mut dc.st, &bak, ConflictPolicy::KeepBoth).sync_rom(&dc.rom, &dc.env, Some(play_session())).await.unwrap();
@@ -585,7 +539,6 @@ async fn nothing_is_claimed_the_first_time_a_volume_is_seen_or_outside_a_play_se
     let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[0].body_json().unwrap();
     assert_eq!(neg["saves"], json!([]));
 
-    // A plain sync (no session) after a new save appears doesn't claim it either.
     let mut dc = Dc::new(&vmu_before_play());
     let bak = dc.t.path().join("bak");
     syncer(&c, &mut dc.st, &bak, ConflictPolicy::KeepBoth).sync_rom(&dc.rom, &dc.env, None).await.unwrap();
@@ -597,8 +550,6 @@ async fn nothing_is_claimed_the_first_time_a_volume_is_seen_or_outside_a_play_se
 
 #[tokio::test]
 async fn a_claimed_save_whose_upload_fails_is_still_sent_next_time() {
-    // A claim is recorded only inside Sigil's state, which moves on at once. If that alone decided
-    // "unchanged", a failed upload would leave the server's older copy looking current forever.
     let mut dc = Dc::new(&vmu_before_play());
     dc.st.saves.insert(save_key(7, "flycast"), romm_core::state::SaveRecord { last_hash: Some("OLDHASH".into()), server_save_id: Some(5), ..Default::default() });
     let server = MockServer::start().await;
@@ -624,11 +575,6 @@ async fn a_claimed_save_whose_upload_fails_is_still_sent_next_time() {
     assert!(!dc.st.saves[&save_key(7, "flycast")].dirty);
 }
 
-// ============================================================================================
-// PSP: the format this project got wrong
-// ============================================================================================
-
-// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
 #[cfg(unix)]
 #[tokio::test]
 async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
@@ -636,7 +582,6 @@ async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
     let src = t.path().join("src");
     psp_memory_stick(&src);
     let root = t.path().join("ppsspp/PSP");
-    // A real disc image, named without its id: the game is identified from inside the image.
     let r = rom_disc(&t.path().join("roms"), "Crisis Core.iso", "psp", &psp_disc("ULUS-10064"));
     let name = "Crisis Core.zip";
 
@@ -651,7 +596,6 @@ async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
         .await;
     mock_complete(&server).await;
 
-    // The "emulator" lays down the memory stick the way a real session would.
     let mut cmd = tokio::process::Command::new("sh");
     cmd.arg("-c").arg(r#"mkdir -p "$0" && cp -r "$1/PSP/." "$0/""#).arg(&root).arg(&src);
 
@@ -664,14 +608,11 @@ async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
     let out = romm_core::session::play(&cx, &mut st, &state_path, &r, &env, cmd, || {}).await.unwrap();
     assert!(out.pull_error.is_none() && out.push_error.is_none(), "{out:?}");
 
-    // What went up: every folder of the game, each under its own name. No `SAVEDATA/` prefix, no
-    // manifest, nothing of another game, and none of the installed game data.
     let up = &reqs(&server, "POST", "/api/saves").await[0];
     let body = body_text(up);
     for needle in ["ULUS10064DATA00/DATA.BIN", "ULUS10064DATA00/PARAM.SFO", "ULUS10064SETTINGS/OPT.BIN", &format!("filename=\"{name}\"")] {
         assert!(body.contains(needle), "missing {needle}");
     }
-    // ("SAVEDATA/" with the slash: PARAM.SFO's own bytes contain the key SAVEDATA_PARAMS.)
     for needle in ["SAVEDATA/", "romm-bundle.json", "ULES00001", "ULUS10064/DATA.BIN"] {
         assert!(!body.contains(needle), "must not contain {needle}");
     }
@@ -680,14 +621,12 @@ async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
     assert_eq!(q["slot"], "autosave");
     assert_eq!(q["content_hash"], PSP_HASH, "the hash RomM and Argosy compute for this save");
 
-    // What was remembered: the exchange, and Sigil's state (committed only now the upload is done).
     let rec = &st.saves[&save_key(7, "ppsspp")];
     assert_eq!(rec.last_hash.as_deref(), Some(PSP_HASH));
     assert_eq!(rec.server_save_id, Some(21));
     assert_eq!(rec.server_updated_at.as_deref(), Some(SERVER_TIME));
     assert_eq!(st.sigil.len(), 1);
 
-    // A later sync with nothing changed hands the server back its own hash and time.
     let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
     assert_eq!(rep.unchanged, 1);
     let third: Value = reqs(&server, "POST", "/api/sync/negotiate").await[2].body_json().unwrap();
@@ -701,7 +640,6 @@ async fn psp_play_session_uploads_exactly_the_unit_argosy_uploads() {
 async fn psp_save_made_by_argosy_is_restored_and_the_old_local_one_is_kept() {
     let t = tempfile::tempdir().unwrap();
     let r = rom_file(&t.path().join("roms"), "Crisis Core [ULUS10064].iso", "psp");
-    // The server's save, exactly as Argosy produced it.
     let argosy_unit = {
         let src = t.path().join("src");
         psp_memory_stick(&src);
@@ -710,7 +648,6 @@ async fn psp_save_made_by_argosy_is_restored_and_the_old_local_one_is_kept() {
     assert_eq!(argosy_unit.content_hash, PSP_HASH);
 
     let root = t.path().join("ppsspp/PSP");
-    // This machine already has an older save of its own and the game's installed data.
     write(&root, "SAVEDATA/ULUS10064DATA00/PARAM.SFO", &psp_save_sfo());
     write(&root, "SAVEDATA/ULUS10064DATA00/DATA.BIN", b"OLD-LOCAL");
     write(&root, "SAVEDATA/ULUS10064/DATA.BIN", b"installed");
@@ -734,10 +671,8 @@ async fn psp_save_made_by_argosy_is_restored_and_the_old_local_one_is_kept() {
     assert_eq!(std::fs::read(sd.join("ULUS10064DATA00/DATA.BIN")).unwrap(), vec![b'A'; 300]);
     assert_eq!(std::fs::read(sd.join("ULUS10064SETTINGS/OPT.BIN")).unwrap(), vec![b'B'; 120]);
     assert_eq!(std::fs::read(sd.join("ULUS10064/DATA.BIN")).unwrap(), b"installed", "game data is not a save");
-    // The save that was replaced is kept, in the form it would have been uploaded.
     assert!(walk(&bak).iter().any(|p| p.extension().is_some_and(|e| e == "zip")), "{:?}", walk(&bak));
 
-    // Baseline is the server's own hash, so the next sync sees nothing to do.
     let rec = &st.saves[&save_key(7, "ppsspp")];
     assert_eq!(rec.last_hash.as_deref(), Some(PSP_HASH));
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::ServerWins).sync_rom(&r, &env, None).await.unwrap();
@@ -746,7 +681,6 @@ async fn psp_save_made_by_argosy_is_restored_and_the_old_local_one_is_kept() {
     assert_eq!(second["saves"][0]["content_hash"], PSP_HASH);
 }
 
-/// A zip as older romm-desktop versions uploaded: a manifest, and paths relative to the data folder.
 fn legacy_bundle(files: &[(&str, &[u8])]) -> Vec<u8> {
     use std::io::Write;
     use zip::{write::SimpleFileOptions, ZipWriter};
@@ -768,7 +702,6 @@ async fn a_save_uploaded_by_an_older_romm_desktop_is_restored_then_replaced_with
     let r = rom_file(&t.path().join("roms"), "Crisis Core [ULUS10064].iso", "psp");
     let legacy = legacy_bundle(&[("SAVEDATA/ULUS10064DATA00/PARAM.SFO", &psp_save_sfo()), ("SAVEDATA/ULUS10064DATA00/DATA.BIN", &[b'L'; 40])]);
 
-    // What the converted save must hash to: the same two files, collected the Argosy way.
     let expected = {
         let src = t.path().join("exp");
         write(&src, "PSP/SAVEDATA/ULUS10064DATA00/PARAM.SFO", &psp_save_sfo());
@@ -793,9 +726,7 @@ async fn a_save_uploaded_by_an_older_romm_desktop_is_restored_then_replaced_with
     let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::ServerWins).sync_rom(&r, &env, None).await.unwrap();
     assert!(rep.is_clean(), "{rep:?}");
 
-    // Put back where the old version wrote it...
     assert_eq!(std::fs::read(root.join("SAVEDATA/ULUS10064DATA00/DATA.BIN")).unwrap(), vec![b'L'; 40]);
-    // ...and the server's copy was replaced by the same save in Argosy's form.
     let put = &reqs(&server, "PUT", "/api/saves/3").await[0];
     let body = body_text(put);
     assert!(body.contains("ULUS10064DATA00/DATA.BIN"), "{body}");
@@ -808,8 +739,6 @@ async fn a_save_uploaded_by_an_older_romm_desktop_is_restored_then_replaced_with
 
 #[tokio::test]
 async fn a_failed_upload_leaves_the_save_marked_changed() {
-    // Sigil's state must not advance until the save has reached RomM, or a failed upload would
-    // lose the marker and the change would never be sent.
     let t = tempfile::tempdir().unwrap();
     let r = rom_file(&t.path().join("roms"), "Crisis Core [ULUS10064].iso", "psp");
     let root = t.path().join("ppsspp/PSP");
@@ -834,7 +763,6 @@ async fn a_failed_upload_leaves_the_save_marked_changed() {
     assert!(st.sigil.is_empty(), "state must not advance past a failed upload");
     assert!(!st.saves.contains_key(&save_key(7, "ppsspp")));
 
-    // Next time the save is still new, and goes up.
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
     assert_eq!(rep.uploaded, [name]);
     assert_eq!(st.saves[&save_key(7, "ppsspp")].last_hash.as_deref(), Some(PSP_HASH));
@@ -843,8 +771,6 @@ async fn a_failed_upload_leaves_the_save_marked_changed() {
 
 #[tokio::test]
 async fn when_the_server_already_has_the_save_it_becomes_the_baseline() {
-    // First sync on a machine whose save is identical to the server's: nothing to transfer, but it
-    // must be remembered, or the next change would be measured from nothing.
     let t = tempfile::tempdir().unwrap();
     let r = rom_file(&t.path().join("roms"), "Crisis Core [ULUS10064].iso", "psp");
     let root = t.path().join("ppsspp/PSP");
@@ -875,7 +801,6 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
 #[cfg(unix)]
 #[tokio::test]
 async fn offline_play_still_runs_and_the_save_is_sent_by_the_next_sync() {
@@ -896,11 +821,9 @@ async fn offline_play_still_runs_and_the_save_is_sent_by_the_next_sync() {
     let cx = SyncCtx { client: &dead, device_id: DEVICE, backup_dir: &backups, policy: ConflictPolicy::KeepBoth, states: None };
     let out = romm_core::session::play(&cx, &mut st, &state_path, &r, &env, cmd, || {}).await.unwrap();
     assert!(out.pull_error.is_some() && out.push_error.is_some(), "{out:?}");
-    // Nothing reached the server, so nothing may be marked as synced.
     assert!(st.sigil.is_empty() && st.saves.is_empty());
     assert!(root.join("SAVEDATA/ULUS10064DATA00/DATA.BIN").exists(), "the game still ran");
 
-    // Back online: the save is still new, and goes up.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![op("upload", None, name)]).await;
     Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(201).set_body_json(stored_json(21, name, PSP_HASH))).mount(&server).await;
@@ -914,8 +837,6 @@ async fn offline_play_still_runs_and_the_save_is_sent_by_the_next_sync() {
 
 #[tokio::test]
 async fn a_psp_game_that_cannot_be_identified_says_so_and_still_records_the_session() {
-    // No id in the ROM (it's empty) or its name: there is no telling which SAVEDATA folders are
-    // this game's. That must be said plainly, not guessed at, and must not cost the playtime.
     let t = tempfile::tempdir().unwrap();
     let root = t.path().join("ppsspp/PSP");
     psp_memory_stick(&t.path().join("src"));
@@ -939,10 +860,6 @@ async fn a_psp_game_that_cannot_be_identified_says_so_and_still_records_the_sess
     let done: Value = reqs(&server, "POST", "/api/sync/sessions/42/complete").await[0].body_json().unwrap();
     assert_eq!(done["play_sessions"].as_array().map(Vec::len), Some(1), "playtime is still recorded");
 }
-
-// ============================================================================================
-// Other standalone emulators
-// ============================================================================================
 
 #[tokio::test]
 async fn gamecube_upload_carries_only_this_games_gci_files_under_the_dolphin_label() {
@@ -971,13 +888,6 @@ async fn gamecube_upload_carries_only_this_games_gci_files_under_the_dolphin_lab
     assert_eq!(query(up)["content_hash"], GC_HASH);
 }
 
-// ---- the app's own records never stand between a player and their game -------------------------------
-//
-// The sync records live in a file this app writes, and the save states of some emulators are attributed
-// by looking at a folder. A session that can't do either still runs, and still uploads what it earned
-// and the time it took; the player is told, because the next sync has more to check.
-
-// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_session_whose_records_cannot_be_written_still_runs_and_uploads() {
@@ -998,7 +908,6 @@ async fn a_session_whose_records_cannot_be_written_still_runs_and_uploads() {
     cmd.arg("-c").arg(r#"mkdir -p "$0" && cp -r "$1/PSP/." "$0/""#).arg(&root).arg(&src);
     let env = standalone_env("ppsspp", &root);
 
-    // The records can't be written: their folder is a file.
     let blocker = t.path().join("not-a-folder");
     std::fs::write(&blocker, b"x").unwrap();
     let state_path = blocker.join("state.json");
@@ -1015,11 +924,9 @@ async fn a_session_whose_records_cannot_be_written_still_runs_and_uploads() {
     assert_eq!(out.push.as_ref().map(|p| p.uploaded.clone()), Some(vec![name.to_string()]), "and what it earned went up: {out:?}");
     assert_eq!(reqs(&server, "POST", "/api/saves").await.len(), 1);
     assert!(out.pull_error.is_none() && out.push_error.is_none(), "{out:?}");
-    // One note about it, not one per attempt, and it reaches the player with the others.
     assert_eq!(out.local_notes.len(), 1, "{:?}", out.local_notes);
     assert!(out.local_notes[0].contains("sync records"), "{:?}", out.local_notes);
     assert_eq!(out.notes(), out.local_notes);
-    // What the session did is still held in memory for whoever saves it next.
     assert_eq!(st.saves[&save_key(7, "ppsspp")].last_hash.as_deref(), Some(PSP_HASH));
 }
 
@@ -1041,16 +948,10 @@ async fn emulator_that_fails_to_start_is_an_error() {
     assert!(err.to_string().to_lowercase().contains("launch") || err.to_string().to_lowercase().contains("start") || !err.to_string().is_empty());
 }
 
-// ============================================================================================
-// xemu: saves are folders inside a virtual hard disk, read out of it and uploaded (never restored)
-// ============================================================================================
-
 fn xbox_fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/xbox").join(name)
 }
 
-/// RomM's `content_hash` of one title's save, worked out from the fixture manifest alone (libfatx
-/// re-read the volume to write it), so it checks the bytes uploaded rather than repeating our code.
 fn xbox_expected_hash(id: &str) -> String {
     let m: Value = serde_json::from_slice(&std::fs::read(xbox_fixture("manifest.json")).unwrap()).unwrap();
     let mut lines: Vec<String> = m["e"]["titles"][id]["files"]
@@ -1070,8 +971,6 @@ struct Xemu {
     image: PathBuf,
 }
 
-/// An xemu data folder holding a copy of the reference disk image, and an Xbox game whose XBE
-/// carries `save_id` (as if it had been synced before, so no ISO is needed).
 fn xemu_setup(dir: &Path, save_id: &str) -> Xemu {
     let root = dir.join("xemu");
     std::fs::create_dir_all(&root).unwrap();
@@ -1107,7 +1006,6 @@ async fn xemu_uploads_the_games_udata_folder_from_the_disk_image() {
     assert!(rep.is_clean(), "{rep:?}");
     assert_eq!(rep.uploaded, ["Halo.zip"]);
 
-    // What was announced and what was sent: one save, labelled xemu, the zip libfatx says it is.
     let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[0].body_json().unwrap();
     assert_eq!(neg["saves"][0]["emulator"], "xemu");
     assert_eq!(neg["saves"][0]["slot"], "autosave");
@@ -1118,7 +1016,6 @@ async fn xemu_uploads_the_games_udata_folder_from_the_disk_image() {
     assert_eq!(query(up)["content_hash"], want);
     assert!(body_text(up).contains("4D530004/"), "the zip is rooted at the upper-case title id");
 
-    // Remembered, and the disk was only read.
     assert_eq!(x.st.saves[&save_key(7, "xemu")].last_hash.as_deref(), Some(want.as_str()));
     assert_eq!(std::fs::read(&x.image).unwrap(), before, "the disk image must not be touched");
 }
@@ -1143,7 +1040,6 @@ async fn xemu_save_that_has_not_changed_is_not_uploaded_again() {
     assert_eq!(reqs(&server, "POST", "/api/saves").await.len(), 1);
 }
 
-/// A save zip in Argosy's shape for `root`, as another device would have uploaded it.
 fn xbox_save_zip(root: &str, marker: u8) -> Vec<u8> {
     use std::io::Write as _;
     let o = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -1169,7 +1065,6 @@ async fn xemu_restores_a_server_save_into_the_disk_image_and_then_agrees_with_th
     let server = MockServer::start().await;
     let theirs = xbox_save_zip("55550001", 7);
     let want = unit::content_hash(&theirs);
-    // A title whose folder has no files: this machine has nothing, the server has a save.
     mock_negotiate_once(&server, vec![op("download", Some(99), "Halo.zip")]).await;
     mock_negotiate(&server, vec![op("no_op", Some(99), "Halo.zip")]).await;
     mock_save_content(&server, 99, theirs.clone()).await;
@@ -1192,7 +1087,6 @@ async fn xemu_restores_a_server_save_into_the_disk_image_and_then_agrees_with_th
         common::qemu::check(&x.image).unwrap();
     }
 
-    // Next sync: what is on the disk is what the server has, so nothing moves in either direction.
     let rep = syncer(&c, &mut x.st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&x.rom, &x.env, None).await.unwrap();
     assert!(rep.is_clean() && rep.uploaded.is_empty() && rep.downloaded.is_empty() && rep.unchanged == 1, "{rep:?}");
     let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[1].body_json().unwrap();
@@ -1233,7 +1127,6 @@ async fn xemu_conflict_policies_each_do_what_they_say() {
                 assert!(rep.is_clean() && rep.downloaded == ["Halo.zip"] && rep.archived.len() == 1, "{rep:?}");
                 assert_eq!(unit::content_hash(&on_disk), unit::content_hash(&theirs));
                 assert_eq!(uploads, 1, "the local save went to the server as an archive first");
-                // ...and a copy of it stays on this machine, in the form that would have been uploaded.
                 let kept = std::fs::read(walk(&bak).into_iter().find(|p| p.ends_with("Halo.zip")).expect("a backup of the replaced save")).unwrap();
                 assert_eq!(unit::content_hash(&kept), unit::content_hash(&mine));
             }
@@ -1264,7 +1157,6 @@ async fn xemu_checks_the_disk_can_be_written_before_it_downloads_or_archives_any
         let c = client(&server);
         let rep = syncer(&c, &mut x.st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&x.rom, &x.env, None).await.unwrap();
 
-        // However many ways it is reported, each says what to do, and nothing moved.
         assert!(!rep.failed.is_empty() && rep.failed.iter().all(|f| f.contains("Close xemu")), "{op_kind}: {rep:?}");
         assert!(rep.failed.iter().all(|f| !f.contains("image it ")), "{op_kind}: {rep:?}");
         assert!(rep.downloaded.is_empty() && rep.archived.is_empty() && rep.uploaded.is_empty(), "{op_kind}: {rep:?}");
@@ -1344,7 +1236,6 @@ async fn xemu_follows_the_disk_image_path_in_xemu_toml() {
 
     let t = tempfile::tempdir().unwrap();
     let mut x = xemu_setup(t.path(), "4D530004");
-    // The image lives elsewhere, as xemu's own settings say; the default name no longer exists.
     let moved = t.path().join("disks/hdd.qcow2");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
     std::fs::rename(&x.image, &moved).unwrap();
@@ -1360,7 +1251,6 @@ async fn xemu_without_a_readable_disk_syncs_nothing_and_says_why() {
     let t = tempfile::tempdir().unwrap();
     let c_and = |server: &MockServer| client(server);
 
-    // 1. No disk image where xemu says it is.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
     mock_complete(&server).await;
@@ -1373,8 +1263,6 @@ async fn xemu_without_a_readable_disk_syncs_nothing_and_says_why() {
     let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[0].body_json().unwrap();
     assert_eq!((neg["saves"].clone(), neg["rom_ids"].clone()), (json!([]), json!([])), "an unreadable save must not look like \"no save\"");
 
-    // 2. A disk xemu has open (QEMU's dirty flag, bit 0 of the incompatible features): half-written
-    //    data must not be uploaded over a good save.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
     mock_complete(&server).await;
@@ -1388,7 +1276,6 @@ async fn xemu_without_a_readable_disk_syncs_nothing_and_says_why() {
     assert!(rep.failed[0].contains("in use") && rep.failed[0].contains("Close xemu"), "{rep:?}");
     assert!(reqs(&server, "POST", "/api/saves").await.is_empty());
 
-    // 3. A ROM whose title id could not be read.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
     mock_complete(&server).await;
@@ -1399,8 +1286,6 @@ async fn xemu_without_a_readable_disk_syncs_nothing_and_says_why() {
     assert!(rep.failed[0].contains("title id") && rep.failed[0].contains("XISO"), "{rep:?}");
 }
 
-/// The smallest XISO Sigil accepts: a volume descriptor at the trimmed-image position, a root
-/// directory holding only `default.xbe`, and an XBE whose certificate carries `title_id`.
 fn minimal_xiso(title_id: u32) -> Vec<u8> {
     const SECTOR: usize = 2048;
     let (root_sector, xbe_sector) = (33usize, 34usize);
@@ -1412,7 +1297,6 @@ fn minimal_xiso(title_id: u32) -> Vec<u8> {
     img[vd + 0x18..vd + 0x1C].copy_from_slice(&(SECTOR as u32).to_le_bytes());
     img[vd + 0x7EC..vd + 0x7EC + 20].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
 
-    // One directory node: no left/right child, the file's sector and size, attribute 0x20, name.
     let dir = root_sector * SECTOR;
     img[dir + 4..dir + 8].copy_from_slice(&(xbe_sector as u32).to_le_bytes());
     img[dir + 8..dir + 12].copy_from_slice(&0x400u32.to_le_bytes());
@@ -1420,7 +1304,6 @@ fn minimal_xiso(title_id: u32) -> Vec<u8> {
     img[dir + 13] = "default.xbe".len() as u8;
     img[dir + 14..dir + 14 + 11].copy_from_slice(b"default.xbe");
 
-    // XBE: image base 0x10000, certificate at virtual address 0x10200 (file offset 0x200).
     let xbe = xbe_sector * SECTOR;
     img[xbe..xbe + 4].copy_from_slice(b"XBEH");
     img[xbe + 0x104..xbe + 0x108].copy_from_slice(&0x10000u32.to_le_bytes());
@@ -1439,7 +1322,6 @@ async fn xemu_finds_the_title_id_by_reading_the_xbe_inside_the_xiso() {
     mock_complete(&server).await;
 
     let t = tempfile::tempdir().unwrap();
-    // No cached identity: Sigil has to read it from the disc image itself (0x4D530004 is "MS-004").
     let mut x = xemu_setup(t.path(), "");
     x.st = State::default();
     x.rom = rom_disc(&t.path().join("roms"), "Halo.iso", "xbox", &minimal_xiso(0x4D53_0004));
@@ -1464,7 +1346,6 @@ async fn xemu_open_in_a_running_qemu_is_neither_read_nor_written_until_it_is_clo
     }
     let qemu = common::QemuHolder::start(&x.image).expect("qemu-io is installed, so it starts");
 
-    // The server has a different save, so this sync would both read the disk and want to restore.
     let server = MockServer::start().await;
     let theirs = xbox_save_zip("4D530004", 5);
     mock_negotiate(&server, vec![op("conflict", Some(5), "Halo.zip")]).await;
@@ -1479,7 +1360,6 @@ async fn xemu_open_in_a_running_qemu_is_neither_read_nor_written_until_it_is_clo
     assert!(reqs(&server, "POST", "/api/saves").await.is_empty() && reqs(&server, "GET", "/api/saves/5/content").await.is_empty());
     assert_eq!(std::fs::read(&x.image).unwrap(), original, "QEMU's image was not touched");
 
-    // xemu closed: the very same sync now goes through and puts the server's save on the disk.
     qemu.stop(&x.image);
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![op("conflict", Some(5), "Halo.zip")]).await;
@@ -1492,9 +1372,6 @@ async fn xemu_open_in_a_running_qemu_is_neither_read_nor_written_until_it_is_clo
     assert_eq!(unit::content_hash(&xemu_export(&x.image, "4D530004").unwrap()), unit::content_hash(&theirs));
 }
 
-// ---- how old a save is: the save's own age, never the disk image's ----------------------------
-
-/// A save zip for `root` whose files carry the time `(y, m, d)` at noon, as the console stamps them.
 fn xbox_save_zip_at(root: &str, marker: u8, (y, m, d): (u16, u8, u8)) -> Vec<u8> {
     use std::io::Write as _;
     let o = zip::write::SimpleFileOptions::default()
@@ -1508,7 +1385,6 @@ fn xbox_save_zip_at(root: &str, marker: u8, (y, m, d): (u16, u8, u8)) -> Vec<u8>
     z.finish().unwrap().into_inner()
 }
 
-/// Noon local time on that date, as RomM would be told it (UTC), whatever zone this runs in.
 fn noon_iso((y, m, d): (i32, u32, u32)) -> String {
     use chrono::TimeZone;
     let naive = chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(12, 0, 0).unwrap();
@@ -1517,9 +1393,6 @@ fn noon_iso((y, m, d): (i32, u32, u32)) -> String {
 
 #[tokio::test]
 async fn an_old_save_in_a_freshly_made_disk_image_is_not_reported_as_new() {
-    // The scenario: this machine last exchanged a NEWER save with the server (record below). xemu is
-    // now pointed at a different copy of the disk, one made today, that holds an OLDER save. The
-    // copy's own file time is "now"; the save's is March 2020.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
     mock_complete(&server).await;
@@ -1527,7 +1400,6 @@ async fn an_old_save_in_a_freshly_made_disk_image_is_not_reported_as_new() {
     let t = tempfile::tempdir().unwrap();
     let mut x = xemu_setup(t.path(), "4D530004");
     romm_core::xbox::import_save(&x.image, "4D530004", &xbox_save_zip_at("4D530004", 1, (2020, 3, 4))).unwrap();
-    // Make sure the image really looks brand new, however fast this ran.
     std::fs::OpenOptions::new().write(true).open(&x.image).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
     x.st.saves.insert(
         save_key(7, "xemu"),
@@ -1546,8 +1418,6 @@ async fn an_old_save_in_a_freshly_made_disk_image_is_not_reported_as_new() {
 
 #[tokio::test]
 async fn a_save_keeps_its_age_when_it_is_restored_and_reported_again() {
-    // Device 1 holds a March 2020 save. It is restored onto another disk; that disk must then report
-    // March 2020 too, not the day of the restore.
     let t = tempfile::tempdir().unwrap();
     let theirs = xbox_save_zip_at("55550001", 9, (2020, 3, 4));
     let server = MockServer::start().await;
@@ -1564,11 +1434,6 @@ async fn a_save_keeps_its_age_when_it_is_restored_and_reported_again() {
     assert_eq!(got, noon_iso((2020, 3, 4)), "restored files keep the time the save has, to the second the console can store");
 }
 
-// ============================================================================================
-// A slot emptied on the server: the one place a sync takes something of the user's away
-// ============================================================================================
-
-/// A RetroArch game whose save is on disk and which the sync record says the server once held.
 fn tracked_raw_save(root: &Path, content: &[u8]) -> (EmuEnv, State) {
     let env = retroarch_env(&root.join("ra"), "snes9x");
     std::fs::create_dir_all(root.join("ra/saves")).unwrap();
@@ -1598,7 +1463,6 @@ async fn a_slot_emptied_on_the_server_backs_up_a_raw_save_and_then_removes_it() 
     assert_eq!((done["operations_completed"].as_i64(), done["operations_failed"].as_i64()), (Some(1), Some(0)));
 }
 
-/// The backups exist so that nothing is ever lost for good; a second one must not destroy the first.
 #[tokio::test]
 async fn a_second_emptied_slot_does_not_overwrite_the_backup_of_the_first() {
     let server = MockServer::start().await;
@@ -1611,7 +1475,6 @@ async fn a_second_emptied_slot_does_not_overwrite_the_backup_of_the_first() {
     syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
     assert!(!t.path().join("ra/saves/Zelda.srm").exists());
 
-    // The player carries on and the slot is emptied again. (Backups are named by the second.)
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let (env, mut st) = tracked_raw_save(t.path(), b"SECOND-PROGRESS");
     syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
@@ -1627,7 +1490,6 @@ async fn a_slot_emptied_on_the_server_untracks_a_unit_but_never_touches_the_emul
     let root = t.path().join("ppsspp/PSP");
     let r = rom_disc(&t.path().join("roms"), "Crisis Core.iso", "psp", &psp_disc("ULUS-10064"));
     let env = standalone_env("ppsspp", &root);
-    // What Sigil last saw of this save: the key it is filed under is the planner's own.
     let id = unit::identify(&r.launch_path, "psp");
     let key = match route::plan(&env, &r, &id).expect("a PSP game has a plan").kind {
         route::Kind::Unit(route) => route.state_key(),
@@ -1652,12 +1514,6 @@ async fn a_slot_emptied_on_the_server_untracks_a_unit_but_never_touches_the_emul
     assert!(rep.is_clean() && rep.uploaded.is_empty() && rep.downloaded.is_empty(), "{rep:?}");
 }
 
-// ---------------------------------------------------------------------------------------------
-// Hardcore: Argosy's marker travels with the save (see `hardcore`)
-// ---------------------------------------------------------------------------------------------
-
-/// What Argosy appends to a hardcore save: `{"h":true,"v":1}`, its length (16) as a little-endian
-/// u32, then `ARGOSY\x01\x00`.
 const MARKER: &[u8] = b"{\"h\":true,\"v\":1}\x10\x00\x00\x00ARGOSY\x01\x00";
 
 fn marked(bytes: &[u8]) -> Vec<u8> {
@@ -1668,7 +1524,6 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// RetroArch with achievements on and hardcore mode set as given.
 fn retroarch_hardcore_env(root: &Path, hardcore: bool) -> EmuEnv {
     std::fs::create_dir_all(root.join("saves")).unwrap();
     std::fs::write(root.join("retroarch.cfg"), format!("cheevos_enable = \"true\"\ncheevos_hardcore_mode_enable = \"{hardcore}\"\n")).unwrap();
@@ -1698,7 +1553,6 @@ async fn a_hardcore_session_uploads_a_plain_save_file_with_argosys_marker() {
     let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, Some(play_session())).await.unwrap();
     assert_eq!(rep.uploaded, ["Zelda.srm"]);
 
-    // RomM hashes a plain file whole, marker included; the negotiation says what will be uploaded.
     let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[0].body_json().unwrap();
     assert_eq!(neg["saves"][0]["content_hash"], md5.as_str());
     assert_eq!(neg["saves"][0]["file_size_bytes"], 5 + MARKER.len());
@@ -1706,7 +1560,6 @@ async fn a_hardcore_session_uploads_a_plain_save_file_with_argosys_marker() {
     assert_eq!(query(up)["content_hash"], md5);
     assert!(contains(&up.body, &sent), "the file went up with the marker after it");
 
-    // The emulator's own file is never touched, and the record says what was sent.
     assert_eq!(std::fs::read(ra.join("saves/Zelda.srm")).unwrap(), b"LOCAL");
     let rec = &st.saves[&save_key(7, "snes9x")];
     assert!(rec.hardcore && !rec.pending_hardcore);
@@ -1756,14 +1609,11 @@ async fn a_hardcore_save_from_argosy_is_written_without_its_marker_and_is_not_se
     let bak = t.path().join("bak");
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::ServerWins).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
     assert_eq!(rep.downloaded, ["Zelda.srm"]);
-    // The save file is the save, not Argosy's bookkeeping.
     assert_eq!(std::fs::read(ra.join("saves/Zelda.srm")).unwrap(), b"THEIRS");
     let rec = &st.saves[&save_key(7, "snes9x")];
     assert!(rec.hardcore);
     assert_eq!(rec.last_hash.as_deref(), Some(server_hash.as_str()));
 
-    // The file on disk hashes differently from what RomM holds (no marker), yet nothing has changed:
-    // no upload, and the server's own hash goes back to it.
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::ServerWins).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
     assert_eq!(rep.unchanged, 1, "{rep:?}");
     let second: Value = reqs(&server, "POST", "/api/sync/negotiate").await[1].body_json().unwrap();
@@ -1771,7 +1621,6 @@ async fn a_hardcore_save_from_argosy_is_written_without_its_marker_and_is_not_se
     assert!(reqs(&server, "POST", "/api/saves").await.is_empty());
 }
 
-/// A game whose last exchange was a hardcore save from Argosy, now edited on this machine.
 fn edited_hardcore_save(t: &Path, hardcore_session: bool) -> (EmuEnv, State) {
     let ra = t.join("ra");
     let env = retroarch_hardcore_env(&ra, hardcore_session);
@@ -1802,7 +1651,6 @@ async fn a_hardcore_save_edited_in_a_hardcore_session_goes_back_marked() {
 
 #[tokio::test]
 async fn a_hardcore_save_edited_in_a_casual_session_goes_back_as_the_casual_save_it_now_is() {
-    // The marker says "made in hardcore": it is not carried over onto progress made without it.
     let t = tempfile::tempdir().unwrap();
     let (env, mut st) = edited_hardcore_save(t.path(), false);
     let server = MockServer::start().await;
@@ -1840,7 +1688,6 @@ async fn a_hardcore_session_whose_upload_failed_is_still_marked_when_the_next_sy
     let rec = &st.saves[&save_key(7, "snes9x")];
     assert!(rec.pending_hardcore && rec.last_hash.is_none(), "nothing is synced, but how the save was made is remembered");
 
-    // Later, outside any session (and with hardcore switched off meanwhile): still sent as hardcore.
     retroarch_hardcore_env(&ra, false);
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
     assert_eq!(rep.uploaded, ["Zelda.srm"]);
@@ -1852,7 +1699,6 @@ async fn a_hardcore_session_whose_upload_failed_is_still_marked_when_the_next_sy
 
 #[tokio::test]
 async fn a_save_changed_outside_any_session_is_never_passed_off_as_hardcore() {
-    // Hardcore switched on, but nothing played: a copied-in save has no hardcore session behind it.
     let t = tempfile::tempdir().unwrap();
     let ra = t.path().join("ra");
     let env = retroarch_hardcore_env(&ra, true);
@@ -1879,7 +1725,6 @@ async fn psp_save_from_a_hardcore_session_on_argosy_is_restored_and_agrees_with_
         psp_memory_stick(&src);
         unit::collect(&psp_route(&src.join("PSP")), &unit::identify(&r.launch_path, "psp"), "x.iso", None).unwrap().unwrap()
     };
-    // The same zip with Argosy's marker after it: RomM hashes a zip by its entries, so not the hash.
     let theirs = marked(&argosy_unit.data);
     assert_eq!(unit::content_hash(&theirs), PSP_HASH);
 
@@ -1908,7 +1753,6 @@ async fn psp_save_from_a_hardcore_session_on_argosy_is_restored_and_agrees_with_
     assert!(reqs(&server, "POST", "/api/saves").await.is_empty());
 }
 
-// The emulator is simulated with `sh -c`, which a Windows machine doesn't have; there is nothing to run.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_psp_hardcore_session_uploads_the_unit_with_argosys_marker_and_the_same_hash() {
@@ -1966,11 +1810,6 @@ async fn xemu_restores_a_marked_server_save_without_choking_on_the_marker() {
     assert!(rep.is_clean() && rep.uploaded.is_empty() && rep.unchanged == 1, "{rep:?}");
 }
 
-// ---------------------------------------------------------------------------------------------
-// RomM 5.5: channels and snapshots (see `snapshot_sync`)
-// ---------------------------------------------------------------------------------------------
-
-/// A RomM with snapshot sync: its heartbeat has a `SAVE_SYNC` section, which no older server has.
 async fn snapshot_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -1984,7 +1823,6 @@ async fn snapshot_server() -> MockServer {
     server
 }
 
-/// The ROM as `GET /api/roms/7` lists it: one game file, id 70.
 async fn mock_rom_7(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/roms/7"))
@@ -1996,7 +1834,6 @@ async fn mock_rom_7(server: &MockServer) {
         .await;
 }
 
-/// A snapshot as the server answers: its save is the file `Zelda.srm`, content `hash`.
 fn snap_json(id: i64, hash: &str, hardcore: bool) -> Value {
     json!({
         "id": id, "digest": format!("digest-{id}"), "channel_id": "chan-1", "is_hardcore": hardcore, "created_at": SERVER_TIME,
@@ -2022,7 +1859,6 @@ async fn mock_push_ok(server: &MockServer, snap: Value) {
     Mock::given(method("POST")).and(path("/api/snapshots")).respond_with(ResponseTemplate::new(201).set_body_json(snap)).mount(server).await;
 }
 
-/// The next push is answered with `status` and `body`; later ones fall through to what is mounted after.
 async fn mock_push_once(server: &MockServer, status: u16, body: Value) {
     Mock::given(method("POST")).and(path("/api/snapshots")).respond_with(ResponseTemplate::new(status).set_body_json(body)).up_to_n_times(1).mount(server).await;
 }
@@ -2031,7 +1867,6 @@ async fn mock_play_sessions(server: &MockServer) {
     Mock::given(method("POST")).and(path("/api/play-sessions")).respond_with(ResponseTemplate::new(201).set_body_json(json!({}))).mount(server).await;
 }
 
-/// The `manifest` part of a push.
 fn manifest_of(req: &Request) -> Value {
     let body = String::from_utf8_lossy(&req.body);
     let at = body.find("name=\"manifest\"").expect("a manifest part");
@@ -2044,7 +1879,6 @@ fn has_save_part(req: &Request) -> bool {
     String::from_utf8_lossy(&req.body).contains("name=\"save\"")
 }
 
-/// A device that holds `snapshot_id` of the game's channel, whose save has content `hash`.
 fn holding(st: &mut State, snapshot_id: i64, hash: &str) {
     st.channels.insert(
         channel_key(7),
@@ -2060,7 +1894,6 @@ fn holding(st: &mut State, snapshot_id: i64, hash: &str) {
     );
 }
 
-/// A RetroArch/snes9x game whose save file holds `bytes`.
 fn snes_game(t: &Path, bytes: &[u8]) -> (EmuEnv, PathBuf) {
     let ra = t.join("ra");
     std::fs::create_dir_all(ra.join("saves")).unwrap();
@@ -2072,8 +1905,6 @@ async fn run_snapshot_sync(server: &MockServer, st: &mut State, env: &EmuEnv, po
     let c = client(server);
     syncer(&c, st, bak, policy).sync_rom(&rom("Zelda", "snes"), env, play).await.unwrap()
 }
-
-// -- which engine a server gets -----------------------------------------------------------------
 
 #[tokio::test]
 async fn a_server_without_snapshots_is_synced_the_old_way() {
@@ -2094,7 +1925,6 @@ async fn a_server_without_snapshots_is_synced_the_old_way() {
 
 #[tokio::test]
 async fn a_server_whose_heartbeat_is_not_a_romm_one_is_taken_for_an_older_one() {
-    // It answered, with something no RomM heartbeat is: the older flow, which every RomM still has.
     for answer in [ResponseTemplate::new(404), ResponseTemplate::new(403), ResponseTemplate::new(200).set_body_string("not json")] {
         let server = MockServer::start().await;
         Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(answer).mount(&server).await;
@@ -2111,8 +1941,6 @@ async fn a_server_whose_heartbeat_is_not_a_romm_one_is_taken_for_an_older_one() 
 
 #[tokio::test]
 async fn a_server_that_cant_be_asked_what_it_can_do_is_not_sent_saves_either_way() {
-    // No answer says nothing about the server, so neither engine may guess: a 5.5 server taken for an older
-    // one would get its saves the older way, around the channel that holds them.
     for answer in [ResponseTemplate::new(500), ResponseTemplate::new(503), ResponseTemplate::new(429)] {
         let server = MockServer::start().await;
         Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(answer).mount(&server).await;
@@ -2136,8 +1964,6 @@ async fn a_server_that_cant_be_asked_what_it_can_do_is_not_sent_saves_either_way
 
 #[tokio::test]
 async fn a_hardcore_session_is_still_remembered_when_the_server_cant_be_asked() {
-    // The session ends with the server out of reach and nothing known of it. What decides how the save is
-    // sent later is remembered all the same, for whichever engine syncs next.
     let down = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(503)).mount(&down).await;
     let t = tempfile::tempdir().unwrap();
@@ -2150,7 +1976,6 @@ async fn a_hardcore_session_is_still_remembered_when_the_server_cant_be_asked() 
     assert!(res.is_err());
     assert!(st.saves[&save_key(7, "snes9x")].pending_hardcore, "remembered although nothing could be sent");
 
-    // The server is back, and a 5.5: the save goes up as the hardcore one it is, by a sync outside any session.
     retroarch_hardcore_env(&ra, false);
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
@@ -2177,9 +2002,6 @@ async fn the_servers_ability_is_asked_once_not_per_game() {
     assert_eq!(reqs(&server, "GET", "/api/heartbeat").await.len(), 1);
 }
 
-// -- the names RomM sees in a neutral unit that is pushed ---------------------------------------
-
-/// The `save` part of a push: the file name it is uploaded under, and its bytes.
 fn save_part(req: &Request) -> (String, Vec<u8>) {
     let b = &req.body;
     let find = |from: usize, pat: &[u8]| from + b[from..].windows(pat.len()).position(|w| w == pat).expect("pattern in the body");
@@ -2193,7 +2015,6 @@ fn save_part(req: &Request) -> (String, Vec<u8>) {
     (name, b[start..end].to_vec())
 }
 
-/// What RomM's `check_neutral_unit` is given of a pushed unit: a zip's entries, or the upload's file name.
 fn what_romm_checks(name: &str, bytes: &[u8]) -> Vec<String> {
     if bytes.starts_with(b"PK") {
         zip_entries(bytes)
@@ -2202,7 +2023,6 @@ fn what_romm_checks(name: &str, bytes: &[u8]) -> Vec<String> {
     }
 }
 
-/// `GET /api/roms/7` for a game on `platform`, whose one file is `file`.
 async fn mock_rom_7_on(server: &MockServer, platform: &str, file: &str) {
     Mock::given(method("GET"))
         .and(path("/api/roms/7"))
@@ -2274,10 +2094,6 @@ async fn a_dreamcast_vmu_save_is_pushed_under_its_member_name() {
     assert_eq!(bytes.len(), 128 * 1024);
 }
 
-// -- a save in a layout this app can't write -------------------------------------------------
-
-/// The channel's current is a neutral (Sigil-layout) save of a single file, as Argosy may push for a platform whose
-/// core this app still treats as a plain `.srm`. Its bytes are not the core's, though they look like it.
 fn neutral_snap(id: i64, hash: &str) -> Value {
     let mut s = snap_json(id, hash, false);
     s["save"]["format"] = json!("neutral");
@@ -2302,7 +2118,6 @@ async fn a_neutral_save_is_never_written_as_a_plain_save_file() {
     assert!(rep.failed.iter().any(|f| f.contains("neutral layout")), "{rep:?}");
     assert!(rep.downloaded.is_empty());
     assert!(!ra.join("saves/Zelda.srm").exists(), "nothing was put where the core looks for its save");
-    // Reading it with `hold` would have told the server this device has the save.
     assert!(reqs(&server, "GET", "/api/snapshots/6").await.is_empty(), "the snapshot was not even read");
     assert!(reqs(&server, "GET", "/api/saves/56/content").await.is_empty(), "nor downloaded");
     assert!(st.channels.is_empty(), "and this device does not claim to hold it");
@@ -2323,7 +2138,6 @@ async fn a_neutral_save_does_not_replace_the_good_save_a_conflict_policy_would_o
     let env = retroarch_env(&ra, "snes9x");
     let mut st = State::default();
 
-    // Both sides have a save the other lacks; ServerWins is the policy that overwrites the local one.
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::ServerWins, None, &t.path().join("bak")).await;
     assert!(rep.failed.iter().any(|f| f.contains("neutral layout")), "{rep:?}");
     assert_eq!(std::fs::read(ra.join("saves/Zelda.srm")).unwrap(), b"MINE", "the save the core can read is untouched");
@@ -2333,7 +2147,6 @@ async fn a_neutral_save_does_not_replace_the_good_save_a_conflict_policy_would_o
 
 #[tokio::test]
 async fn a_native_save_still_comes_down_as_before() {
-    // The control for the two above: the same game, the same single file, in the format this app writes.
     let theirs = saves::md5_bytes(b"THEIRS");
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
@@ -2350,8 +2163,6 @@ async fn a_native_save_still_comes_down_as_before() {
     assert!(rep.is_clean() && rep.downloaded == ["Zelda.srm"], "{rep:?}");
     assert_eq!(std::fs::read(ra.join("saves/Zelda.srm")).unwrap(), b"THEIRS");
 }
-
-// -- the first push ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_new_game_creates_its_channel_with_the_first_push() {
@@ -2384,7 +2195,6 @@ async fn a_new_game_creates_its_channel_with_the_first_push() {
     assert!(has_save_part(&pushes[0]) && contains(&pushes[0].body, b"LOCAL"));
     assert!(!contains(&pushes[0].body, b"ARGOSY"), "the trailer is a pre-5.5 mechanism");
 
-    // No negotiate, no sync session: this server doesn't use them for saves.
     assert!(reqs(&server, "POST", "/api/sync/negotiate").await.is_empty());
     let held = &st.channels[&channel_key(7)];
     assert_eq!((held.held_snapshot_id, held.held_content_hash.as_deref()), (Some(5), Some(md5.as_str())));
@@ -2414,8 +2224,6 @@ async fn a_channel_the_server_already_has_is_pushed_into_by_its_id_and_not_named
     assert_eq!(st.channels[&channel_key(7)].held_snapshot_id, Some(6));
 }
 
-// -- pulling ---------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn a_newer_current_is_downloaded_and_the_save_it_replaces_is_kept() {
     let server = snapshot_server().await;
@@ -2438,7 +2246,6 @@ async fn a_newer_current_is_downloaded_and_the_save_it_replaces_is_kept() {
     assert_eq!(st.channels[&channel_key(7)].held_snapshot_id, Some(6));
     assert!(std::fs::read_dir(t.path().join("bak")).unwrap().count() > 0, "what was replaced is backed up");
 
-    // Quiet afterwards.
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::KeepBoth, None, &t.path().join("bak")).await;
     assert_eq!(rep.unchanged, 1, "{rep:?}");
     assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty());
@@ -2484,8 +2291,6 @@ async fn a_save_already_equal_to_the_current_is_adopted_without_a_transfer() {
 
 #[tokio::test]
 async fn a_save_that_already_is_the_current_is_no_conflict_even_if_the_device_held_an_older_snapshot() {
-    // Held 5 (`OLD`), the channel is at 6, and the save on disk already is 6's. Asking what to do
-    // about a "conflict" between two identical saves is the bug: under `Ask` it would be left pending.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let same = saves::md5_bytes(b"SAME");
@@ -2505,9 +2310,6 @@ async fn a_save_that_already_is_the_current_is_no_conflict_even_if_the_device_he
     assert_eq!(query(&reqs(&server, "GET", "/api/snapshots/6").await[0])["hold"], "true");
 }
 
-// -- both sides changed: the four policies ----------------------------------------------------
-
-/// This device holds snapshot 5 (`OLD`) and changed the save to `MINE`; the channel's current is 6 (`THEIRS`).
 async fn diverged(policy: ConflictPolicy) -> (MockServer, State, EmuEnv, PathBuf, tempfile::TempDir, romm_core::report::TransferReport) {
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
@@ -2520,7 +2322,6 @@ async fn diverged(policy: ConflictPolicy) -> (MockServer, State, EmuEnv, PathBuf
     let mut st = State::default();
     holding(&mut st, 5, &saves::md5_bytes(b"OLD"));
     match policy {
-        // KeepBoth: the push that doesn't build on the current is kept as a branch, with a 409.
         ConflictPolicy::KeepBoth => mock_push_once(&server, 409, json!({"current": snap_json(6, &theirs, false), "branch": snap_json(7, &saves::md5_bytes(b"MINE"), false), "reason": "moved"})).await,
         ConflictPolicy::DeviceWins => mock_push_ok(&server, snap_json(7, &saves::md5_bytes(b"MINE"), false)).await,
         _ => {}
@@ -2558,7 +2359,6 @@ async fn keeping_both_pushes_the_local_save_as_a_branch_and_then_takes_the_curre
     let pushes = reqs(&server, "POST", "/api/snapshots").await;
     assert_eq!(pushes.len(), 1);
     let m = manifest_of(&pushes[0]);
-    // Built on what this device held (5), not on the current (6): that is what makes it a branch.
     assert_eq!((m["expected_current_id"].as_i64(), m["parent_snapshot_id"].as_i64()), (Some(5), Some(5)));
     assert_eq!(rep.archived.len(), 1, "the kept copy is reported: {rep:?}");
     assert_eq!(rep.downloaded, ["Zelda.srm"]);
@@ -2589,12 +2389,6 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-// -- a device that has so far synced the older way ----------------------------------------------
-//
-// Such an install has no channel record for the game, only what the older engine last exchanged
-// (`OLD` here). Without that, its first snapshot sync called every difference a conflict.
-
-/// An install that has only ever synced Zelda the older way: it last exchanged `OLD`.
 fn synced_the_old_way(st: &mut State) {
     st.save_record(7, "snes9x").mark_synced(&saves::md5_bytes(b"OLD"), Some(55), Some(SERVER_TIME.to_string()));
 }
@@ -2604,7 +2398,6 @@ async fn an_upgraded_device_pushes_what_it_changed_when_the_channel_is_as_it_lef
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let (old, mine) = (saves::md5_bytes(b"OLD"), saves::md5_bytes(b"MINE"));
-    // The channel's current is the very save this device last synced: the server carried it over.
     mock_channels(&server, vec![channel_json(Some(snap_json(5, &old, false)), false)]).await;
     mock_push_ok(&server, snap_json(6, &mine, false)).await;
     let t = tempfile::tempdir().unwrap();
@@ -2612,7 +2405,6 @@ async fn an_upgraded_device_pushes_what_it_changed_when_the_channel_is_as_it_lef
     let mut st = State::default();
     synced_the_old_way(&mut st);
 
-    // `Ask`, the strictest policy: nothing here is a conflict, so it never comes into play.
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
     assert!(rep.is_clean() && rep.conflicts.is_empty(), "{rep:?}");
     assert_eq!(rep.uploaded, ["Zelda.srm"]);
@@ -2668,8 +2460,6 @@ async fn an_upgraded_device_that_changed_a_save_the_channel_also_moved_has_a_rea
 
 #[tokio::test]
 async fn the_stand_in_for_a_snapshot_it_cant_name_never_reaches_the_server() {
-    // Keeping both pushes the local save as a branch off what the device held. An upgraded device
-    // can't name that snapshot, so the push names none; sending the stand-in would draw a 404.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let (theirs, mine) = (saves::md5_bytes(b"THEIRS"), saves::md5_bytes(b"MINE"));
@@ -2715,8 +2505,6 @@ async fn an_upgraded_device_whose_save_already_is_the_current_adopts_it() {
 
 #[tokio::test]
 async fn a_device_with_no_history_at_all_is_still_a_device_that_holds_nothing() {
-    // The seed is only for an install that synced the game before: with nothing recorded, a save that
-    // differs from the channel's current is a conflict, as it was.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let theirs = saves::md5_bytes(b"THEIRS");
@@ -2733,8 +2521,6 @@ async fn a_device_with_no_history_at_all_is_still_a_device_that_holds_nothing() 
 
 #[tokio::test]
 async fn a_channel_record_always_outranks_what_the_older_engine_kept() {
-    // Once a device has a channel record, the older record is history. Here it would wrongly say the
-    // channel is as this device left it (`THEIRS`), which would push over a snapshot it never held.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let theirs = saves::md5_bytes(b"THEIRS");
@@ -2752,13 +2538,6 @@ async fn a_channel_record_always_outranks_what_the_older_engine_kept() {
     assert_eq!(st.channels[&channel_key(7)].held_snapshot_id, Some(5));
 }
 
-// -- hardcore, across the two engines and the two ways RomM can know it ---------------------------
-//
-// Before snapshot sync a hardcore save is one with Argosy's marker after it (a plain file hashes with
-// it, RomM never reads it). With snapshots it is a flag of the snapshot. Each engine remembers its
-// own way, so a save has to stay hardcore on the way from one to the other and back.
-
-/// An install that synced Zelda the older way, whose last exchange was a hardcore save.
 fn last_exchange_was_hardcore(st: &mut State) {
     synced_the_old_way(st);
     st.save_record(7, "snes9x").hardcore = true;
@@ -2788,7 +2567,6 @@ async fn an_upgraded_device_pushes_hardcore_progress_it_had_not_yet_sent_as_hard
 
 #[tokio::test]
 async fn a_casual_change_is_still_not_passed_off_as_hardcore_by_the_hardcore_save_before_it() {
-    // The last exchange being hardcore says nothing of changes made since, outside any session.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let (old, mine) = (saves::md5_bytes(b"OLD"), saves::md5_bytes(b"MINE"));
@@ -2807,9 +2585,6 @@ async fn a_casual_change_is_still_not_passed_off_as_hardcore_by_the_hardcore_sav
 
 #[tokio::test]
 async fn a_hardcore_save_the_server_has_with_its_marker_is_matched_not_pushed_back_as_casual() {
-    // RomM never read the marker, so it hashes the plain file with it and flags the snapshot casual;
-    // the emulator's file has no marker. Measured plainly the save looked changed, and went up again
-    // as a casual one, with the marker gone and nothing on the server to guard it.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let with_marker = saves::md5_bytes(&marked(b"SAVE"));
@@ -2833,7 +2608,6 @@ async fn a_hardcore_save_the_server_has_with_its_marker_is_matched_not_pushed_ba
 
 #[tokio::test]
 async fn the_marker_on_the_server_alone_is_enough_to_know_a_save_is_hardcore() {
-    // No record of the older engine at all (the state file was lost, or this is another machine).
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let with_marker = saves::md5_bytes(&marked(b"SAVE"));
@@ -2852,7 +2626,6 @@ async fn the_marker_on_the_server_alone_is_enough_to_know_a_save_is_hardcore() {
 
 #[tokio::test]
 async fn a_save_that_comes_down_with_the_marker_is_remembered_as_hardcore() {
-    // Uploaded by an older engine, so the snapshot is flagged casual; the marker is the proof.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let theirs = marked(b"THEIRS");
@@ -2875,7 +2648,6 @@ async fn a_save_that_comes_down_with_the_marker_is_remembered_as_hardcore() {
 
 #[tokio::test]
 async fn a_hardcore_snapshot_goes_back_up_marked_when_the_older_engine_takes_over() {
-    // Snapshot sync brings the hardcore save down (the flag is the snapshot's, no marker in the bytes).
     let theirs = saves::md5_bytes(b"THEIRS");
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
@@ -2892,8 +2664,6 @@ async fn a_hardcore_snapshot_goes_back_up_marked_when_the_older_engine_takes_ove
     assert!(st.channels[&channel_key(7)].held_hardcore);
     assert!(st.saves[&save_key(7, "snes9x")].hardcore, "the older engine's record agrees");
 
-    // The server then goes back to one without snapshots,
-    // and the older engine is asked to send the same save up: it carries the marker.
     let old_server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"SYSTEM": {"VERSION": "5.4.1"}}))).mount(&old_server).await;
     let sent = marked(b"THEIRS");
@@ -2927,7 +2697,6 @@ async fn a_hardcore_session_whose_push_failed_is_remembered_by_both_engines_and_
     assert!(st.channels[&channel_key(7)].pending_hardcore, "remembered at once");
     assert!(st.saves[&save_key(7, "snes9x")].pending_hardcore, "and the older engine is told");
 
-    // Later, outside any session and with hardcore switched off meanwhile: still sent as hardcore.
     retroarch_hardcore_env(&ra, false);
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
     assert!(rep.is_clean(), "{rep:?}");
@@ -2939,9 +2708,6 @@ async fn a_hardcore_session_whose_push_failed_is_remembered_by_both_engines_and_
 
 #[tokio::test]
 async fn the_older_engine_keeps_the_channel_records_hardcore_flag_current() {
-    // This install has used snapshot sync (its channel record says the save it holds is hardcore), and
-    // is synced the older way for a while. The casual save it takes down must not be taken for a
-    // hardcore one when snapshots come back.
     let t = tempfile::tempdir().unwrap();
     let ra = t.path().join("ra");
     let env = retroarch_env(&ra, "snes9x");
@@ -2983,8 +2749,6 @@ async fn a_hardcore_session_the_older_engine_could_not_upload_is_remembered_in_t
     assert!(st.channels[&channel_key(7)].pending_hardcore, "so that snapshot sync, if it runs next, still sends it as hardcore");
 }
 
-// -- hardcore ---------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn a_hardcore_session_pushes_a_hardcore_snapshot_and_never_a_trailer() {
     let server = snapshot_server().await;
@@ -3015,7 +2779,6 @@ async fn a_casual_session_over_a_hardcore_save_is_refused_and_kept_apart_by_defa
     mock_channels(&server, vec![channel_json(Some(snap_json(5, &theirs, true)), true)]).await;
     mock_get_snapshot(&server, snap_json(5, &theirs, true)).await;
     mock_save_content(&server, 55, b"HARDCORE".to_vec()).await;
-    // The first push is refused as a downgrade; the second, which doesn't build on the current, is kept as a branch.
     mock_push_once(&server, 409, json!({"hardcore_downgrade": true})).await;
     mock_push_once(&server, 409, json!({"current": snap_json(5, &theirs, true), "branch": snap_json(6, &saves::md5_bytes(b"CASUAL"), false), "reason": "moved"})).await;
     mock_play_sessions(&server).await;
@@ -3044,7 +2807,6 @@ async fn overwriting_a_hardcore_save_has_to_be_chosen() {
     mock_rom_7(&server).await;
     let theirs = saves::md5_bytes(b"HARDCORE");
     mock_channels(&server, vec![channel_json(Some(snap_json(5, &theirs, true)), true)]).await;
-    // Refused as a downgrade each time a push doesn't approve it (here: once per run), then accepted.
     mock_push_once(&server, 409, json!({"hardcore_downgrade": true})).await;
     mock_push_once(&server, 409, json!({"hardcore_downgrade": true})).await;
     mock_push_ok(&server, snap_json(6, &saves::md5_bytes(b"CASUAL"), false)).await;
@@ -3053,13 +2815,11 @@ async fn overwriting_a_hardcore_save_has_to_be_chosen() {
     let mut st = State::default();
     holding(&mut st, 5, &saves::md5_bytes(b"BEFORE"));
 
-    // Ask: reported, not decided.
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
     assert_eq!(rep.conflict_names(), ["Zelda.srm"], "{rep:?}");
     assert!(rep.conflicts[0].reason.as_deref().is_some_and(|r| r.contains("hardcore")));
     assert_eq!(std::fs::read(&file).unwrap(), b"CASUAL");
 
-    // DeviceWins: refused again, then pushed once more with the downgrade approved.
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::DeviceWins, None, &t.path().join("bak")).await;
     assert_eq!(rep.uploaded, ["Zelda.srm"], "{rep:?}");
     let pushes = reqs(&server, "POST", "/api/snapshots").await;
@@ -3089,7 +2849,6 @@ async fn a_hardcore_session_whose_push_failed_is_still_pushed_as_hardcore_later(
     assert_eq!(rep.failed.len(), 1, "{rep:?}");
     assert!(st.channels[&channel_key(7)].pending_hardcore, "remembered although nothing was pushed");
 
-    // Later, outside a session and with hardcore switched off meanwhile: still hardcore.
     retroarch_hardcore_env(&ra, false);
     let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::KeepBoth, None, &t.path().join("bak")).await;
     assert_eq!(rep.uploaded, ["Zelda.srm"], "{rep:?}");
@@ -3112,12 +2871,8 @@ async fn a_snapshot_pushed_outside_any_session_is_never_passed_off_as_hardcore()
     assert_eq!(manifest_of(&reqs(&server, "POST", "/api/snapshots").await[0])["is_hardcore"], false);
 }
 
-// -- what a push may have to do again -------------------------------------------------------------
-
 #[tokio::test]
 async fn a_server_that_wants_the_save_after_all_is_sent_it() {
-    // This push goes without the save: the channel's current already has this content. The server
-    // lacks it nonetheless (pruned, say), says so, and the push is repeated with it.
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let md5 = saves::md5_bytes(b"MINE");
@@ -3156,8 +2911,6 @@ async fn a_parent_the_server_has_pruned_is_left_out_and_the_push_stands() {
     assert!(manifest_of(&pushes[0]).get("parent_snapshot_id").is_some());
     assert!(manifest_of(&pushes[1]).get("parent_snapshot_id").is_none());
 }
-
-// -- which channel and which file --------------------------------------------------------------------
 
 #[tokio::test]
 async fn only_the_callers_own_default_channel_is_used_and_the_newest_of_them() {
@@ -3214,8 +2967,6 @@ async fn a_rom_with_no_game_file_syncs_nothing_and_says_why_but_still_reports_pl
     assert_eq!(reqs(&server, "POST", "/api/play-sessions").await.len(), 1);
 }
 
-// -- play time ----------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn play_time_is_reported_on_its_own_since_snapshot_sync_has_no_session_to_complete() {
     let server = snapshot_server().await;
@@ -3233,8 +2984,6 @@ async fn play_time_is_reported_on_its_own_since_snapshot_sync_has_no_session_to_
     assert_eq!(body["sessions"][0]["rom_id"], 7);
     assert!(reqs(&server, "POST", "/api/sync/negotiate").await.is_empty());
 }
-
-// -- a unit Sigil built --------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_psp_hardcore_session_pushes_a_neutral_folder_unit_with_its_hash() {
@@ -3301,18 +3050,11 @@ async fn a_psp_unit_from_argosy_is_restored_and_the_next_sync_is_quiet() {
     assert!(rep.is_clean() && rep.downloaded == ["Crisis Core [ULUS10064].zip"], "{rep:?}");
     assert_eq!(std::fs::read(root.join("SAVEDATA/ULUS10064DATA00/DATA.BIN")).unwrap(), vec![b'A'; 300]);
 
-    // What Sigil collects from what it just restored is the same save, so nothing goes back up.
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
     assert_eq!(rep.unchanged, 1, "{rep:?}");
     assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty());
 }
 
-// -- Game Boy Advance, as Argosy v3.1.2 and later push it ----------------------------------------------
-//
-// Argosy routes `mgba`, `vbam`, `gpsp` and `vba_next` through Sigil, so what it pushes for a GBA game is the save
-// chip as a neutral save, not the core's file. Here that has to be written in the form of the core this device runs.
-
-/// `GET /api/roms/7` for a GBA game: one game file, id 70.
 async fn mock_gba_rom_7(server: &MockServer) {
     Mock::given(method("GET"))
         .and(path("/api/roms/7"))
@@ -3324,7 +3066,6 @@ async fn mock_gba_rom_7(server: &MockServer) {
         .await;
 }
 
-/// What the ROM of a game with a 32 KiB SRAM chip tells Sigil (`SIGIL_FEATURE_GBA_SRAM`).
 fn gba_sram_identity() -> Identity {
     Identity { platform: "gba".into(), features: 1 << 2, ..Default::default() }
 }
@@ -3348,7 +3089,6 @@ async fn a_gba_save_argosy_pushed_is_written_in_the_cores_own_form_and_the_next_
     mock_get_snapshot(&server, snap).await;
     mock_save_content(&server, 55, chip.clone()).await;
 
-    // gpSP keeps its save padded to 128 KiB with 0xFF, so that is the form this device has to be given.
     let env = retroarch_env(&t.path().join("ra"), "gpsp");
     let mut st = State::default();
     with_identity(&mut st, &r, gba_sram_identity());
@@ -3361,7 +3101,6 @@ async fn a_gba_save_argosy_pushed_is_written_in_the_cores_own_form_and_the_next_
     assert_eq!(&written[..chip.len()], &chip[..]);
     assert!(written[chip.len()..].iter().all(|b| *b == 0xFF));
 
-    // What Sigil collects from what it just wrote is the same save, so nothing goes back up.
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
     assert_eq!(rep.unchanged, 1, "{rep:?}");
     assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty());
@@ -3390,18 +3129,10 @@ async fn a_gba_core_pushes_just_the_save_chip_as_the_neutral_save_argosy_reads()
 
     let push = &reqs(&server, "POST", "/api/snapshots").await[0];
     let m = manifest_of(push);
-    // The hash is the chip's, not the 128 KiB file's: another core's form of the same save has the same one.
     assert_eq!(m["save"], json!({"hash": saves::md5_bytes(&chip), "shape": "SINGLE", "format": "neutral"}), "{m}");
     assert_eq!(m["core"], "gpsp", "{m}");
-    // Named as Argosy names a GBA save (`SRAM_NAMED_SINGLE_PLATFORMS`), which a RomM before 5.5.0-beta.2 takes too.
     assert!(contains(&push.body, b"filename=\"save.sram\""), "{}", String::from_utf8_lossy(&push.body[..push.body.len().min(400)]));
 }
-
-// -- play time a token may not report ------------------------------------------------------------------
-//
-// `POST /api/play-sessions` needs the `roms.user.write` scope, and since 5.5 so does `complete` with play
-// sessions in it. RomM answers a bare 403 either way, which used to reach the user as "reporting play time:
-// ... 403 ...": true, and no help. It now says which scope, and only when that is the likely cause.
 
 fn forbidden() -> ResponseTemplate {
     ResponseTemplate::new(403).set_body_json(json!({ "detail": "Forbidden" }))
@@ -3439,7 +3170,6 @@ async fn play_time_that_fails_for_another_reason_keeps_the_servers_words() {
 
 #[tokio::test]
 async fn the_older_engines_complete_call_that_is_refused_over_play_time_names_the_missing_scope() {
-    // 5.5 checks the scope before it completes the session, so it is `complete` that answers 403.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
     Mock::given(method("POST")).and(path_regex(r"^/api/sync/sessions/\d+/complete$")).respond_with(forbidden()).mount(&server).await;
@@ -3457,7 +3187,6 @@ async fn the_older_engines_complete_call_that_is_refused_over_play_time_names_th
 
 #[tokio::test]
 async fn a_refused_complete_with_no_play_time_in_it_is_not_blamed_on_the_scope() {
-    // The same 403 with nothing to report can't be about play time, so the old wording stands.
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
     Mock::given(method("POST")).and(path_regex(r"^/api/sync/sessions/\d+/complete$")).respond_with(forbidden()).mount(&server).await;
@@ -3470,15 +3199,9 @@ async fn a_refused_complete_with_no_play_time_in_it_is_not_blamed_on_the_scope()
     assert!(rep.failed[0].starts_with("completing sync session: ") && !rep.failed[0].contains("roms.user.write"), "{:?}", rep.failed);
 }
 
-// ============================================================================================
-// A server that ignores `rom_ids` (RomM 4.9 to 5.2) answers a one-game negotiate with operations for the
-// user's other games too: everything it holds that this device hasn't synced
-// ============================================================================================
-
 #[tokio::test]
 async fn other_game_op_is_not_placed_as_this_games_save() {
     let server = MockServer::start().await;
-    // Game 7 is synced, and the server offers game 8's save (Metroid).
     mock_negotiate(&server, vec![op_for(8, "download", 99, "Metroid.srm")]).await;
     mock_save_content(&server, 99, b"METROIDSAVE".to_vec()).await;
     mock_complete(&server).await;
@@ -3502,7 +3225,6 @@ async fn other_game_op_is_not_placed_as_this_games_save() {
 #[tokio::test]
 async fn other_game_op_does_not_replace_a_local_save() {
     let server = MockServer::start().await;
-    // Zelda's own save is in sync (no_op); the server also offers game 8's save.
     mock_negotiate(&server, vec![op("no_op", Some(5), "Zelda.srm"), op_for(8, "download", 99, "Metroid.srm")]).await;
     mock_save_content(&server, 99, b"METROIDSAVE".to_vec()).await;
     mock_complete(&server).await;
@@ -3545,24 +3267,11 @@ async fn other_game_op_is_skipped_and_this_games_op_still_runs() {
     assert!(reqs(&server, "GET", "/api/saves/99/content").await.is_empty(), "another game's save was downloaded");
     assert_eq!(rep.downloaded, ["Zelda.srm"]);
     assert!(rep.is_clean(), "{rep:?}");
-    // The server only stores these counts; they should describe what was done for this game.
     let done: Value = reqs(&server, "POST", "/api/sync/sessions/42/complete").await[0].body_json().unwrap();
     assert_eq!(done["operations_completed"], 1);
     assert_eq!(done["operations_failed"], 0);
 }
 
-// ---- a push that failed leaves no channel record behind --------------------------------------------
-//
-// A device that last synced the older way has no channel record, and a game with none is "seeded" from
-// what the older engine exchanged (`seed_held`), so that its first snapshot sync pushes what changed
-// instead of calling it a conflict. The seed is only asked while there is no record, so nothing but a
-// real exchange may write one. A hardcore session whose push failed used to leave an empty one, and the
-// retry then saw a conflict: it kept the player's save beside the server's and put the server's old
-// copy in its place.
-
-/// An upgraded device (synced the old way) whose save was edited, against a server that is as the device
-/// left it. The first sync, right after a session, has its push fail; the second, later, finds the server
-/// well. Like RomM, the server refuses a push that claims the channel is empty when it has a current.
 async fn failed_push_then_retry(hardcore_session: bool) -> (State, romm_core::sync::SyncReport, Vec<u8>, Value) {
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
@@ -3611,7 +3320,6 @@ async fn assert_retry_pushes_cleanly(hardcore_session: bool) {
     assert!(retry.archived.is_empty() && retry.downloaded.is_empty() && retry.failed.is_empty(), "no conflict, nothing replaced: {retry:?}");
     assert_eq!(file, b"MINE", "the player's save is still the player's save");
     assert_eq!(manifest["expected_current_id"], 5, "built on the snapshot the device last held, not on an empty channel");
-    // What the failed session was is remembered all the same, and the retry, outside any session, pushes it so.
     assert_eq!(manifest["is_hardcore"], hardcore_session);
 }
 

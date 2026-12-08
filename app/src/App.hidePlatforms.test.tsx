@@ -3,13 +3,6 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-/**
- * Hiding a platform from the game browser, through the real app against a fake backend that behaves
- * like the real one: `platforms` carries each platform's `hidden`, `games` leaves hidden platforms'
- * games out, and `set_platform_hidden` is what remembers a choice. What this guards: ticking the box on
- * the Emulators page's mapping tab takes the platform, its count and its games out of the browser at once, the
- * platform stays on that page so it can be shown again, and a failure puts everything back.
- */
 const h = vi.hoisted(() => ({
   calls: [] as { cmd: string; args: any }[],
   backend: null as null | ((cmd: string, args: any) => Promise<unknown>),
@@ -76,7 +69,6 @@ function fakeBackend() {
       case "load_library": return GAMES.length;
       case "games": {
         const { platformId, installedOnly, hiddenOnly, search, offset, limit } = args.args;
-        // The real backend lists a hidden platform's games in exactly one place: the hidden view.
         let items = GAMES.filter((g) => hiddenOnly ? hidden.has(g.platformSlug) : !hidden.has(g.platformSlug));
         if (installedOnly) items = items.filter((g) => g.installed);
         if (platformId != null) items = items.filter((g) => g.platformId === platformId);
@@ -180,7 +172,6 @@ describe("unticking a platform on the Emulators page", () => {
     await mount();
     await openEmulators();
 
-    // The RomM server is slow to answer the refetch the page asks for afterwards.
     let release!: () => void;
     platformsGate = new Promise<void>((r) => { release = r; });
     await click(showBox("snes"));
@@ -263,8 +254,6 @@ describe("the open platform", () => {
     await until(() => cards().length === 3, "the SNES list");
     expect(q(".topbar h1")?.textContent).toBe("Super Nintendo");
 
-    // Hidden somewhere else (another window, a synced config) while it is open; refreshing the library
-    // asks for the platform list again, which now says so.
     hidden.add("snes");
     await click(tid("refresh-library"));
     await until(() => q(".topbar h1")?.textContent === "All games", "falling back to all games");
@@ -392,7 +381,6 @@ describe("the Hidden platforms entry", () => {
     await openHiddenView();
     await until(() => cards().length === 3, "games");
     await typeInto("[data-testid=search]", "metroid");
-    // "Metroid Fusion" matches too, but it is on a platform that isn't hidden.
     await until(() => cards().length === 1, "the search result");
     expect(cards()).toEqual(["Super Metroid"]);
   });
@@ -424,7 +412,6 @@ describe("the Hidden platforms entry", () => {
     expect(hiddenEntry()).toBeNull();
     await openEmulators();
 
-    // The RomM server is slow to answer the refetch the page asks for afterwards.
     let release!: () => void;
     platformsGate = new Promise<void>((r) => { release = r; });
     await click(showBox("snes"));
@@ -449,7 +436,6 @@ describe("the Hidden platforms entry", () => {
     await until(() => sidebar().length === 2, "sidebar");
     await openHiddenView();
 
-    // Shown again somewhere else (another window, a synced config); refreshing asks for the platform list again.
     hidden.clear();
     await click(tid("refresh-library"));
     await until(() => q(".topbar h1")?.textContent === "All games", "falling back to all games");

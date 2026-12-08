@@ -8,7 +8,6 @@ const ach = (id: number, over: Partial<Achievement> = {}): Achievement => ({
   id, title: `Achievement ${id}`, description: `Do thing ${id}`, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
 });
 
-/** 1 earned, 2 locked, 3 locked+missable, 4 earned+missable. */
 const SET = [ach(1, { earned: true }), ach(2), ach(3, { kind: "missable" }), ach(4, { kind: "missable", earned: true })];
 
 const view = (over: Partial<AchievementsView> = {}): AchievementsView => {
@@ -124,7 +123,6 @@ describe("search box and missable filter", () => {
   });
 });
 
-/** 1 progression earned, 2 progression locked, 3 missable locked, 4 no kind locked. */
 const KIND_SET = [ach(1, { kind: "progression", earned: true }), ach(2, { kind: "progression" }), ach(3, { kind: "missable" }), ach(4)];
 
 describe("progression filter", () => {

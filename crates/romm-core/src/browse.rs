@@ -1,17 +1,8 @@
-//! Browsing the fetched library in memory: which games a platform or a search shows, and how
-//! many each platform has.
-//!
-//! The library is fetched whole (see `RommClient::library`), grouped one entry per game, so these
-//! counts and results are exact, with no paging to get wrong.
-
 use std::collections::{BTreeSet, HashMap};
 
 use crate::api::types::Rom;
 use crate::state::LocalRom;
 
-/// What a search asks for: a set of words that must all appear, in any order, in the texts a game
-/// can be found by. Case does not matter. It is the one rule for every list of games (the whole
-/// library and the installed ones), so a search finds the same game wherever it is typed.
 pub struct Search {
     words: Vec<String>,
 }
@@ -21,13 +12,10 @@ impl Search {
         Search { words: text.split_whitespace().map(str::to_lowercase).collect() }
     }
 
-    /// Nothing to look for: every game matches.
     pub fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
 
-    /// Does every word appear in `texts`? The words may be found in different texts (a name and a
-    /// file name), but a word is never found across the end of one and the start of the next.
     pub fn matches<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> bool {
         if self.words.is_empty() {
             return true;
@@ -41,13 +29,6 @@ impl Search {
     }
 }
 
-/// The games on `platform_id` (all platforms when None) matching `search`, in the order given.
-/// Platforms the user has hidden (by slug, see `Config::hidden_platforms`) show nothing, not even
-/// when asked for by id.
-///
-/// A search is a set of words that must all appear, in any order, in the game's name or in the
-/// file name of any of its versions. RomM's own search also finds a game through a version that
-/// isn't the one the list shows ("Pokemon Rubin" finds Ruby), and so does this.
 pub fn filter<'a>(roms: &'a [Rom], platform_id: Option<i64>, search: &str, hidden: &BTreeSet<String>) -> Vec<&'a Rom> {
     let search = Search::new(search);
     roms.iter()
@@ -57,9 +38,6 @@ pub fn filter<'a>(roms: &'a [Rom], platform_id: Option<i64>, search: &str, hidde
         .collect()
 }
 
-/// The games of the platforms the user has hidden, in the order given, matching `search` the same way
-/// `filter` does. This is the "Hidden platforms" view: the one place these games are listed, since
-/// `filter` leaves them out of everything else. Between them the two cover every game exactly once.
 pub fn filter_hidden<'a>(roms: &'a [Rom], search: &str, hidden: &BTreeSet<String>) -> Vec<&'a Rom> {
     let search = Search::new(search);
     roms.iter()
@@ -68,9 +46,6 @@ pub fn filter_hidden<'a>(roms: &'a [Rom], search: &str, hidden: &BTreeSet<String
         .collect()
 }
 
-/// The installed games matching `search`, in the order given, leaving out hidden platforms as
-/// `filter` does. The same rule as there: every word, in any order, in the game's name or the name
-/// of the file it was installed as.
 pub fn filter_installed<'a>(roms: impl IntoIterator<Item = &'a LocalRom>, search: &str, hidden: &BTreeSet<String>) -> Vec<&'a LocalRom> {
     let search = Search::new(search);
     roms.into_iter()
@@ -79,14 +54,12 @@ pub fn filter_installed<'a>(roms: impl IntoIterator<Item = &'a LocalRom>, search
         .collect()
 }
 
-/// What a game is found by: its name and file name, and those of its other versions.
 fn rom_texts(r: &Rom) -> impl Iterator<Item = &str> {
     [r.title(), r.fs_name_no_ext.as_str()]
         .into_iter()
         .chain(r.sibling_roms.iter().flat_map(|s| s.name.as_deref().into_iter().chain(std::iter::once(s.fs_name_no_ext.as_str()))))
 }
 
-/// Games per platform id. A platform with none is absent.
 pub fn count_by_platform(roms: &[Rom]) -> HashMap<i64, i64> {
     let mut m = HashMap::new();
     for r in roms {
@@ -173,7 +146,6 @@ mod tests {
         assert_eq!(m.get(&30), None);
     }
 
-    /// Two platforms, by slug: Ruby and Fusion on "gba", Prime on "ngc".
     fn two_platforms() -> Vec<Rom> {
         vec![on(lib().remove(0), "gba"), on(lib().remove(1), "gba"), on(lib().remove(2), "ngc")]
     }
@@ -189,11 +161,9 @@ mod tests {
     #[test]
     fn a_hidden_platform_is_out_of_searches_too_and_the_rest_still_found() {
         let roms = two_platforms();
-        // "metroid" is on both platforms; only the visible one answers.
         assert_eq!(ids(filter(&roms, None, "metroid", &none())), [3, 4]);
         assert_eq!(ids(filter(&roms, None, "metroid", &hidden(&["gba"]))), [4]);
         assert!(filter(&roms, None, "ruby", &hidden(&["gba"])).is_empty());
-        // Finding a game through one of its other versions doesn't get around it.
         assert!(filter(&roms, None, "rubin", &hidden(&["gba"])).is_empty());
     }
 
@@ -229,15 +199,12 @@ mod tests {
     #[test]
     fn a_search_in_the_hidden_view_only_finds_hidden_games_the_same_way_as_elsewhere() {
         let roms = two_platforms();
-        // "metroid" is on both platforms; only the hidden one answers.
         assert_eq!(ids(filter_hidden(&roms, "metroid", &hidden(&["ngc"]))), [4]);
         assert_eq!(ids(filter_hidden(&roms, "METROID fusion", &hidden(&["gba"]))), [3]);
         assert!(filter_hidden(&roms, "prime", &hidden(&["gba"])).is_empty());
-        // Through another version's file name, as `filter` finds it.
         assert_eq!(ids(filter_hidden(&roms, "rubin", &hidden(&["gba"]))), [1]);
     }
 
-    /// Hiding moves games between the two lists; it never loses or duplicates one.
     #[test]
     fn the_shown_list_and_the_hidden_view_together_are_every_game_exactly_once() {
         let roms = two_platforms();
@@ -267,8 +234,6 @@ mod tests {
         v.into_iter().map(|r| r.rom_id).collect()
     }
 
-    /// The Installed list used to be one substring of the name, so the same words in another order
-    /// found a game in All games and not here.
     #[test]
     fn installed_search_takes_the_words_in_any_order_like_the_library_does() {
         let roms = installed();

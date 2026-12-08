@@ -1,13 +1,2 @@
-# Read by `cargo audit` (see .github/workflows/audit.yml). Only things that have been looked at and
-# found not to apply belong here, each with the reason, and `audit.yml` re-checks the reason where it can.
-
 [advisories]
-# Empty on purpose. The six zip 2.x advisories that used to be ignored here (RUSTSEC-2026-0367, -0368,
-# -0369, -0429, -0545 and -0548) are fixed by zip 9, which the workspace now uses, and the CI step that
-# held those ignores to their reasons went with them. An entry added here needs its reason beside it.
 ignore = []
-
-# Not ignored, but known, and warnings rather than failures: `glib` 0.18 (RUSTSEC-2024-0429, unsound
-# `VariantStrIter`) and `proc-macro-error` (RUSTSEC-2024-0370, unmaintained) come from Tauri's GTK3
-# bindings on Linux and cannot be changed from here; `chrono` is reported unmaintained (RUSTSEC-2026-0543)
-# with no replacement to move to.

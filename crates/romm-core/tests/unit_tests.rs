@@ -1,6 +1,3 @@
-//! The save units this tool produces and accepts, checked against what Argosy (through
-//! argosy-sigil) produced for the same files.
-
 mod common;
 
 use common::*;
@@ -25,8 +22,6 @@ fn psp_unit_is_exactly_what_argosy_uploads() {
 
     assert_eq!(u.shape, Shape::Folder);
     assert_eq!(u.artifact, "ULUS10064.zip");
-    // Every folder of the game, each under its own name: no SAVEDATA/ prefix, no manifest, and
-    // neither the installed game data nor another game's save.
     assert_eq!(
         zip_entries(&u.data).into_iter().filter(|n| !n.ends_with('/')).collect::<Vec<_>>(),
         [
@@ -38,7 +33,6 @@ fn psp_unit_is_exactly_what_argosy_uploads() {
         ]
     );
     assert_eq!(u.content_hash, PSP_HASH);
-    // RomM would store the same hash for these bytes.
     assert_eq!(unit::content_hash(&u.data), PSP_HASH);
 }
 
@@ -58,7 +52,6 @@ fn a_game_with_no_saves_collects_nothing() {
     psp_memory_stick(t.path());
     let other = Identity { title_id: "NPJH50000".into(), save_id: "NPJH50000".into(), ..psp_identity() };
     assert!(unit::collect(&psp_route(&t.path().join("PSP")), &other, "x.iso", None).unwrap().is_none());
-    // And a root that doesn't exist yet is "no saves", not an error.
     assert!(unit::collect(&psp_route(&t.path().join("nope")), &psp_identity(), "x.iso", None).unwrap().is_none());
 }
 
@@ -68,8 +61,6 @@ fn restoring_a_unit_recreates_the_save_folders_and_leaves_everything_else_alone(
     psp_memory_stick(src.path());
     let u = unit::collect(&psp_route(&src.path().join("PSP")), &psp_identity(), "x.iso", None).unwrap().unwrap();
 
-    // A different machine: has another game's save and the game's installed data, and a stale
-    // file inside the game's own save folder that the incoming unit doesn't have.
     let dst = tempfile::tempdir().unwrap();
     write(dst.path(), "PSP/SAVEDATA/ULES00001DATA00/DATA.BIN", b"theirs");
     write(dst.path(), "PSP/SAVEDATA/ULES00001DATA00/PARAM.SFO", &psp_save_sfo());
@@ -88,7 +79,6 @@ fn restoring_a_unit_recreates_the_save_folders_and_leaves_everything_else_alone(
     assert_eq!(std::fs::read(sd.join("ULUS10064/DATA.BIN")).unwrap(), b"installed", "installed game data is not a save");
     assert_eq!(std::fs::read(sd.join("ULES00001DATA00/DATA.BIN")).unwrap(), b"theirs", "another game's save is untouched");
 
-    // Collecting back gives the unit we restored, byte-for-hash.
     let again = unit::collect(&route, &psp_identity(), "x.iso", None).unwrap().unwrap();
     assert_eq!(again.content_hash, PSP_HASH);
 }
@@ -110,12 +100,6 @@ fn sync_state_marks_a_save_unchanged_until_it_really_changes() {
     assert_ne!(third.content_hash, first.content_hash);
 }
 
-// ---------------------------------------------------------------------------------------------
-// The other emulators. Each reference hash below is what argosy-sigil's `collect` returned for the
-// byte-identical fixture (see common/mod.rs), through the Python binding of the Argosy-pinned
-// build: the same units Argosy uploads for these emulators.
-// ---------------------------------------------------------------------------------------------
-
 fn route(layout: &str, platform: &str, root: &std::path::Path) -> Route {
     Route { layout: layout.into(), platform: platform.into(), root: root.to_path_buf(), options: vec![] }
 }
@@ -132,7 +116,6 @@ fn gamecube_unit_is_a_flat_zip_of_only_this_games_gci_files() {
     let u = unit::collect(&route("dolphin_standalone", "gamecube", t.path()), &id, "Melee.iso", None).unwrap().unwrap();
     assert_eq!(u.shape, Shape::Multi);
     assert_eq!(u.artifact, "Melee.zip");
-    // Zelda's save sits in the same card folder and stays out.
     assert_eq!(entries(&u), ["01-GALE-melee_opts.gci", "01-GALE-melee_save.gci"]);
     assert_eq!(u.content_hash, GC_HASH);
 }
@@ -159,7 +142,6 @@ fn ps1_unit_is_one_per_game_raw_card_whether_the_card_is_per_game_or_shared() {
     assert_eq!(a.data.len(), 128 * 1024);
     assert_eq!(a.content_hash, "70668b15aa2b9a9d3be998c4eb3bfe9f");
 
-    // A shared card with another game's save on it: this game's save is cut out as its own card.
     let shared = tempfile::tempdir().unwrap();
     write(shared.path(), "memcards/shared_card_1.mcd", &ps1_card(&[("BASLUS-00839TH2", 1), ("BASLUS-01041CROSS", 2)]));
     let mut r = route("duckstation", "psx", shared.path());
@@ -184,20 +166,17 @@ fn azahar_unit_holds_save_metadata_and_extdata_but_not_installed_content() {
         ]
     );
     assert_eq!(u.content_hash, "ede67431d4954184e1b4b778734d8da0");
-    // The artifact name carries a slash; only its extension matters on upload.
     assert_eq!(u.extension(), "zip");
 }
 
 #[test]
 fn restoring_each_emulators_unit_on_another_machine_gives_back_the_same_unit() {
-    // (layout, platform, identity, content name, fixture, destination seeded with, reference)
     struct Case {
         layout: &'static str,
         platform: &'static str,
         id: Identity,
         content: &'static str,
         fixture: fn(&std::path::Path),
-        // an empty place the emulator would already have made (a card file, a card folder)
         seed: fn(&std::path::Path),
     }
     let cases = [
@@ -260,8 +239,6 @@ fn a_standalone_emulator_with_no_files_yet_has_no_save_not_an_error() {
 
 #[test]
 fn on_a_brand_new_machine_restore_creates_the_layout_each_emulator_expects() {
-    // The pre-launch pull runs before the emulator has ever started, so nothing exists yet. Each
-    // save must still land where the emulator will look for it (not, say, under a bare SAVEDATA/).
     let n3 = "sdmc/Nintendo 3DS/00000000000000000000000000000000/00000000000000000000000000000000";
     struct Fresh {
         layout: &'static str,
@@ -269,7 +246,6 @@ fn on_a_brand_new_machine_restore_creates_the_layout_each_emulator_expects() {
         id: Identity,
         content: &'static str,
         fixture: fn(&std::path::Path),
-        /// the emulator's data root, under the empty machine, that doesn't exist yet
         root: &'static str,
         expected: Vec<String>,
     }
@@ -355,7 +331,6 @@ fn on_a_brand_new_machine_restore_creates_the_layout_each_emulator_expects() {
 
 #[test]
 fn a_games_id_is_read_from_inside_its_disc_image() {
-    // The file name carries no id, so it can only come from the image's own UMD_DATA.BIN.
     let t = tempfile::tempdir().unwrap();
     let iso = t.path().join("Game.iso");
     std::fs::write(&iso, psp_disc("ULUS-10064")).unwrap();
@@ -363,7 +338,6 @@ fn a_games_id_is_read_from_inside_its_disc_image() {
     assert_eq!((id.title_id.as_str(), id.save_id.as_str(), id.raw_serial.as_str()), ("ULUS10064", "ULUS10064", "ULUS-10064"));
     assert_eq!(id.platform, "psp");
 
-    // A disc that isn't a PSP game identifies as nothing, rather than as something wrong.
     let junk = t.path().join("Other.iso");
     std::fs::write(&junk, iso9660(&[("README.TXT", b"hello")])).unwrap();
     assert!(!unit::identify(&junk, "psp").has_id());
@@ -371,9 +345,6 @@ fn a_games_id_is_read_from_inside_its_disc_image() {
 
 #[test]
 fn dreamcast_saves_on_a_shared_vmu_belong_to_no_game_until_claimed() {
-    // Dreamcast (and Sega CD, Saturn) saves carry no game id, so on a shared volume Sigil can't say
-    // whose they are. Collecting without a claim finds nothing for the game: without claiming,
-    // such saves would silently never sync.
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
     let id = Identity { platform: "dreamcast".into(), ..Default::default() };
@@ -383,24 +354,16 @@ fn dreamcast_saves_on_a_shared_vmu_belong_to_no_game_until_claimed() {
     assert!(first.unit.is_none(), "nothing is the game's yet");
     assert_eq!(first.unowned, ["MYGAME_SAV", "OTHER_SAV"]);
 
-    // Claiming one makes it the game's, and the other stays unowned.
     let claimed = unit::collect_claiming(&r, &id, "Some Game.gdi", None, &["MYGAME_SAV".to_string()]).unwrap();
     let u = claimed.unit.expect("the claimed save is now this game's");
     assert_eq!((u.shape, u.data.len(), u.artifact.as_str()), (Shape::Single, 128 * 1024, "vmu_A1.bin"));
     assert_eq!(u.content_hash, VMU_CLAIMED_HASH);
     assert_eq!(claimed.unowned, ["OTHER_SAV"]);
 
-    // The state Sigil returns remembers the claim: it need not be passed again.
     let later = unit::collect_claiming(&r, &id, "Some Game.gdi", Some(&u.state), &[]).unwrap();
     assert_eq!(later.unit.expect("still this game's").content_hash, VMU_CLAIMED_HASH);
     assert_eq!(later.unowned, ["OTHER_SAV"]);
 }
-
-// ---------------------------------------------------------------------------------------------
-// When the saves were last written. The value goes to RomM as the save's `updated_at` and is shown in
-// the app, so it has to be the files' time: "now" would make every Dreamcast and GameCube save look
-// as if it had just been played.
-// ---------------------------------------------------------------------------------------------
 
 fn at(secs: u64) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)
@@ -410,7 +373,6 @@ fn set_mtime(path: &std::path::Path, secs: u64) {
     std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(at(secs)).unwrap();
 }
 
-/// Far enough in the past that nothing taking "now" could be mistaken for it.
 const LONG_AGO: u64 = 1_000_000_000;
 
 #[test]
@@ -431,7 +393,6 @@ fn the_time_of_a_game_with_its_own_files_is_the_newest_of_those_and_not_another_
 
 #[test]
 fn the_time_of_a_dreamcast_save_is_that_of_the_shared_vmu_it_is_on() {
-    // Sigil names no file of the game's own here, only the card every game on the VMU shares.
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
     set_mtime(&t.path().join("vmu_save_A1.bin"), LONG_AGO);
@@ -443,8 +404,6 @@ fn the_time_of_a_dreamcast_save_is_that_of_the_shared_vmu_it_is_on() {
 
 #[test]
 fn the_time_of_a_gamecube_save_is_that_of_the_newest_file_in_the_card_folder() {
-    // A GCI folder is cut by the game code inside each file, which no path says: all Sigil can name is
-    // the folder. Its newest file is the best time there is, and never earlier than this game's save.
     let t = tempfile::tempdir().unwrap();
     dolphin_gc_folder(t.path());
     let card = t.path().join("GC/USA/Card A");
@@ -475,12 +434,6 @@ fn only_systems_whose_saves_carry_no_game_id_have_unowned_saves() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// A PS2 CD image: what is launched and what is identified must be the same file
-// ---------------------------------------------------------------------------------------------
-
-/// Wraps 2048-byte sectors as raw 2352-byte CD sectors: sync, a header whose mode byte is at 15, an
-/// 8-byte subheader for Mode 2, the data, and padding.
 fn raw_cd(iso: &[u8], mode: u8) -> Vec<u8> {
     let at = if mode == 1 { 16 } else { 24 };
     iso.chunks(2048)
@@ -498,8 +451,6 @@ fn ps2_disc() -> Vec<u8> {
     iso9660(&[("SYSTEM.CNF", b"BOOT2 = cdrom0:\\SLUS_203.70;1\nVER = 1.00\nVMODE = NTSC\n")])
 }
 
-/// Save sync reads the game's id from the same file the launch is pointed at, so a PS2 CD works
-/// whether it is installed as a `.cue` or as the `.bin` it names, in either raw mode.
 #[test]
 fn a_ps2_game_is_identified_from_its_raw_bin_and_from_its_cue_sheet() {
     let t = tempfile::tempdir().unwrap();
@@ -513,8 +464,6 @@ fn a_ps2_game_is_identified_from_its_raw_bin_and_from_its_cue_sheet() {
     assert_eq!(id.save_id, "BASLUS-20370");
 }
 
-/// The cue parser in launch and Sigil's own (which identifies the game) must pick the same file, or a
-/// game could launch from one track and be identified from another. Leading audio is the hard case.
 #[test]
 fn launching_and_identifying_a_cue_sheet_use_the_same_data_track() {
     let t = tempfile::tempdir().unwrap();
@@ -534,17 +483,10 @@ fn launching_and_identifying_a_cue_sheet_use_the_same_data_track() {
     assert_eq!(from_sheet.save_id, from_launched.save_id);
 }
 
-// ---------------------------------------------------------------------------------------------
-// Game Boy Advance: the save chip travels, and each core gets it back in the form it reads
-// ---------------------------------------------------------------------------------------------
-
-// Sigil's `SIGIL_FEATURE_*` bits (sigil.h): what a GBA ROM says about its save chip and clock.
 const FEATURE_RTC: u32 = 1 << 0;
 const FEATURE_GBA_SRAM: u32 = 1 << 2;
 const GBA_SRAM_LEN: usize = 32 * 1024;
-/// gpSP, and mGBA's libretro core under RetroArch, keep the save in a 128 KiB buffer.
 const GBA_PADDED_LEN: usize = 128 * 1024;
-/// VBA Next's file: 128 KiB, plus 8 KiB where an EEPROM's bytes go.
 const VBA_NEXT_LEN: usize = 0x22000;
 
 fn gba_identity(features: u32) -> Identity {
@@ -555,7 +497,6 @@ fn sram_chip() -> Vec<u8> {
     (0..GBA_SRAM_LEN).map(|i| (i % 251) as u8).collect()
 }
 
-/// `bytes`, then `fill` up to `len`.
 fn padded(bytes: &[u8], len: usize, fill: u8) -> Vec<u8> {
     let mut v = bytes.to_vec();
     v.resize(len, fill);
@@ -608,8 +549,6 @@ fn a_gba_save_restores_in_the_form_of_the_core_that_reads_it() {
 
 #[test]
 fn a_gba_save_pushed_as_a_plain_file_before_sigil_still_restores() {
-    // This app, and Argosy up to v3.1.1, pushed a GBA core's file as it was (RomM's `native` format). Sigil reads
-    // that as well as its own unit, so the saves already on a server keep working once GBA is routed through it.
     let chip = sram_chip();
     let id = gba_identity(FEATURE_GBA_SRAM);
     for (made_by, plain) in [("gpsp", padded(&chip, GBA_PADDED_LEN, 0xFF)), ("vba_next", padded(&chip, VBA_NEXT_LEN, 0xFF)), ("mgba", chip.clone())] {
@@ -627,8 +566,6 @@ fn a_gba_save_pushed_as_a_plain_file_before_sigil_still_restores() {
 
 #[test]
 fn a_ticking_gba_clock_is_not_a_new_save() {
-    // mGBA's libretro core keeps a clock cart's clock inside its 128 KiB buffer, at the chip's size, and RetroArch
-    // writes the whole buffer back, so the file changes every session even if the player did nothing.
     let chip = sram_chip();
     let id = gba_identity(FEATURE_GBA_SRAM | FEATURE_RTC);
     let file_at = |tick: u8| {

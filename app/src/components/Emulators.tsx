@@ -10,7 +10,6 @@ import { TabPanel, Tabs, type TabDef } from "./Tabs";
 export function Emulators({ platforms, onChanged, onHiddenChange }: {
   platforms: Platform[];
   onChanged: () => void;
-  /** Shows or hides a platform in the list the app holds, at once. Without it the rows have no show/hide checkbox. */
   onHiddenChange?: (slug: string, hidden: boolean) => void;
 }) {
   const { push } = useStore();
@@ -30,8 +29,6 @@ export function Emulators({ platforms, onChanged, onHiddenChange }: {
 
   const changed = async () => { await load(); onChanged(); };
 
-  // A pick is saved locally at once, but the platform list that carries it is refetched from the
-  // RomM server afterwards. Show the pick meanwhile instead of snapping back to the old choice.
   const [picked, setPicked] = useState<Record<string, string>>({});
   useEffect(() => {
     setPicked((m) => {
@@ -61,7 +58,6 @@ export function Emulators({ platforms, onChanged, onHiddenChange }: {
     }
   }
 
-  // The list is updated at once (the sidebar is driven by it); if saving fails it is put back.
   async function toggleHidden(slug: string, hidden: boolean) {
     onHiddenChange?.(slug, hidden);
     try { await api.setPlatformHidden(slug, hidden); onChanged(); } catch (err) {

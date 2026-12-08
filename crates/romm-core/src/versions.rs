@@ -1,51 +1,25 @@
-//! The copies of one game (USA / Europe / Japan, revisions, translations...) and how to tell
-//! them apart.
-//!
-//! RomM decides which copy represents a game. With `group_by_meta_id` the list holds one ROM per
-//! group, chosen by (1) the account's own "default" copy (`is_main_sibling`), (2) a full release
-//! over a pre-release, (3) the server's configured region priority, (4) file name. The client
-//! has no say in that and doesn't try to repeat it: the ROM a list entry carries *is* the
-//! primary, and its `sibling_roms` are the others.
-//!
-//! RomM describes a sibling by five fields only (see [`SiblingRom`]), with no region or
-//! revision, so the label shown for each copy is read from its file name, the way RomM's own
-//! version switcher and Argosy's variant chooser do: the trailing `(USA) (Rev 1)` groups.
-//!
-//! Every copy stays its own ROM (own id, own install, own saves and states), as in RomM and
-//! Argosy; nothing here merges them.
-
 use std::collections::HashSet;
 
 use crate::api::types::{Rom, SiblingRom};
 
-/// What a copy is, used only to list real releases before the oddities. Order matters: the
-/// derived `Ord` is the display order (same as Argosy's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VersionKind {
     Release,
-    /// A file name containing `(demo`, `(beta`, `(proto`, `(sample`, `(kiosk` or `(preview`:
-    /// RomM's own pre-release rule (`PRERELEASE_FILENAME_TAGS`).
     PreRelease,
     Translation,
     Hack,
 }
 
-/// One copy of a game, as offered in the version picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Version {
     pub id: i64,
-    /// Short and distinguishing, e.g. `Europe · En,Fr,De · Rev 1`.
     pub label: String,
     pub kind: VersionKind,
-    /// The copy RomM chose to represent the game; the one the library shows.
     pub is_default: bool,
 }
 
 const PRERELEASE_TAGS: &[&str] = &["demo", "beta", "proto", "sample", "kiosk", "preview"];
 
-/// The trailing run of `(…)` / `[…]` groups of a name without extension, in order and without
-/// the brackets. Same rule as RomM's `fs_name_no_tags`: only groups at the end count, and a
-/// group doesn't nest, so `Game (Part 1) Remake` has none.
 pub fn tags(name: &str) -> Vec<String> {
     let mut rest = name.trim_end();
     let mut out = Vec::new();
@@ -55,7 +29,6 @@ pub fn tags(name: &str) -> Vec<String> {
             Some(']') => ('[', ']'),
             _ => break,
         };
-        // All four characters are ASCII, so these byte offsets are always char boundaries.
         let body = &rest[..rest.len() - 1];
         let Some(start) = body.rfind(open) else { break };
         let inner = &body[start + 1..];
@@ -70,8 +43,6 @@ pub fn tags(name: &str) -> Vec<String> {
     out
 }
 
-/// Drops a trailing file extension: up to five letters or digits after the last dot. A folder
-/// like `Game v1.1 (USA)` has none, because what follows its last dot isn't one.
 fn strip_extension(name: &str) -> &str {
     match name.rfind('.') {
         Some(i) if i > 0 => {
@@ -86,14 +57,11 @@ fn strip_extension(name: &str) -> &str {
     }
 }
 
-/// `Europe · En,Fr,De · Rev 1` for a name without extension, or None when it carries no tags.
-/// `[!]` (a verified-dump mark that says nothing about the version) is left out.
 pub fn tag_label(name_no_ext: &str) -> Option<String> {
     let t: Vec<String> = tags(name_no_ext).into_iter().filter(|t| t != "!").collect();
     (!t.is_empty()).then(|| t.join(" · "))
 }
 
-/// [`tag_label`] for what's on disk: an installed file (`Game (USA).sfc`) or folder.
 pub fn tag_label_of_path_name(file_name: &str) -> Option<String> {
     tag_label(strip_extension(file_name))
 }
@@ -104,7 +72,6 @@ fn kind_of(name_no_ext: &str) -> VersionKind {
         .flat_map(|g| g.split(','))
         .map(|t| t.trim().to_ascii_lowercase())
         .collect();
-    // A translation is never a hack, even when it carries a hack tag too (Argosy's rule).
     if tokens.iter().any(|t| t == "translation") {
         return VersionKind::Translation;
     }
@@ -134,9 +101,6 @@ fn name_of_sibling(s: &SiblingRom) -> String {
     }
 }
 
-/// Every copy of `rom`'s game, `rom` itself (marked default) first, then releases before
-/// pre-releases, translations and hacks, each group by label. Empty when the game has only
-/// this one copy, so `is_empty()` means "nothing to choose".
 pub fn versions(rom: &Rom) -> Vec<Version> {
     let mut seen = HashSet::from([rom.id]);
     let mut raw: Vec<(i64, String, bool)> = vec![(rom.id, name_of_rom(rom), true)];
@@ -150,8 +114,6 @@ pub fn versions(rom: &Rom) -> Vec<Version> {
     }
 
     let labels: Vec<String> = raw.iter().map(|(_, name, _)| tag_label(name).unwrap_or_else(|| name.clone())).collect();
-    // Two copies that read the same ("USA" twice: two dumps, or an unrelated game RomM chained
-    // in through a shared provider id) get their whole file names so they can be told apart.
     let count = |l: &str| labels.iter().filter(|x| x.eq_ignore_ascii_case(l)).count();
     let mut out: Vec<Version> = raw
         .iter()
@@ -163,7 +125,6 @@ pub fn versions(rom: &Rom) -> Vec<Version> {
             is_default: *is_default,
         })
         .collect();
-    // File names are unique per folder, but two folders could still collide; the id settles it.
     let finally = |l: &str, out: &[Version]| out.iter().filter(|v| v.label.eq_ignore_ascii_case(l)).count();
     let snapshot = out.clone();
     for v in out.iter_mut() {
@@ -178,10 +139,6 @@ pub fn versions(rom: &Rom) -> Vec<Version> {
     out
 }
 
-/// For the Installed list: when two installed entries are the same game (same platform and
-/// title: USA and Japan both on disk), what tells each apart: the tags of its file name, or the
-/// whole name when it has none. `None` for an entry that is the only one of its game, which
-/// needs no label. One result per entry, in order. Entries are `(platform, title, file name)`.
 pub fn installed_labels(entries: &[(&str, &str, &str)]) -> Vec<Option<String>> {
     let key = |p: &str, t: &str| (p.to_lowercase(), t.to_lowercase());
     let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
@@ -263,7 +220,6 @@ mod tests {
     #[test]
     fn a_game_with_one_copy_has_nothing_to_choose() {
         assert!(versions(&rom(1, "Game (USA)", &[])).is_empty());
-        // ...even if RomM lists the ROM as its own sibling.
         assert!(versions(&rom(1, "Game (USA)", &[(1, "Game (USA)")])).is_empty());
     }
 

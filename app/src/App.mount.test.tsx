@@ -4,12 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Game } from "./types";
 
-/**
- * Mounts the real app the way main.tsx does, against a fake Tauri backend, and replays startup:
- * platforms, then a slow library load that reports progress, then the second platforms fetch.
- * The failure this guards against is the one that is hardest to diagnose: an exception while
- * rendering unmounts the whole tree and the window is just empty and dark, with nothing on screen.
- */
 const h = vi.hoisted(() => {
   const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
   return {
@@ -42,7 +36,6 @@ import { StoreProvider } from "./store";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-/** Every live IntersectionObserver callback: "scrolling" calls them all with the element visible. */
 const observers = new Set<(e: { isIntersecting: boolean }[]) => void>();
 const scrollDown = () => act(async () => { [...observers].forEach((cb) => cb([{ isIntersecting: true }])); await new Promise((r) => setTimeout(r, 0)); });
 
@@ -60,7 +53,6 @@ const platform = (id: number, name: string, romCount: number) => ({
   choices: [], selected: "", automaticLabel: null, ignoredOverride: null,
 });
 
-/** 130 games on platform 1; every 5th has three versions. */
 const GAMES: Game[] = Array.from({ length: 130 }, (_, i) => {
   const id = 1000 + i * 10;
   const multi = i % 5 === 0;
@@ -111,10 +103,8 @@ beforeEach(() => {
   errors = [];
   h.calls.length = 0;
   h.listeners.clear();
-  // Capture what React would have put in the console, and uncaught errors.
   console.error = (...a: unknown[]) => { errors.push(a.map(String).join(" ")); };
   window.addEventListener("error", (e) => { errors.push(e.error ?? e.message); e.preventDefault(); });
-  // jsdom has no IntersectionObserver: report every watched element as visible, so scrolling loads pages as fast as it can.
   observers.clear();
   (globalThis as any).IntersectionObserver = class {
     constructor(private cb: (e: { isIntersecting: boolean }[]) => void) {}
@@ -156,10 +146,7 @@ describe("startup with a library that loads slowly", () => {
     await until(shellStillThere, "the shell");
     expect(document.querySelector("[data-testid=loading]")).not.toBeNull();
 
-    // Progress arrives while the first list is waiting on the library.
     for (const n of [500, 1000, 1500]) await act(async () => h.emit("romm://library", { phase: "loading", loaded: n, total: 1500, error: null }));
-    // The app writes numbers the way the machine does (1,500 on en-US, 1.500 on nl-BE, 1 500 on fr-FR), so
-    // the expected text is made the same way, not spelled out: the test then holds on any machine.
     const shown = (1500).toLocaleString();
     expect(document.querySelector("[data-testid=loading]")!.textContent).toContain(`${shown} of ${shown}`);
     await act(async () => h.emit("romm://library", { phase: "loading", loaded: 0, total: null, error: null }));
@@ -269,8 +256,6 @@ describe("using the app after it loaded", () => {
 });
 
 describe("a crash outside the current view", () => {
-  // The sidebar sits outside the per-view error boundary, so before the app had a boundary of its own,
-  // an exception there left an empty window with no message at all.
   it("shows what went wrong instead of an empty window", async () => {
     fakeBackend({ platforms: null }); // not a list: the sidebar can't render it
     await mount();

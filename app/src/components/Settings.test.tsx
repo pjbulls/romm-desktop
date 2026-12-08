@@ -4,12 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings as S, SettingsTab, Status } from "../types";
 
-/**
- * Mounts the real Settings page against a fake Tauri backend. What this guards: the page is split
- * into tabs without losing anything (edits survive switching tabs, one Save covers them all), the
- * Emulation tab offers exactly what the backend describes and saves exactly what was chosen, and an
- * unsaved change shows on the tab it belongs to.
- */
 const h = vi.hoisted(() => ({
   calls: [] as { cmd: string; args: any }[],
   backend: null as null | ((cmd: string, args: any) => Promise<unknown>),

@@ -4,13 +4,10 @@ fn sets(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-// ------------------------------------------------------------------------------------ INI
-
 #[test]
 fn ini_replaces_a_value_and_leaves_everything_else_byte_for_byte() {
     let text = "; kept\n[Graphics]\nFullScreen = False\nInternalResolution = 1   \nVSync = True\n\n[Audio]\nVolume = 5\n";
     let out = patch_ini(text, "Graphics", &sets(&[("InternalResolution", "4")]), false);
-    // The value's own spacing after the `=` is kept; the rest of that line (here trailing spaces) is replaced.
     assert_eq!(out, "; kept\n[Graphics]\nFullScreen = False\nInternalResolution = 4\nVSync = True\n\n[Audio]\nVolume = 5\n");
 }
 
@@ -78,8 +75,6 @@ fn ini_keeps_the_unspaced_style_of_qt_files_for_new_keys() {
     assert_eq!(patch_ini(text, "Renderer", &sets(&[("use_vsync", "true")]), false), "[Renderer]\ngraphics_api=1\nuse_vsync=true\n");
 }
 
-/// Azahar (like Citra) ignores `key` while `key\default` is true, so both have to be set; and the
-/// two names must not be confused with each other.
 #[test]
 fn ini_sets_a_qt_value_and_its_default_flag_together() {
     let text = "[Renderer]\ngraphics_api\\default=true\ngraphics_api=1\nresolution_factor\\default=true\nresolution_factor=1\n[Layout]\nlayout_option\\default=true\n";
@@ -109,8 +104,6 @@ fn ini_is_idempotent() {
     assert_eq!(patch_ini(&once, "A", &sets(&[("x", "2"), ("y", "3")]), false), once);
 }
 
-// ------------------------------------------------------------------------------------ TOML
-
 fn path(p: &str) -> Vec<String> {
     p.split('.').map(str::to_string).collect()
 }
@@ -139,7 +132,6 @@ fn toml_adds_a_missing_key_and_a_missing_table() {
     assert!(out.contains("[display.quality]\nsurface_scale = 1\n"), "{out}");
     assert!(out.contains("[display.window]\nfullscreen_on_startup = true"), "{out}");
     assert!(!out.contains("\n[display]\n"), "no empty [display] header is added:\n{out}");
-    // And the result still parses as TOML with the value where it belongs.
     let doc: toml::Value = toml::from_str(&out).unwrap();
     assert_eq!(doc["display"]["window"]["fullscreen_on_startup"].as_bool(), Some(true));
     assert_eq!(doc["display"]["quality"]["surface_scale"].as_integer(), Some(1));
@@ -153,13 +145,10 @@ fn toml_refuses_text_that_is_not_toml_and_values_of_the_wrong_kind() {
     assert!(patch_toml("a = 1\n", &path("a.b"), "1", TomlKind::Int).unwrap_err().contains("table"));
 }
 
-// ------------------------------------------------------------------------------------ the catalogue
-
 fn profile(id: &str) -> Profile {
     profiles::get(id).unwrap()
 }
 
-/// What a typo in a profile's `[[settings]]` would otherwise only show as a setting that quietly does nothing.
 #[test]
 fn every_declared_setting_is_well_formed() {
     let mut seen = std::collections::BTreeSet::new();
@@ -170,7 +159,6 @@ fn every_declared_setting_is_well_formed() {
             assert!(seen.insert((scope_id(&p.id, s.core.as_deref()), s.id.clone())), "{who}: declared twice for the same scope");
             assert!(!s.choices.is_empty(), "{who}: has no choices");
 
-            // RetroArch settings belong to a known core; nobody else has a core.
             match (&s.core, p.id == "retroarch") {
                 (Some(c), true) => assert_ne!(&retroarch::core_label(c), c, "{who}: '{c}' isn't a core this app knows"),
                 (None, true) => panic!("{who}: a RetroArch setting has to name its core"),
@@ -228,8 +216,6 @@ fn check_effect(who: &str, p: &Profile, s: &Setting, e: &Apply) {
     }
 }
 
-/// Dolphin skips a `-C` option whose system name it doesn't know, silently. Its graphics system is
-/// `Graphics` on the command line even though its file is GFX.ini (Common/Config/Config.cpp).
 #[test]
 fn dolphin_is_told_its_graphics_setting_by_the_name_it_actually_answers_to() {
     let args = plan_args("dolphin", "resolution", "3");
@@ -237,7 +223,6 @@ fn dolphin_is_told_its_graphics_setting_by_the_name_it_actually_answers_to() {
     assert!(!args.concat().contains("GFX."), "{args:?}");
 }
 
-/// Azahar ignores a value while its `\default` flag is true, so the flag is part of the setting.
 #[test]
 fn azahar_resolution_sets_the_value_and_clears_its_default_flag() {
     let (_t, tuning) = plan_in_tmp("azahar", "resolution", "3");
@@ -246,13 +231,10 @@ fn azahar_resolution_sets_the_value_and_clears_its_default_flag() {
     assert_eq!(sets, &[("resolution_factor\\default".to_string(), "false".to_string()), ("resolution_factor".to_string(), "3".to_string())]);
 }
 
-// ------------------------------------------------------------------------------------ planning
-
 fn plan_args(id: &str, setting: &str, value: &str) -> Vec<String> {
     plan_in_tmp(id, setting, value).1.args
 }
 
-/// Plans one chosen setting for `id` against an empty temp "machine".
 fn plan_in_tmp(id: &str, setting: &str, value: &str) -> (tempfile::TempDir, Tuning) {
     let t = tempfile::tempdir().unwrap();
     let (data, config) = (t.path().join("data"), t.path().join("config"));
@@ -269,7 +251,6 @@ fn nothing_is_planned_until_the_user_chooses() {
     for p in profiles::builtin() {
         assert!(plan(&p, &Values::new(), &cx).is_empty(), "{} changed something unasked", p.id);
     }
-    // An empty value is "don't change", the same as no entry.
     let mut v = Values::new();
     v.entry("pcsx2".into()).or_default().insert("resolution".into(), String::new());
     assert!(plan(&profile("pcsx2"), &v, &cx).is_empty());
@@ -371,8 +352,6 @@ fn global_core_options_mode_writes_the_global_file_instead() {
     assert!(target.seed.is_none());
 }
 
-// ------------------------------------------------------------------------------------ applying
-
 fn edit(path: &Path, section: &str, key: &str, value: &str) -> FileEdit {
     FileEdit {
         label: "Test · Setting".into(),
@@ -399,7 +378,6 @@ fn applying_changes_the_file_and_keeps_the_original_aside_once() {
     let orig = backups.join("test_scope/PCSX2.ini.orig");
     assert_eq!(std::fs::read_to_string(&orig).unwrap(), "[EmuCore/GS]\nupscale_multiplier = 1\nVsync = 0\n");
 
-    // A later change must not replace the copy of what the emulator itself wrote.
     tuning_of(vec![edit(&file, "EmuCore/GS", "upscale_multiplier", "6")]).apply(&backups);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "[EmuCore/GS]\nupscale_multiplier = 6\nVsync = 0\n");
     assert_eq!(std::fs::read_to_string(&orig).unwrap(), "[EmuCore/GS]\nupscale_multiplier = 1\nVsync = 0\n");
@@ -461,7 +439,6 @@ fn a_retroarch_core_options_file_is_created_seeded_from_the_global_one() {
 
     assert!(tuning.apply(&t.path().join("backups")).is_empty());
     let per_core = layout.root.join("config/Flycast/Flycast.opt");
-    // The user's other option for the core carries over; without the seed RetroArch would stop reading it.
     assert_eq!(std::fs::read_to_string(&per_core).unwrap(), "reicast_cable_type = \"VGA\"\nreicast_internal_resolution = \"1920x1440\"\n");
     assert_eq!(std::fs::read_to_string(&layout.global_options).unwrap(), "reicast_cable_type = \"VGA\"\nreicast_internal_resolution = \"640x480\"\n", "the global file isn't touched");
     assert!(!t.path().join("backups").exists(), "a file we created has no original to keep");
@@ -504,8 +481,6 @@ fn retroarch_that_has_never_run_is_a_message_not_a_made_up_folder() {
     assert!(tuning.notes[0].contains("Start RetroArch once"), "{:?}", tuning.notes);
     assert!(!layout.root.exists());
 }
-
-// ------------------------------------------------------------------------------------ the stored values
 
 #[test]
 fn sanitize_forgets_what_the_catalogue_no_longer_has() {

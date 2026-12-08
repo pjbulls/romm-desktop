@@ -1,6 +1,3 @@
-//! What every front end needs to get logged in: signing in, the device it registers, and the scopes
-//! its token needs.
-
 use romm_core::api::{RommClient, CLIENT_SLUG, REQUIRED_SCOPES};
 use romm_core::config::{default_device_name, register_device, AppDirs, Config};
 use romm_core::login::{connect, sign_out, Connected, Credentials};
@@ -58,9 +55,6 @@ async fn a_refused_registration_points_at_the_scope_that_is_probably_missing() {
     assert!(err.contains("devices.write"), "{err}");
 }
 
-/// The scopes are written out in three other places: two for people (prose, which nothing else would
-/// notice drifting from what the code asks of the token) and the fake server the smoke and end-to-end
-/// runs sign in to, which had already lost one.
 #[test]
 fn the_scopes_the_docs_the_login_form_and_the_fake_server_list_are_the_ones_required() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -73,8 +67,6 @@ fn the_scopes_the_docs_the_login_form_and_the_fake_server_list_are_the_ones_requ
     let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
     assert_eq!(listed, REQUIRED_SCOPES, "tests/fake_romm.py lists different scopes than REQUIRED_SCOPES");
 }
-
-// ---- signing in (`login::connect`)
 
 fn exchange_ok(scopes: &[&str]) -> Mock {
     Mock::given(method("POST"))
@@ -100,7 +92,6 @@ async fn pairing_trades_the_code_proves_the_token_and_says_what_it_lacks() {
     assert!(c.missing_scopes.contains(&"platforms.read") && !c.missing_scopes.contains(&"roms.read"), "{:?}", c.missing_scopes);
     let warning = c.scope_warning().expect("a token that lacks scopes is warned about");
     assert!(warning.contains("platforms.read") && warning.contains("Client API Tokens"), "{warning}");
-    // The code goes to the server the way RomM shows it to be typed, without the dash.
     let sent = server.received_requests().await.unwrap()[0].body_json::<Value>().unwrap();
     assert_eq!(sent, json!({"code": "12345678"}));
 }
@@ -138,7 +129,6 @@ async fn a_refused_request_and_an_unreachable_server_are_told_apart() {
     let err = connect(&server.uri(), Credentials::PairCode("12345678"), false).await.err().unwrap();
     assert!(err.to_string().starts_with("The server refused the request"), "{err}");
 
-    // Nothing listens on the discard port (the other tests use it for a server that isn't there).
     let err = connect("http://127.0.0.1:9", Credentials::PairCode("12345678"), false).await.err().unwrap();
     assert!(err.to_string().starts_with("Couldn't reach the server"), "{err}");
 }
@@ -161,8 +151,6 @@ fn exactly_one_of_a_code_and_a_token_is_needed_and_blank_means_not_given() {
     assert!(Credentials::from_inputs(Some(" "), Some(" ")).is_err());
 }
 
-// ---- plain http to somewhere that is not the user's own network ---------------------------------
-
 fn connected_to(url: &str, missing: Vec<&'static str>) -> Connected {
     Connected { client: RommClient::new(url, Some("t".into()), false).unwrap(), token: "t".into(), missing_scopes: missing }
 }
@@ -182,10 +170,6 @@ fn the_scope_warning_and_the_transport_warning_are_both_given_scope_first() {
     assert_eq!(w.len(), 2);
     assert!(w[0].contains("missing scopes") && w[1].contains("plain http"));
 }
-
-// ---------------------------------------------------------------------------------------------
-// `Config::ensure_device_id`: what the CLI and the app both do before a sync.
-// ---------------------------------------------------------------------------------------------
 
 fn dirs(root: &std::path::Path) -> AppDirs {
     AppDirs { config_dir: root.join("config"), data_dir: root.join("data"), keychain: false }
@@ -232,11 +216,6 @@ async fn a_registration_the_server_refuses_keeps_nothing_and_says_what_to_check(
     assert_eq!(cfg.device_id, None);
     assert!(!dirs(t.path()).config_file().exists(), "nothing was saved");
 }
-
-// ---------------------------------------------------------------------------------------------
-// `Connected::commit` and `sign_out`: what the CLI and the app both do after a sign-in succeeds, and
-// in the same order.
-// ---------------------------------------------------------------------------------------------
 
 fn installed_game() -> LocalRom {
     LocalRom { rom_id: 1, name: "Game".into(), platform_slug: "psp".into(), path: "/roms/psp/g.iso".into(), root: None, launch_path: "/roms/psp/g.iso".into(), stem: "g".into(), cover_path: None, identity: None }
@@ -307,7 +286,6 @@ fn records_that_could_not_be_read_do_not_stop_a_sign_in() {
 fn when_the_token_cannot_be_kept_nothing_else_has_changed() {
     let t = tempfile::tempdir().unwrap();
     let d = dirs(t.path());
-    // A folder where the token file goes: it can be neither written nor replaced.
     std::fs::create_dir_all(d.token_file()).unwrap();
     let mut cfg = Config::default();
     cfg.server_url = Some("http://old.example:8080".into());
@@ -346,7 +324,6 @@ fn a_token_that_cannot_be_removed_is_a_warning_and_the_configuration_is_signed_o
     let d = dirs(t.path());
     let mut cfg = Config::default();
     cfg.server_url = Some("http://192.168.1.10:8080".into());
-    // A folder with something in it where the token file is: `remove_file` cannot take it away.
     std::fs::create_dir_all(d.token_file()).unwrap();
     std::fs::write(d.token_file().join("x"), b"x").unwrap();
 

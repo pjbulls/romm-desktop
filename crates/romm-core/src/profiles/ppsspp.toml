@@ -13,7 +13,6 @@ flatpak_id = "org.ppsspp.PPSSPP"
 [launch]
 args = ["{rom}"]
 
-# The data root here is the PSP folder, which holds SAVEDATA/ and PPSSPP_STATE/.
 [data]
 linux = ["{xdg_config}/ppsspp/PSP"]
 flatpak = ["{home}/.var/app/org.ppsspp.PPSSPP/config/ppsspp/PSP"]
@@ -22,8 +21,6 @@ windows = [
   "{documents}/PPSSPP/PSP",
 ]
 
-# Saves are the game's SAVEDATA/<id>* folders, found by disc id (see unit.rs / route.rs); the
-# data root only has to be the PSP folder (or the memory stick around it).
 [saves]
 mode = "diff"
 
@@ -32,10 +29,6 @@ mode = "diff"
 dir = "PPSSPP_STATE"
 ignore_extensions = ["jpg", "jpeg", "png"]
 
-# --- Settings the app can control (see emu_settings.rs) ---------------------------------------
-# Checked against PPSSPP's source: `InternalResolution` is in the `[Graphics]` section of
-# `SYSTEM/ppsspp.ini` under the PSP folder (Core/Config.cpp). 0 is automatic (it follows the window);
-# N draws at 480N × 272N (UI/EmuScreen.cpp). A game with its own settings in PPSSPP still uses those.
 [[settings]]
 id = "resolution"
 label = "Internal resolution"
@@ -52,10 +45,6 @@ choices = [
 ]
 apply = [{ type = "ini", file = "SYSTEM/ppsspp.ini", section = "Graphics", sets = [{ key = "InternalResolution", value = "{value}" }] }]
 
-# --- Hardcore mode (see hardcore.rs) -------------------------------------------------------------
-# A save made while this is on goes to RomM carrying Argosy's hardcore marker. Names and defaults are
-# from PPSSPP's Core/Config.cpp: `[Achievements]` in SYSTEM/ppsspp.ini; challenge mode (its name for
-# hardcore) is on by default, achievements are off.
 [hardcore]
 file = "SYSTEM/ppsspp.ini"
 section = "Achievements"

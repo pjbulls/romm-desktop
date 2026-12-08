@@ -1,6 +1,3 @@
-//! Small JSON database of what's installed and what each save looked like at its
-//! last successful sync. Written atomically.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -18,63 +15,34 @@ pub struct LocalRom {
     pub rom_id: i64,
     pub name: String,
     pub platform_slug: String,
-    /// What was installed (a file, or a folder for multi-file ROMs).
     pub path: PathBuf,
-    /// The ROM folder in force when it was installed. Uninstalling deletes `path` only if it lies
-    /// inside this (or, for a game installed before this was recorded, the current ROM folder), so
-    /// a changed setting does not strand old installs and a wrong `path` cannot delete elsewhere.
     #[serde(default)]
     pub root: Option<PathBuf>,
-    /// What the emulator is pointed at (e.g. the .m3u or .cue).
     pub launch_path: PathBuf,
-    /// File stem of `launch_path`; RetroArch names its save after it.
     pub stem: String,
-    /// Server-relative cover art path, kept so the Installed list can show covers.
     #[serde(default)]
     pub cover_path: Option<String>,
-    /// What Sigil read from the ROM (title id, save id, cart features). Read once, like Argosy does
-    /// when a game is installed; redone if the launch path changes.
     #[serde(default)]
     pub identity: Option<Identity>,
 }
 
-/// What was last exchanged with the server for one game's save under one emulator.
-///
-/// (Earlier versions also tracked the list of files a play session had touched and a fingerprint of
-/// them. Saves are now found by game id, so neither exists; an old state file's copies are ignored.)
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SaveRecord {
-    /// RomM's `content_hash` of the save at the last successful upload/download. Reported back to
-    /// the server while the save is unchanged, so it can never look newer than it is.
     #[serde(default)]
     pub last_hash: Option<String>,
     #[serde(default)]
     pub server_save_id: Option<i64>,
-    /// The server's `updated_at` for that version.
     #[serde(default)]
     pub server_updated_at: Option<String>,
-    /// Sigil's state moved on without the save reaching the server (a claimed save's owner is kept
-    /// only there), so Sigil alone would call it unchanged. Cleared once it has been transferred.
     #[serde(default)]
     pub dirty: bool,
-    /// The version last exchanged with the server was a hardcore save: it came down carrying
-    /// Argosy's hardcore marker, or went up with it (see `hardcore`). While the save is unchanged
-    /// it goes on being one.
     #[serde(default)]
     pub hardcore: bool,
-    /// The changes made since that exchange were made in a hardcore session but have not reached
-    /// the server yet (the upload failed, or the player is offline). Kept so that the next sync,
-    /// which is no longer right after the session, still marks them as the hardcore saves they are.
     #[serde(default)]
     pub pending_hardcore: bool,
 }
 
 impl SaveRecord {
-    /// The server and this machine now hold the same save: remember what was exchanged, so later
-    /// changes are measured from here. Callers go through `State::save_exchanged`, which also tells the
-    /// snapshot engine's record that nothing is left pending (this clears it in this record only). `save_id` is kept when the server didn't say which save it
-    /// was; a missing `updated_at` is taken to be now, so the save can never look newer than the
-    /// server's copy.
     pub fn mark_synced(&mut self, hash: &str, save_id: Option<i64>, server_updated_at: Option<String>) {
         self.last_hash = Some(hash.to_string());
         if save_id.is_some() {
@@ -86,18 +54,14 @@ impl SaveRecord {
     }
 }
 
-/// What a state file looked like at its last successful sync.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StateRecord {
     pub server_id: Option<i64>,
     pub local_hash: String,
     pub server_updated_at: String,
     pub server_size: u64,
-    /// The server's `content_hash` of it then; empty when the server gave none (an older RomM, a state it had not
-    /// hashed yet) and for a baseline written before this was kept.
     #[serde(default)]
     pub server_hash: String,
-    /// stat of the local file when `local_hash` was computed, so unchanged big files aren't re-hashed
     #[serde(default)]
     pub local_size: u64,
     #[serde(default)]
@@ -106,49 +70,31 @@ pub struct StateRecord {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct State {
-    /// The server this state belongs to: its address as `RommClient::base_url` gives it, which is what
-    /// was typed at login, tidied. A game's id, a save's id and a snapshot's id are the server's own,
-    /// so everything below means nothing to another server (see `bind_server`). `None` for a state
-    /// from before this was recorded, which is taken to belong to the server signed in to.
     #[serde(default)]
     pub server: Option<String>,
     #[serde(default)]
     pub roms: BTreeMap<i64, LocalRom>,
-    /// key = "<rom_id>:<emulator_id>"
     #[serde(default)]
     pub saves: BTreeMap<String, SaveRecord>,
-    /// key = "<rom_id>:<emulator_id>:<state file name>"
     #[serde(default)]
     pub states: BTreeMap<String, StateRecord>,
-    /// Shared-folder emulators: state files attributed to a game, key = "<rom_id>:<emulator_id>"
     #[serde(default)]
     pub state_names: BTreeMap<String, Vec<String>>,
-    /// Sigil's opaque sync state (base64), key = `unit::Route::state_key`. It is what lets a later
-    /// collect tell "the save changed" from "the file was only touched or moved".
     #[serde(default)]
     pub sigil: BTreeMap<String, String>,
-    /// Names of the unowned saves on a shared volume (Sega CD, Dreamcast, Saturn) as of each route's
-    /// last collect, same key as `sigil`. A save that appears after this is the one just played.
     #[serde(default)]
     pub sigil_unowned: BTreeMap<String, Vec<String>>,
-    /// RomM 5.5+ snapshot sync: what this device holds of each game's channel,
-    /// key = `channel_key`.
     #[serde(default)]
     pub channels: BTreeMap<String, ChannelRecord>,
-    /// What the file held when this copy last read or wrote it: the common ancestor that `save`
-    /// merges against, so that what another program saved meanwhile is kept (see `shared`).
     #[serde(skip)]
     base: Option<serde_json::Value>,
 }
 
-/// A copy of a `State` made to do slow work on while the original stays free, and what the copy
-/// started from. Hand it back with `State::join`.
 pub struct Fork {
     pub state: State,
     started_from: serde_json::Value,
 }
 
-/// Writes what a state held, for the server it belonged to, into `dir`; where it went.
 fn keep_copy(state: &State, server: &str, dir: &Path) -> std::io::Result<PathBuf> {
     let server: String = server.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).take(60).collect();
     let path = dir.join(format!("state-{server}-{}.json", saves::stamp()));
@@ -160,28 +106,15 @@ pub fn save_key(rom_id: i64, emulator: &str) -> String {
     format!("{rom_id}:{emulator}")
 }
 
-/// The channel this app syncs a game through. RomM's own name for the channel a game's autosave
-/// slot maps to; the app has no named channels of its own.
 pub const DEFAULT_CHANNEL: &str = "default";
 
 pub fn channel_key(rom_id: i64) -> String {
     format!("{rom_id}:{DEFAULT_CHANNEL}")
 }
 
-/// A game's channel as this device last knew it: which snapshot it holds (pushed or applied), and the
-/// hashes of the save in it. What a sync decides against (see `snapshot_sync::decide`).
-///
-/// A record is written only by a sync that has exchanged a snapshot with the channel, so a game that has
-/// one holds a snapshot. A game with none has not been through snapshot sync, and is seeded from what the
-/// older engine last exchanged (`snapshot_sync::seed_held`); nothing else may write an empty one, or that
-/// game is never seeded.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChannelRecord {
-    /// The channel's id on the server. A channel this device has not written to yet gets an id here
-    /// first; the server creates it with the first push.
     pub channel_id: String,
-    /// The ROM file the channel is keyed to. A channel whose file changed (the library was rescanned)
-    /// is not this one any more.
     pub rom_file_id: i64,
     #[serde(default)]
     pub held_snapshot_id: Option<i64>,
@@ -189,11 +122,8 @@ pub struct ChannelRecord {
     pub held_content_hash: Option<String>,
     #[serde(default)]
     pub held_identity_hash: Option<String>,
-    /// The held snapshot is a hardcore one.
     #[serde(default)]
     pub held_hardcore: bool,
-    /// Changes made since were made in a hardcore session and haven't been pushed yet, so a later
-    /// sync, no longer right after that session, still pushes them as hardcore.
     #[serde(default)]
     pub pending_hardcore: bool,
 }
@@ -203,19 +133,10 @@ pub fn state_key(rom_id: i64, emulator: &str, name: &str) -> String {
 }
 
 impl State {
-    /// The record for `emulator`'s save of `rom_id`, created if there is none yet.
     pub fn save_record(&mut self, rom_id: i64, emulator: &str) -> &mut SaveRecord {
         self.saves.entry(save_key(rom_id, emulator)).or_default()
     }
 
-    /// Whether the save this install last exchanged for `rom_id` was a hardcore one, and whether
-    /// changes made since, in a hardcore session, still wait to be exchanged.
-    ///
-    /// Each engine keeps this in its own record, the older sync in the save's (`saves`) and snapshot
-    /// sync in the game's channel record (`channels`), and each tells the other when it changes
-    /// (`note_exchanged`, `note_pending`), so that it doesn't matter which one ran last, or which
-    /// runs next. An install that has only ever used the older one has no channel record yet; what it
-    /// knows is in the older record, and that is the answer.
     pub fn hardcore_memory(&self, rom_id: i64, emulator: &str) -> (bool, bool) {
         if let Some(c) = self.channels.get(&channel_key(rom_id)) {
             return (c.held_hardcore, c.pending_hardcore);
@@ -223,9 +144,6 @@ impl State {
         self.saves.get(&save_key(rom_id, emulator)).map_or((false, false), |r| (r.hardcore, r.pending_hardcore))
     }
 
-    /// An exchange with the server has just made the save this install holds for `rom_id` a hardcore
-    /// one, or not, and left nothing pending. Both engines' records are told, but only the older one
-    /// is made for a casual save: nothing needs remembering of that.
     pub fn note_exchanged(&mut self, rom_id: i64, emulator: &str, hardcore: bool) {
         let key = save_key(rom_id, emulator);
         if hardcore || self.saves.contains_key(&key) {
@@ -239,9 +157,6 @@ impl State {
         }
     }
 
-    /// Changes to the save of `rom_id` were made in a hardcore session (or, with `false`, a casual
-    /// one) and have not been exchanged yet. Both engines' records are told, where one exists; the
-    /// older one is only made for a hardcore session.
     pub fn note_pending(&mut self, rom_id: i64, emulator: &str, pending: bool) {
         let key = save_key(rom_id, emulator);
         if pending || self.saves.contains_key(&key) {
@@ -252,25 +167,11 @@ impl State {
         }
     }
 
-    /// A save was exchanged with the server (uploaded, downloaded, or found to be the same): this
-    /// install and the server hold one save now. Remembers it in the older engine's record, so later
-    /// changes are measured from it, and tells both engines' records whether it is a hardcore one and
-    /// that nothing is left pending. Everything that exchanges a save ends here, so the two records
-    /// cannot be left disagreeing because one site remembered to tell the other and one did not.
     pub fn save_exchanged(&mut self, rom_id: i64, emulator: &str, hash: &str, save_id: Option<i64>, server_updated_at: Option<String>, hardcore: bool) {
         self.save_record(rom_id, emulator).mark_synced(hash, save_id, server_updated_at);
         self.note_exchanged(rom_id, emulator, hardcore);
     }
 
-    /// Snapshot sync's exchange of `rom_id` ended with this install holding `held` (its `pending_hardcore`
-    /// is ignored: an exchange leaves nothing pending). `saved` is the save inside the snapshot, as
-    /// `save_exchanged` takes it, when the snapshot has one that names its hash.
-    ///
-    /// A snapshot with no such save (one of states alone, or a save the server gave no hash for) leaves
-    /// the older record's hashes alone, since there is nothing to measure from, but its hardcore memory is
-    /// still brought into line with the channel's. It was not: the older engine then went on believing
-    /// what it had been told before, and a hardcore marker (or a pending one) that the channel had let
-    /// go of survived in the record the older engine reads.
     pub fn snapshot_held(&mut self, rom_id: i64, emulator: &str, held: ChannelRecord, saved: Option<(&str, Option<i64>, Option<String>)>) {
         let hardcore = held.held_hardcore;
         self.channels.insert(channel_key(rom_id), ChannelRecord { pending_hardcore: false, ..held });
@@ -280,26 +181,6 @@ impl State {
         }
     }
 
-    /// Whether what is about to be pushed for `rom_id` counts as hardcore: the one answer for both
-    /// engines (each used to have its own copy of this, reading a different record).
-    ///
-    /// - Unchanged since it was last exchanged (`changed` is false): it is what that exchange made it.
-    /// - Changed during the play session that has just ended: hardcore when the emulator was set to
-    ///   play in hardcore mode (`session_is_hardcore`, only asked here). Remembered at once, so that a
-    ///   failed upload doesn't lose it.
-    /// - Changed outside a session (another program, or an upload that failed earlier): hardcore only
-    ///   if the session that made the changes was, as remembered. Nothing else can show a save was made
-    ///   in hardcore, and a casual save must never be passed off as one.
-    ///
-    /// What was made of the save before is whatever the engine that last exchanged it remembered
-    /// (`hardcore_memory`), so it counts on the first sync of a game the other engine had been syncing.
-    ///
-    /// The pending flag is kept by `note_pending`, in the save's own record and in the channel's if
-    /// there is one; it must not make one. A channel record says that this device has exchanged
-    /// something with the channel (see `ChannelRecord`), and the seed that lets a game the older engine
-    /// synced start from what it last exchanged is only asked while there is none. An empty record made
-    /// here took the seed away for good, and the retry of a failed push then found a conflict where
-    /// there was none.
     pub fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, changed: bool, in_session: bool, session_is_hardcore: impl FnOnce() -> bool) -> bool {
         let (was, pending) = self.hardcore_memory(rom_id, emulator);
         if !changed {
@@ -308,14 +189,11 @@ impl State {
         if !in_session {
             return pending;
         }
-        // A casual session adds nothing to remember; only a hardcore one has something to.
         let hardcore = session_is_hardcore();
         self.note_pending(rom_id, emulator, hardcore);
         hardcore
     }
 
-    /// The content hash of what the older (slot-based) sync last exchanged for `emulator`'s save of
-    /// `rom_id`, if it ever did. Unlike `save_record` this creates nothing, so asking is free.
     pub fn last_synced_hash(&self, rom_id: i64, emulator: &str) -> Option<&str> {
         self.saves.get(&save_key(rom_id, emulator)).and_then(|r| r.last_hash.as_deref()).filter(|h| !h.is_empty())
     }
@@ -335,7 +213,6 @@ impl State {
         }
     }
 
-    /// Remember that `names` (flat state file names) belong to this game.
     pub fn attribute_states(&mut self, rom_id: i64, emulator: &str, names: &[String]) {
         if names.is_empty() {
             return;
@@ -346,8 +223,6 @@ impl State {
         list.dedup();
     }
 
-    /// Records `url` as this state's server if it has none, which is what a state from before servers
-    /// were recorded has: it is taken to be that of the server now signed in to. `true` if it did.
     pub fn adopt_server(&mut self, url: &str) -> bool {
         if self.server.is_some() {
             return false;
@@ -356,45 +231,22 @@ impl State {
         true
     }
 
-    /// The server this state is of, if that is not the one at `url`. One that records none is nobody
-    /// else's: a login adopts it.
     fn other_server(&self, url: &str) -> Option<&str> {
         self.server.as_deref().filter(|recorded| *recorded != url)
     }
 
-    /// Whether a login to `url` would start this state afresh (see `bind_server`): what a login asks
-    /// before it commits to that, since work still running for the old server would write its
-    /// records into the new one's state when it ended.
     pub fn is_of_another_server(&self, url: &str) -> bool {
         self.other_server(url).is_some()
     }
 
-    /// Makes this state belong to the server at `url`, which is what a successful login to that address
-    /// calls for, and saves it to `state_path`. What to tell the player comes back, if anything.
-    ///
-    /// * Its server is `url`: nothing changes.
-    /// * It has none (see `adopt_server`): it is taken to be `url`'s, and nothing is lost.
-    /// * It is another server's: ids that mean one game on that server mean another on this one, so
-    ///   nothing in it may be used. The state starts afresh, with only `url` recorded. The player's
-    ///   game files are not touched, only this app's list of them and its sync records; a copy of
-    ///   what is dropped goes in `copies_dir`, in case the address was only a new way to reach the same
-    ///   server and the records are wanted. The file is replaced, not merged into: a record another
-    ///   program has written there for the old server goes too.
-    ///
-    /// A copy that can't be kept, or a state that can't be saved, is a note, not a reason to stay on
-    /// the old server's state.
     pub fn bind_server(&mut self, url: &str, state_path: &Path, copies_dir: &Path) -> Vec<String> {
         let Some(from) = self.other_server(url).map(str::to_string) else {
             if self.adopt_server(url) {
-                // Saved at once: the next login may come after a restart, and by then this must be known.
                 let _ = self.save(state_path);
             }
             return vec![];
         };
         let copy = keep_copy(self, &from, copies_dir);
-        // Struct update keeps a table added to `State` later in the reset without anyone remembering it.
-        // The merge base stays, so that if the file can't be written below, a later `save` still sees
-        // every record as deleted by this side.
         *self = State { server: Some(url.to_string()), base: self.base.take(), ..State::default() };
 
         let mut note = format!(
@@ -411,10 +263,6 @@ impl State {
         notes
     }
 
-    /// Writes this state to `path` as it is, over what is there, instead of merging with it as `save`
-    /// does. `save` keeps a record another program added that this copy has never seen, which is right
-    /// for a state that carries on from the file's and wrong for one that replaces it: whatever the
-    /// file holds is of a server this state is not.
     fn replace_on_disk(&mut self, path: &Path) -> Result<()> {
         let _lock = FileLock::acquire(path, LOCK_WAIT);
         let mine = serde_json::to_value(&*self)?;
@@ -423,13 +271,10 @@ impl State {
         Ok(())
     }
 
-    /// `load`, for a program that knows which server it is signed in to (`None`: none): a state that
-    /// records no server (see `adopt_server`) takes that one, and keeps it on disk from then on.
     pub fn load_for(path: &Path, signed_in_to: Option<&str>) -> Result<State> {
         let mut state = State::load(path)?;
         if let Some(url) = signed_in_to {
             if state.adopt_server(url) {
-                // Best effort: the next load, or the next login, adopts it again.
                 let _ = state.save(path);
             }
         }
@@ -446,16 +291,10 @@ impl State {
         Ok(state)
     }
 
-    /// This state as a JSON document: the form `merge3` works on. Everything that is compared goes
-    /// through here, so a field a file lacks or an old version wrote is the same on every side.
     fn snapshot(&self) -> Option<serde_json::Value> {
         serde_json::to_value(self).ok()
     }
 
-    /// Writes this state to `path`, keeping what another program saved there since this one last
-    /// read or wrote it: under a lock, the file is read again and merged with this copy record by
-    /// record (see `shared::merge3`), and this copy takes on the result. Without that, the desktop
-    /// app and the CLI overwrote each other's installs and sync records with whatever they had loaded.
     pub fn save(&mut self, path: &Path) -> Result<()> {
         let _lock = FileLock::acquire(path, LOCK_WAIT);
         let mine = serde_json::to_value(&*self)?;
@@ -465,7 +304,6 @@ impl State {
             .and_then(|state| state.snapshot());
         let merged = match on_disk {
             Some(theirs) => merge3(self.base.as_ref().unwrap_or(&serde_json::Value::Null), &mine, &theirs),
-            // Nothing there, or nothing readable: this copy is all there is.
             None => mine,
         };
         write_atomic(path, &serde_json::to_vec_pretty(&merged)?)?;
@@ -476,14 +314,10 @@ impl State {
         Ok(())
     }
 
-    /// A copy to do slow work on (a sync that waits on the network) so the original is not locked
-    /// meanwhile.
     pub fn fork(&self) -> Fork {
         Fork { state: self.clone(), started_from: self.snapshot().unwrap_or_default() }
     }
 
-    /// Takes what a fork changed into this state, record by record, and leaves alone whatever was
-    /// changed here while the fork was away (an install that finished, a game uninstalled).
     pub fn join(&mut self, fork: Fork) {
         let (Some(theirs), Some(mine)) = (self.snapshot(), fork.state.snapshot()) else { return };
         let merged = merge3(&fork.started_from, &mine, &theirs);
@@ -515,7 +349,6 @@ mod tests {
 
     #[test]
     fn a_state_file_from_the_diff_era_still_loads() {
-        // The old record had `files` and `fingerprint`; they're gone but must not break loading.
         let old = r#"{"roms":{},"saves":{"7:ppsspp":{"files":["SAVEDATA/X/DATA.BIN"],"last_hash":"h","fingerprint":"f","server_save_id":5}}}"#;
         let s: State = serde_json::from_str(old).unwrap();
         assert_eq!(s.saves["7:ppsspp"].last_hash.as_deref(), Some("h"));
@@ -547,7 +380,6 @@ mod tests {
         r.mark_synced("h3", Some(1), None);
         let after = saves::iso(SystemTime::now());
         let t = r.server_updated_at.expect("a time is recorded");
-        // The format is fixed-width and zero-padded, so a string comparison is a time comparison.
         assert!(before <= t && t <= after, "{before} <= {t} <= {after}");
     }
 
@@ -577,12 +409,9 @@ mod tests {
         SaveRecord { last_hash: Some(hash.into()), ..Default::default() }
     }
 
-    // ---- a state belongs to one server --------------------------------------------------------
-
     const HOME: &str = "http://romm.lan:8080";
     const OTHER: &str = "https://romm.example.com";
 
-    /// Something in every table, so that a reset that forgets one shows.
     fn well_used(server: Option<&str>) -> State {
         let mut s = State { server: server.map(String::from), ..Default::default() };
         s.roms.insert(7, rom(7, "Zelda"));
@@ -635,7 +464,6 @@ mod tests {
         s.save(&path).unwrap();
         assert!(s.bind_server(HOME, &path, &copies).is_empty(), "nothing to tell the player");
         assert_eq!(s.roms.len(), 1, "and nothing lost");
-        // And it is on disk, so that a restart before the next login still knows.
         let back = State::load(&path).unwrap();
         assert_eq!((back.server.as_deref(), back.roms.len()), (Some(HOME), 1));
     }
@@ -650,11 +478,8 @@ mod tests {
 
         let notes = s.bind_server(OTHER, &path, &copies);
 
-        // Nothing of the old server is left in any table, and nothing but the new server is recorded.
         assert_eq!(serde_json::to_value(&s).unwrap(), nothing_but(OTHER));
-        // That is what is on disk, too, not only in memory.
         assert_eq!(serde_json::to_value(State::load(&path).unwrap()).unwrap(), nothing_but(OTHER));
-        // The player is told, with both servers named, and where the old records went.
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains(HOME) && notes[0].contains("afresh") && notes[0].contains("weren't touched"), "{notes:?}");
         let kept: Vec<_> = std::fs::read_dir(&copies).unwrap().map(|e| e.unwrap().path()).collect();
@@ -682,12 +507,9 @@ mod tests {
     fn a_state_is_of_another_server_only_when_it_records_a_different_one() {
         assert!(!well_used(Some(HOME)).is_of_another_server(HOME));
         assert!(well_used(Some(HOME)).is_of_another_server(OTHER));
-        // One that records none is nobody else's: logging in adopts it (see `adopt_server`).
         assert!(!well_used(None).is_of_another_server(HOME));
     }
 
-    /// The question a login asks before it commits to a switch must have the same answer as what the
-    /// login then does: a switch that is refused is one `bind_server` would have made, and the reverse.
     #[test]
     fn what_a_login_asks_agrees_with_what_it_then_does() {
         let t = tempfile::tempdir().unwrap();
@@ -701,8 +523,6 @@ mod tests {
 
     #[test]
     fn records_the_other_program_wrote_for_the_old_server_meanwhile_do_not_survive_the_switch() {
-        // The app and the CLI share the file. The CLI syncs a save for the old server after the app has
-        // loaded, and then the app logs in to another server: the old server's records are all dropped.
         let t = tempfile::tempdir().unwrap();
         let (path, copies) = (t.path().join("state.json"), t.path().join("copies"));
         let (mut app, mut cli) = two_programs(&path, |s| *s = well_used(Some(HOME)));
@@ -721,15 +541,12 @@ mod tests {
         let path = t.path().join("state.json");
         well_used(None).save(&path).unwrap();
 
-        // Not signed in: nothing to adopt, and nothing written.
         assert_eq!(State::load_for(&path, None).unwrap().server, None);
         assert_eq!(State::load(&path).unwrap().server, None);
 
-        // Signed in: adopted, and kept.
         assert_eq!(State::load_for(&path, Some(HOME)).unwrap().server.as_deref(), Some(HOME));
         assert_eq!(State::load(&path).unwrap().server.as_deref(), Some(HOME));
 
-        // A state that records a server keeps it: loading is never what switches servers.
         let s = State::load_for(&path, Some(OTHER)).unwrap();
         assert_eq!((s.server.as_deref(), s.roms.len()), (Some(HOME), 1));
     }
@@ -746,7 +563,6 @@ mod tests {
         assert_eq!(serde_json::to_value(&s).unwrap(), nothing_but(HOME));
     }
 
-    /// Two programs that have both read the file, as the app and the CLI do at start.
     fn two_programs(path: &Path, start: impl FnOnce(&mut State)) -> (State, State) {
         let mut first = State::default();
         start(&mut first);
@@ -761,7 +577,6 @@ mod tests {
         let (mut app, mut cli) = two_programs(&p, |s| {
             s.roms.insert(1, rom(1, "One"));
         });
-        // The CLI installs a game and syncs another; then the app, which has not seen that, saves.
         cli.roms.insert(2, rom(2, "Two"));
         cli.saves.insert(save_key(1, "x"), synced("cli"));
         cli.save(&p).unwrap();
@@ -772,7 +587,6 @@ mod tests {
         assert!(on_disk.roms.contains_key(&2), "the CLI's install must survive the app's save");
         assert_eq!(on_disk.saves[&save_key(1, "x")].last_hash.as_deref(), Some("cli"));
         assert_eq!(on_disk.saves[&save_key(9, "y")].last_hash.as_deref(), Some("app"));
-        // And the app now knows about it too, without having to be restarted.
         assert!(app.roms.contains_key(&2));
     }
 
@@ -826,7 +640,6 @@ mod tests {
 
     #[test]
     fn many_programs_saving_at_once_lose_nothing() {
-        // Every writer has read the (empty) file before any of them saves: the lost-update case.
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("state.json");
         State::default().save(&p).unwrap();
@@ -860,10 +673,8 @@ mod tests {
         live.roms.insert(1, rom(1, "One"));
         live.roms.insert(2, rom(2, "Two"));
         let mut work = live.fork();
-        // Meanwhile the live state changes (an install finishes, a game is uninstalled)...
         live.roms.insert(3, rom(3, "Three"));
         live.roms.remove(&2);
-        // ...and the slow work records a sync for game 1 and attributes some state files.
         work.state.saves.insert(save_key(1, "x"), synced("synced"));
         work.state.set_sigil_state("route", &[1, 2, 3]);
         live.join(work);
@@ -918,8 +729,6 @@ mod tests {
         assert!(!rec.pending_hardcore);
     }
 
-    // -- how hardcore is remembered across the two sync engines -------------------------------------
-
     fn with_channel(st: &mut State, held: bool, pending: bool) {
         st.channels.insert(channel_key(7), ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_hardcore: held, pending_hardcore: pending, ..Default::default() });
     }
@@ -965,7 +774,6 @@ mod tests {
         let mut st = State::default();
         st.note_exchanged(7, "snes9x", false);
         assert!(st.saves.is_empty() && st.channels.is_empty());
-        // The channel record is never made here (it needs the channel's id), only told.
         st.note_exchanged(7, "snes9x", true);
         assert_eq!(st.saves.len(), 1);
         assert!(st.channels.is_empty());
@@ -985,27 +793,13 @@ mod tests {
         assert!(casual_only.saves.is_empty(), "a casual session adds nothing to remember");
     }
 
-    // -- the two engines' hardcore memory, against a model of what it is meant to be ----------------
-    //
-    // The memory is kept twice (`SaveRecord`, `ChannelRecord`) and told to both by hand, so the example
-    // tests above can pass while some order of events leaves the two apart. These drive every way the
-    // real code changes it, in every order up to a length, and compare with a model that has one
-    // memory and no records at all.
-
-    /// Everything that changes the memory, as the engines do it.
     #[derive(Clone, Copy, Debug)]
     enum Op {
-        /// `note_exchanged` alone.
         Exchanged(bool),
-        /// `note_pending` alone.
         Pending(bool),
-        /// The older engine exchanged a save (`save_exchanged`).
         OlderExchange(bool),
-        /// Snapshot sync exchanged one that holds a save (`snapshot_held` with one).
         SnapshotWithSave(bool),
-        /// Snapshot sync exchanged one with no save to speak of: states alone, or no hash.
         SnapshotNoSave(bool),
-        /// Either engine asks whether a push is hardcore (`push_is_hardcore`).
         Push { changed: bool, in_session: bool, session_is_hardcore: bool },
     }
 
@@ -1022,10 +816,8 @@ mod tests {
         ops
     }
 
-    /// The memory with nothing to keep in step: `(held, pending)`.
     type Model = (bool, bool);
 
-    /// What `op` does to the model, and what a push is told if `op` is one.
     fn model_step(m: &mut Model, op: Op) -> Option<bool> {
         match op {
             Op::Exchanged(h) | Op::OlderExchange(h) | Op::SnapshotWithSave(h) | Op::SnapshotNoSave(h) => *m = (h, false),
@@ -1058,7 +850,6 @@ mod tests {
         None
     }
 
-    /// Both records say what the model does, or are not there because the model has nothing to say.
     fn check(st: &State, m: Model, history: &[Op]) {
         assert_eq!(st.hardcore_memory(7, "snes9x"), m, "the answer, after {history:?}");
         match st.saves.get(&save_key(7, "snes9x")) {
@@ -1103,7 +894,6 @@ mod tests {
     #[test]
     fn long_random_runs_of_events_do_too() {
         let ops = all_ops();
-        // A fixed generator, so a failure is the same failure next time.
         let mut x: u64 = 0x2545_F491_4F6C_DD1D;
         let mut next = move || {
             x ^= x << 13;
@@ -1119,8 +909,6 @@ mod tests {
 
     #[test]
     fn a_snapshot_with_no_save_in_it_still_brings_the_older_record_into_line_with_the_channel() {
-        // The sequence that used to leave them apart: a hardcore session's changes were left pending
-        // (the upload failed), then snapshot sync caught up with a snapshot that had no save in it.
         let mut st = State::default();
         st.note_pending(7, "snes9x", true);
         st.note_exchanged(7, "snes9x", true);
@@ -1134,8 +922,6 @@ mod tests {
 
     #[test]
     fn a_push_is_not_hardcore_just_because_the_other_engine_was() {
-        // Both engines ask the same question now, and the answer is the one memory's: a game the older
-        // engine last exchanged as hardcore, pushed by snapshot sync next, and the other way round.
         for (older_first, expect) in [(true, true), (false, false)] {
             let mut st = State::default();
             if older_first {
@@ -1144,17 +930,12 @@ mod tests {
                 let held = ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_snapshot_id: Some(1), held_hardcore: expect, ..Default::default() };
                 st.snapshot_held(7, "snes9x", held, Some(("h", Some(1), None)));
             }
-            // Nothing changed since: it is what that exchange made it, whichever engine asks.
             assert_eq!(st.push_is_hardcore(7, "snes9x", false, false, || unreachable!("no session asked")), expect);
         }
     }
 
     #[test]
     fn records_that_already_disagree_on_disk_are_settled_by_the_channel_for_either_engine() {
-        // State files written before the two were kept in step can hold a channel that let go of
-        // hardcore and an older record that did not. The channel is the newer of the two, so a push is
-        // judged by it whichever engine asks (the older engine used to read its own record only, and
-        // passed a casual save off as hardcore).
         let mut st = State::default();
         *st.save_record(7, "snes9x") = SaveRecord { hardcore: true, pending_hardcore: true, ..Default::default() };
         st.channels.insert(channel_key(7), ChannelRecord { channel_id: "c".into(), rom_file_id: 1, held_hardcore: false, pending_hardcore: false, ..Default::default() });

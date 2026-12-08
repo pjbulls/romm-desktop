@@ -16,9 +16,6 @@ interface Props {
 
 export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
   const { jobs, installed, revision, push, setInstalled } = useStore();
-  // A game with several versions (regions, revisions) opens on the one that's installed, else on the
-  // primary the server chose. Each version is its own ROM, so everything below runs on `id`, the
-  // selected one: install, play, sync, saves, states and achievements are all per version.
   const [id, setId] = useState(() => initialCopy(game, installed));
   const job = jobs[id];
   const rev = revision[id] ?? 0;
@@ -27,7 +24,6 @@ export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
   const [confirmRemove, setConfirmRemove] = useState(false);
   const panel = useRef<HTMLElement | null>(null);
   const isInstalled = isCopyInstalled(game, id, installed);
-  // The list knows the primary version's size; the others' are fetched when the panel opens.
   const [sizes, setSizes] = useState<Record<number, VersionSize>>({});
   const info = copyInfo(game, id, sizes);
 
@@ -52,11 +48,8 @@ export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
     setConfirmRemove(false);
   };
 
-  // Refetch when the game is installed/removed or a job on it finishes.
   useEffect(refresh, [refresh, rev, isInstalled]);
 
-  // Focus moves into the panel when it opens, then to Play/Install once that button is usable
-  // (also after an install finishes and the Install button is replaced).
   useEffect(() => { panel.current?.focus(); }, []);
   useEffect(() => {
     const root = panel.current;

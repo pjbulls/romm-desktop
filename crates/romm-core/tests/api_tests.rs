@@ -45,11 +45,8 @@ async fn bad_pair_code_surfaces_status() {
     assert!(err.to_string().contains("Invalid or expired code"));
 }
 
-/// What a failing call reports of the server's reply: the status, and at most the first 500 bytes of
-/// the body, cut where a character ends. (A cut inside a character used to panic the request.)
 async fn error_body_of(body: String) -> String {
     let server = MockServer::start().await;
-    // 404, not a 5xx: those are retried, which would only slow these tests down.
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(404).set_body_string(body)).mount(&server).await;
     match authed(&server).heartbeat().await.unwrap_err() {
         romm_core::Error::Status { status, body, .. } => {
@@ -72,21 +69,18 @@ async fn a_long_error_body_is_cut_at_500_bytes() {
 
 #[tokio::test]
 async fn an_error_body_cut_inside_a_two_byte_character_backs_up_to_the_character_before() {
-    // `é` is bytes 499 and 500: byte 500 is not where a character starts.
     let body = format!("{}é{}", "a".repeat(499), "b".repeat(100));
     assert_eq!(error_body_of(body).await, "a".repeat(499));
 }
 
 #[tokio::test]
 async fn an_error_body_cut_inside_a_four_byte_character_backs_up_to_the_character_before() {
-    // The emoji is bytes 497 to 500, so the cut at 500 lands inside it.
     let body = format!("{}🎮{}", "a".repeat(497), "b".repeat(100));
     assert_eq!(error_body_of(body).await, "a".repeat(497));
 }
 
 #[tokio::test]
 async fn a_character_that_ends_exactly_at_the_limit_is_kept() {
-    // `é` is bytes 498 and 499, so the first 500 bytes end right after it.
     let body = format!("{}é{}", "a".repeat(498), "b".repeat(100));
     let got = error_body_of(body).await;
     assert_eq!(got.len(), 500);
@@ -148,8 +142,6 @@ async fn roms_sends_the_platform_and_the_page_it_is_asked_for() {
 
 #[tokio::test]
 async fn library_stops_at_the_total_instead_of_asking_for_an_empty_page() {
-    // A listing whose size is an exact multiple of the page size ends on a full page. The total says so,
-    // so there is no request for a page that can only be empty.
     let server = MockServer::start().await;
     let all: Vec<Value> = (1..=500).map(rom_json).collect();
     Mock::given(method("GET"))
@@ -180,7 +172,6 @@ async fn search_term_is_sent() {
 async fn library_fetches_every_page_grouped_without_files_and_without_duplicates() {
     let server = MockServer::start().await;
     let first: Vec<Value> = (1..=500).map(rom_json).collect();
-    // Page two repeats id 500 (the library changed between requests) and adds two more.
     let second: Vec<Value> = vec![rom_json(500), rom_json(501), rom_json(502)];
     Mock::given(method("GET"))
         .and(path("/api/roms"))
@@ -276,7 +267,6 @@ async fn rom_sizes_reads_each_rom_once_in_order_and_skips_the_ones_that_fail() {
     Mock::given(method("GET")).and(path("/api/roms/2")).respond_with(ResponseTemplate::new(404)).expect(1).mount(&server).await;
     let c = RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap();
 
-    // 3 comes before 1, and 1 is asked for twice, 2 doesn't exist.
     let got = c.rom_sizes(&[3, 2, 1, 3, 1]).await;
     assert_eq!(
         got,
@@ -382,10 +372,6 @@ async fn device_registration_is_sent_as_documented() {
     assert_eq!(body["client"], "romm-desktop");
 }
 
-// RomM's auth updates the token's "last seen" rows on every request; two requests arriving
-// together race on MariaDB with snapshot isolation and one gets a 500. API calls must therefore
-// take turns, including across clones of the client (the app hands a clone to every command).
-// Each response is delayed 300 ms, so serial calls take >= 600 ms and parallel ones ~300 ms.
 async fn slow_empty_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -419,13 +405,6 @@ async fn clones_share_the_same_turn_order() {
     assert!(started.elapsed() >= std::time::Duration::from_millis(580), "clones overlapped: {:?}", started.elapsed());
 }
 
-// ---- RomM's auth step can fail a request that did nothing wrong ---------------------------------
-//
-// With MariaDB's snapshot isolation, two requests on one client token that arrive together can race
-// to update `client_tokens.last_used_at`; the loser gets an HTTP 500 ("Record has changed since last
-// read in table 'client_tokens'") before its handler has run at all. Calls that are safe to make
-// twice are therefore repeated; nothing that could be stored twice ever is.
-
 fn authed(server: &MockServer) -> RommClient {
     RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap()
 }
@@ -434,7 +413,6 @@ fn negotiate_req() -> romm_core::api::types::NegotiateRequest {
     romm_core::api::types::NegotiateRequest { device_id: "dev".into(), saves: vec![], rom_ids: vec![969], restore_unlisted: false, emulators: None }
 }
 
-/// The 500 RomM sent (its body is just this text, so nothing else tells the cause apart).
 fn glitch() -> ResponseTemplate {
     ResponseTemplate::new(500).set_body_string("Internal Server Error")
 }
@@ -446,7 +424,6 @@ async fn count(server: &MockServer, m: &str, p: &str) -> usize {
 #[tokio::test]
 async fn a_negotiate_that_hits_the_auth_race_is_simply_made_again() {
     let server = MockServer::start().await;
-    // What the log showed: a 500 at 20:45:18, though the same call had worked at 20:43:35.
     Mock::given(method("POST")).and(path("/api/sync/negotiate")).respond_with(glitch()).up_to_n_times(1).mount(&server).await;
     Mock::given(method("POST"))
         .and(path("/api/sync/negotiate"))
@@ -514,8 +491,6 @@ async fn an_upload_is_never_repeated_because_it_could_be_stored_twice() {
 
 #[tokio::test]
 async fn a_slow_retry_never_overlaps_the_next_request() {
-    // The turn-taking lock is held per attempt, not across the wait, so a retry does not freeze other
-    // calls, and two calls never reach RomM's auth together.
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(glitch()).up_to_n_times(1).mount(&server).await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
@@ -524,10 +499,6 @@ async fn a_slow_retry_never_overlaps_the_next_request() {
     assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
 }
 
-// ---- the desktop app and the CLI share one token, in two processes -------------------------------
-
-/// Records when each request reaches the server, and answers slowly, so that two requests that
-/// were sent together show up as arriving together.
 #[derive(Clone, Default)]
 struct Arrivals(std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>);
 
@@ -541,7 +512,6 @@ impl wiremock::Respond for Arrivals {
 async fn two_programs_call_at_once(server: &MockServer, lock: Option<&std::path::Path>) -> std::time::Duration {
     let arrivals = Arrivals::default();
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(arrivals.clone()).mount(server).await;
-    // Two separate clients: each has its own in-process lock, exactly as the app and the CLI do.
     let make = || {
         let c = authed(server);
         match lock {
@@ -566,7 +536,6 @@ async fn two_programs_sharing_a_lock_file_reach_the_server_one_after_the_other()
 
 #[tokio::test]
 async fn without_a_shared_lock_two_programs_do_arrive_together() {
-    // The control: this is the collision that made RomM answer 500, and what the test above rules out.
     let gap = two_programs_call_at_once(&MockServer::start().await, None).await;
     assert!(gap < std::time::Duration::from_millis(150), "{gap:?}");
 }
@@ -579,7 +548,6 @@ async fn a_lock_file_that_cannot_be_used_never_holds_a_request_up() {
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
     let started = std::time::Instant::now();
-    // A "folder" that is really a file, so the lock file cannot be created.
     authed(&server).with_process_lock(not_a_dir.join("api.lock")).heartbeat().await.expect("the request goes ahead without the lock");
     assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
 }
@@ -588,7 +556,6 @@ async fn a_lock_file_that_cannot_be_used_never_holds_a_request_up() {
 async fn a_lock_that_is_never_let_go_only_delays_a_request_a_little() {
     let dir = tempfile::tempdir().unwrap();
     let lock = dir.path().join("api.lock");
-    // Some other program holds it for good (it hung, say).
     let held = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock).unwrap();
     held.lock().unwrap();
 
@@ -603,7 +570,6 @@ async fn a_lock_that_is_never_let_go_only_delays_a_request_a_little() {
 
 #[tokio::test]
 async fn the_lock_is_free_again_as_soon_as_a_request_has_its_headers() {
-    // Not held across the body: a second request is not kept waiting for a long download.
     let dir = tempfile::tempdir().unwrap();
     let lock = dir.path().join("api.lock");
     let server = MockServer::start().await;
@@ -611,9 +577,6 @@ async fn the_lock_is_free_again_as_soon_as_a_request_has_its_headers() {
     let c = authed(&server).with_process_lock(&lock);
     c.heartbeat().await.unwrap();
     let probe = std::fs::OpenOptions::new().read(true).write(true).open(&lock).unwrap();
-    // Look for a moment, not once: a process another test is starting (the two-real-processes tests do)
-    // holds a copy of every file this one has open until it execs, and a lock lives as long as any copy
-    // does. Held "for good" is what this rules out, and that still fails after the wait.
     let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match probe.try_lock() {
@@ -624,11 +587,6 @@ async fn the_lock_is_free_again_as_soon_as_a_request_has_its_headers() {
     }
 }
 
-// ---- two real processes ------------------------------------------------------------------------
-
-/// Not a test of its own: the body the child processes below run (they start this binary with `--ignored`).
-/// Ignored so that a normal run does not count it as a test that passed; run on its own, without the
-/// variables the parents set, it fails rather than quietly doing nothing.
 #[tokio::test]
 #[ignore = "the body the two_real_processes_* tests run in child processes, not a test of its own"]
 async fn child_process_makes_a_call() {
@@ -640,7 +598,6 @@ async fn child_process_makes_a_call() {
         Ok(p) if !p.is_empty() => client.with_process_lock(p),
         _ => client,
     };
-    // Everyone starts together, however long each process took to come up.
     let at = std::time::UNIX_EPOCH + std::time::Duration::from_millis(start_at.parse().unwrap());
     if let Ok(wait) = at.duration_since(std::time::SystemTime::now()) {
         tokio::time::sleep(wait).await;
@@ -685,8 +642,6 @@ async fn two_real_processes_without_it_collide_which_is_what_romm_choked_on() {
     assert!(gap < std::time::Duration::from_millis(200), "{gap:?}");
 }
 
-// ---- a server that stops answering must not stop everything else --------------------------------
-
 fn save_stored() -> Value {
     json!({"id": 1, "rom_id": 1, "file_name": "a.zip", "file_size_bytes": 3, "emulator": null, "slot": null, "content_hash": null})
 }
@@ -708,7 +663,6 @@ async fn a_server_that_never_answers_fails_the_call_instead_of_waiting_for_ever(
 
 #[tokio::test]
 async fn a_stalled_call_does_not_keep_the_next_one_waiting_for_its_turn() {
-    // The turn is held while waiting for headers. Unbounded, one dead request froze all the rest.
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/platforms")).respond_with(ResponseTemplate::new(200).set_body_json(json!([])).set_delay(std::time::Duration::from_secs(30))).mount(&server).await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
@@ -723,8 +677,6 @@ async fn a_stalled_call_does_not_keep_the_next_one_waiting_for_its_turn() {
 
 #[tokio::test]
 async fn pairing_with_a_server_that_never_answers_fails_too() {
-    // `exchange_pair_code` has no client to configure, so check the shared path another way: a
-    // refused connection returns at once and does not hang (the connect timeout bounds the rest).
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     drop(listener);
@@ -735,8 +687,6 @@ async fn pairing_with_a_server_that_never_answers_fails_too() {
 
 #[tokio::test]
 async fn an_upload_gives_up_its_turn_while_the_body_is_still_going_out() {
-    // The server takes 1.5 s over the upload. Another call made meanwhile must not wait for all of
-    // it: it only has to come after the upload has *started* (when RomM's auth runs).
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored()).set_delay(std::time::Duration::from_millis(1500))).mount(&server).await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
@@ -750,10 +700,6 @@ async fn an_upload_gives_up_its_turn_while_the_body_is_still_going_out() {
     upload.await.unwrap().expect("the upload itself still completes");
 }
 
-/// `read_timeout` is, in `reqwest`, the time to the response *headers* as well as between body reads,
-/// and an upload's headers come only after its whole body has gone out and the server has dealt with
-/// it. So the client-wide read timeout (60 s in the app) used to cut off any upload that took longer
-/// than that, however steadily it was moving, and made the size-scaled `upload_limit` meaningless.
 #[tokio::test]
 async fn an_upload_may_outlast_the_read_timeout_that_ordinary_calls_have() {
     let server = MockServer::start().await;
@@ -794,8 +740,6 @@ fn state_stored() -> Value {
 
 #[tokio::test]
 async fn the_read_timeout_still_applies_to_ordinary_calls() {
-    // The upload exemption above must not loosen anything else: a server that goes quiet fails a
-    // plain call at the read timeout rather than holding it for the (much longer) upload limit.
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({})).set_delay(std::time::Duration::from_millis(1200))).mount(&server).await;
     let c = authed(&server).with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
@@ -806,8 +750,6 @@ async fn the_read_timeout_still_applies_to_ordinary_calls() {
 
 #[tokio::test]
 async fn an_upload_still_takes_its_turn_at_the_start() {
-    // Releasing early must not mean not queueing: while another call is waiting for headers, an
-    // upload does not start (two requests reaching RomM's auth together is the 500 the gate prevents).
     let server = slow_empty_server().await; // /api/platforms answers after 300 ms
     Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored())).mount(&server).await;
     let c = authed(&server);
@@ -825,12 +767,6 @@ async fn an_upload_still_takes_its_turn_at_the_start() {
     assert!(platforms_at < upload_at);
     assert!(started.elapsed() >= std::time::Duration::from_millis(290));
 }
-
-// ---- a snapshot's save is downloaded from an /api route, so it is an API call like any other ------
-//
-// `download_path` is `/api/saves/{id}/content?...`. It used to be fetched the way cover art is, which
-// goes round the turn-taking and the retry: it could overlap another request's auth step and fail with
-// the 500 both exist to prevent, and nothing made it again.
 
 const SAVE_PATH: &str = "/api/saves/50/content";
 const SAVE_DOWNLOAD: &str = "/api/saves/50/content?timestamp=t&name=Zelda.srm";
@@ -854,7 +790,6 @@ async fn a_snapshot_save_download_takes_its_turn_like_any_other_api_call() {
 #[tokio::test]
 async fn a_snapshot_save_download_that_hits_the_auth_race_is_made_again() {
     let server = MockServer::start().await;
-    // The query rides along and the token goes with every attempt.
     Mock::given(method("GET")).and(path(SAVE_PATH)).and(query_param("name", "Zelda.srm")).and(header("authorization", "Bearer rmm_t")).respond_with(glitch()).up_to_n_times(1).mount(&server).await;
     Mock::given(method("GET"))
         .and(path(SAVE_PATH))
@@ -878,9 +813,6 @@ async fn a_snapshot_save_the_server_refuses_is_an_error_not_an_empty_file() {
     assert_eq!(count(&server, "GET", SAVE_PATH).await, 1, "a 404 is not a glitch, so it is not repeated");
 }
 
-// -- what a heartbeat that can't be read says about the server ---------------------------------------
-
-/// `capabilities()` against a heartbeat that answers `answer`, with nothing known of the server before.
 async fn capabilities_after(answer: ResponseTemplate) -> romm_core::Result<romm_core::api::types::Capabilities> {
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(answer).mount(&server).await;
@@ -889,7 +821,6 @@ async fn capabilities_after(answer: ResponseTemplate) -> romm_core::Result<romm_
 
 #[tokio::test]
 async fn a_heartbeat_that_is_not_a_romm_one_means_an_older_server() {
-    // The server answered, with something no RomM heartbeat is: nothing to retry, and older ones are real.
     for answer in [
         ResponseTemplate::new(404),
         ResponseTemplate::new(403).set_body_string("blocked by the proxy"),
@@ -907,7 +838,6 @@ async fn a_heartbeat_that_gets_no_answer_is_an_error_not_an_older_server() {
         let err = capabilities_after(answer).await.expect_err("a server in trouble says nothing about what it can do");
         assert!(err.status().is_some(), "{status:?} -> {err:?}");
     }
-    // No connection at all.
     let nobody = RommClient::new("http://127.0.0.1:1", Some("rmm_t".into()), false).unwrap();
     assert!(nobody.capabilities().await.is_err());
 }
@@ -918,21 +848,11 @@ async fn a_heartbeat_read_once_is_not_forgotten_when_the_next_one_fails() {
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"SAVE_SYNC": {}}))).up_to_n_times(1).mount(&server).await;
     let c = authed(&server);
     assert!(c.capabilities().await.unwrap().snapshots);
-    // Within the cache's lifetime the server isn't asked again, so a failure after it changes nothing either.
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
     assert!(c.capabilities().await.unwrap().snapshots);
     assert_eq!(count(&server, "GET", "/api/heartbeat").await, 1);
 }
 
-// ---- the answer to an upload is read with a time limit too ------------------------------------------
-//
-// Uploads are sent with a client that has no read timeout (see `an_upload_may_outlast_the_read_timeout...`),
-// so the body of the answer, read after the headers, had no limit at all: a server that sent the headers and
-// then stopped held the sync that was waiting for it for ever.
-
-/// A server that answers each request with `body`, sent in `pieces` with `gap` between them. With
-/// `finish: false` it claims more than it sends and then says nothing more, with the connection open.
-/// (Not a `MockServer`: that delays a whole response, and what is wanted here is a stop *after* the headers.)
 fn drip_server(body: String, pieces: usize, gap: std::time::Duration, finish: bool) -> std::net::SocketAddr {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -942,7 +862,6 @@ fn drip_server(body: String, pieces: usize, gap: std::time::Duration, finish: bo
             let Ok(mut sock) = conn else { return };
             let body = body.clone();
             std::thread::spawn(move || {
-                // The request's headers; what it carries is of no interest.
                 let (mut seen, mut buf) = (Vec::new(), [0u8; 4096]);
                 while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
                     match sock.read(&mut buf) {
@@ -981,9 +900,6 @@ fn manifest() -> romm_core::api::types::Manifest {
     }
 }
 
-/// Every kind of upload, against `c`: each result, in the order of the calls. A call that has not come back
-/// after 5 seconds is reported as `None` instead of being waited for, so that a call with no time limit fails the
-/// test and does not hang it.
 async fn every_upload(c: &RommClient) -> Vec<Option<romm_core::Result<()>>> {
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
     let dir = tempfile::tempdir().unwrap();
@@ -1016,7 +932,6 @@ async fn a_server_that_stops_in_the_middle_of_its_answer_to_an_upload_fails_the_
 
 #[tokio::test]
 async fn an_answer_to_an_upload_that_keeps_coming_is_not_cut_off_however_long_it_takes() {
-    // Each wait is shorter than the read timeout, though all of them together are longer: it is going on, not stuck.
     let addr = drip_server(save_stored().to_string(), 5, std::time::Duration::from_millis(150), true);
     let c = RommClient::new(&format!("http://{addr}"), Some("rmm_t".into()), false).unwrap().with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
@@ -1028,9 +943,6 @@ async fn an_answer_to_an_upload_that_keeps_coming_is_not_cut_off_however_long_it
 
 #[tokio::test]
 async fn an_answer_to_an_upload_is_judged_as_before_once_it_has_been_read() {
-    // The answer is read in full before it is looked at; a refusal still reaches its caller as a status error with
-    // the server's words. (A 200 that is not JSON used to be reported as a network error, "error decoding response
-    // body", though the network had done its part; it is now said to be invalid JSON.)
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(409).set_body_string("slot taken")).mount(&server).await;
     Mock::given(method("PUT")).and(path("/api/saves/9")).respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>")).mount(&server).await;
@@ -1054,12 +966,8 @@ async fn a_snapshot_push_the_server_refuses_with_an_error_page_reports_a_bounded
     }
 }
 
-// ---- play time is not repeated ---------------------------------------------------------------------
-
 #[tokio::test]
 async fn play_time_is_reported_once_because_a_second_report_could_count_it_twice() {
-    // `send_retrying` is for calls that are safe to make twice. This one is not: a 502 or a 504 can come from
-    // a proxy after RomM took the report, and nothing in it tells the repeat from a new session.
     let play = romm_core::api::types::PlaySession {
         rom_id: 1,
         save_slot: None,

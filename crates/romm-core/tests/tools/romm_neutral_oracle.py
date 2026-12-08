@@ -59,8 +59,6 @@ def answer(platform, shape, members):
 NAMES = [
     "save.sram", "clock.rtc", "save.raw", "backup.ram", "cart.ram", "eeprom", "pak1", "pak2", "pak3", "pak4",
     "sram", "flash", "vmu_A1.bin", "vmu_D2.bin", "vmu_E1.bin", "vmu_A3.bin", "Game.srm", "dir/save.sram",
-    # What a cart's single-file unit is named after the content (RomM took `<stem>.srm` for some platforms in
-    # #5643), and the near misses of that rule: no stem, a folder, another case, another extension.
     "My Game.srm", ".srm", "dir/Game.srm", "Game.SRM", "Game.sav",
 ]
 COMBOS = [
@@ -75,8 +73,6 @@ if "--generate" in sys.argv:
     print("[")
     rows = []
     for p in platforms:
-        # Each name as the one member of either shape: a SINGLE unit is judged by its one name, which is where
-        # RomM's rules have moved, so a name tried only as MULTI would hide a change to them.
         for n in NAMES:
             for shape in ("MULTI", "SINGLE"):
                 rows.append((p, shape, [n]))

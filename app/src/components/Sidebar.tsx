@@ -6,9 +6,7 @@ import type { Platform, Status, View } from "../types";
 
 interface Props {
   status: Status;
-  /** The platforms to list: the ones not hidden. */
   platforms: Platform[];
-  /** How many hidden platforms have games. */
   hiddenPlatforms: number;
   view: View;
   onView: (v: View) => void;
@@ -22,7 +20,6 @@ export function Sidebar({ status, platforms, hiddenPlatforms, view, onView, onDi
     () => platforms.filter((p) => p.romCount > 0 && p.name.toLowerCase().includes(filter.toLowerCase())).sort((a, b) => a.name.localeCompare(b.name)),
     [platforms, filter],
   );
-  // The entry for hidden platforms is the last in the list, and obeys the filter like a platform's name does.
   const hiddenEntry = hiddenPlatforms > 0 && "hidden platforms".includes(filter.trim().toLowerCase());
   const total = useMemo(() => platforms.reduce((n, p) => n + p.romCount, 0), [platforms]);
   const isLib = (p: Platform | null) => view.kind === "library" && (view.platform?.id ?? null) === (p?.id ?? null);

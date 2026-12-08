@@ -16,7 +16,6 @@ const LIST: Achievement[] = [
 const ids = (l: Achievement[]) => l.map((a) => a.id);
 const q = (o: Partial<AchQuery> = {}): AchQuery => ({ status: "all", missable: false, progression: false, text: "", ...o });
 
-/** 1 progression earned, 2 progression locked, 3 missable earned, 4 missable locked, 5 win condition locked (counts as progression), 6 no kind earned. */
 const KINDS: Achievement[] = [
   ach(1, "Reach the Castle", "Get to the gates", { kind: "progression", earned: true }),
   ach(2, "Cross the Bridge", "Get over the river", { kind: "progression" }),

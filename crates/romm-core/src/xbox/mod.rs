@@ -1,17 +1,3 @@
-//! Original-Xbox saves, read out of an xemu hard-disk image.
-//!
-//! xemu keeps the console's disk in one multi-GB qcow2 file; a game's save is the folder
-//! `E:\UDATA\<title id>` inside the FATX filesystem on it. Argosy handles the same platform on
-//! Android (hakuX keeps that folder as plain files) and sends it as `<TITLE ID>.zip` holding
-//! `<TITLE ID>/...`, so that is the unit here: the same zip, rooted at the upper-case title id
-//! (what Sigil calls `save_id`), UDATA only. RomM's `content_hash` of a zip covers entry names and
-//! contents and nothing else, which is why two clients can agree on a save they stored differently.
-//!
-//! Reading is the default. Writing a save back ([`import_save`]) is journaled end to end (see
-//! `qcow2`), touches nothing but `UDATA\<title id>` and the bookkeeping it needs, and reads the
-//! folder back and compares it with the zip before it is made permanent. Nothing takes a lock, so
-//! callers must only open an image xemu is not running.
-
 pub mod fatx;
 pub mod lock;
 pub mod qcow2;
@@ -47,7 +33,6 @@ pub enum XboxError {
     Zip(#[from] zip::result::ZipError),
 }
 
-/// A readable disk: what the FATX reader needs from qcow2 (or from memory, in tests).
 pub trait BlockRead {
     fn size(&self) -> u64;
     fn read_at(&mut self, off: u64, buf: &mut [u8]) -> XboxResult<()>;
@@ -62,7 +47,6 @@ impl<T: BlockRead + ?Sized> BlockRead for &mut T {
     }
 }
 
-/// A disk that can also be written (qcow2 with a transaction open, or memory in tests).
 pub trait BlockWrite: BlockRead {
     fn write_at(&mut self, off: u64, data: &[u8]) -> XboxResult<()>;
 }
@@ -73,7 +57,6 @@ impl<T: BlockWrite + ?Sized> BlockWrite for &mut T {
     }
 }
 
-/// A disk held in memory, for tests and tools.
 pub struct MemDisk(pub Vec<u8>);
 
 impl BlockRead for MemDisk {
@@ -97,13 +80,8 @@ impl BlockWrite for MemDisk {
     }
 }
 
-/// File name of the hard-disk image xemu's own downloads and first-run setup use.
 pub const DEFAULT_HDD_NAME: &str = "xbox_hdd.qcow2";
 
-/// Where xemu keeps its hard-disk image: `hdd_path` under `[sys.files]` in the `xemu.toml` inside
-/// `data_root`, else `xbox_hdd.qcow2` beside it. xemu resolves a relative path against that same
-/// folder (portable installs write bare file names), so that is what is done here. The file need
-/// not exist; whoever opens it reports that.
 pub fn xemu_hdd_path(data_root: &Path) -> PathBuf {
     let configured = std::fs::read_to_string(data_root.join("xemu.toml"))
         .ok()
@@ -116,22 +94,15 @@ pub fn xemu_hdd_path(data_root: &Path) -> PathBuf {
     }
 }
 
-/// Partition E on a retail layout: where user data and games live. Offset and length are the
-/// ones libfatx uses; the length matters because it fixes where the file area starts.
 pub const E_OFFSET: u64 = 0xABE8_0000;
 pub const E_SIZE: u64 = 0x1_312D_6000;
 
-/// Refuse to build an archive bigger than this: no real save is, and a corrupt directory entry
-/// claiming gigabytes should fail rather than exhaust memory.
 pub const MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
 
-/// A title folder found in `E:\UDATA`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TitleDir {
-    /// Eight hex digits, upper-case: Sigil's `save_id`, and the zip's root folder.
     pub save_id: String,
-    /// The folder's name as stored on the disk (any case).
     pub dir_name: String,
 }
 
@@ -142,16 +113,12 @@ pub struct XboxHdd<D: BlockRead> {
 pub type FileHdd = XboxHdd<Qcow2<BufReader<File>>>;
 
 impl FileHdd {
-    /// Opens an xemu qcow2 image and its E: partition.
     pub fn open(path: &Path) -> XboxResult<Self> {
-        // An interrupted write is undone before anything is read: its half-written folder must
-        // never be mistaken for a save.
         qcow2::recover_journal(path)?;
         let disk = Qcow2::new(BufReader::new(File::open(path)?))?;
         Self::open_e(disk)
     }
 
-    /// Like [`open`], for a partition at an explicit place (non-retail layouts, test images).
     pub fn open_region(path: &Path, offset: u64, size: u64) -> XboxResult<Self> {
         let disk = Qcow2::new(BufReader::new(File::open(path)?))?;
         Ok(XboxHdd { fs: Fatx::open(disk, offset, size)? })
@@ -159,15 +126,11 @@ impl FileHdd {
 }
 
 impl<D: BlockRead> XboxHdd<D> {
-    /// Opens partition E. Its length is not stored on disk, so the retail length is tried first and,
-    /// if the root directory it produces is not a console's (no UDATA or TDATA), the rest of the disk.
-    /// A size that parses but looks empty (a freshly formatted disk) is kept as a last resort.
     pub fn open_e(mut disk: D) -> XboxResult<Self> {
         let rest = disk.size().saturating_sub(E_OFFSET) & !511;
         let mut fallback = None;
         let mut last_err = None;
         for size in [E_SIZE, rest] {
-            // Probe through a borrow, so a failed attempt does not consume the disk.
             let root = Fatx::open(&mut disk, E_OFFSET, size).and_then(|mut fs| {
                 let root = fs.root_cluster();
                 fs.read_dir(root)
@@ -188,7 +151,6 @@ impl<D: BlockRead> XboxHdd<D> {
         Err(last_err.unwrap_or_else(|| XboxError::Fatx("no usable E: partition".into())))
     }
 
-    /// A partition at an explicit place on an already opened disk (non-retail layouts, test images).
     pub fn with_region(disk: D, offset: u64, size: u64) -> XboxResult<Self> {
         Ok(XboxHdd { fs: Fatx::open(disk, offset, size)? })
     }
@@ -197,7 +159,6 @@ impl<D: BlockRead> XboxHdd<D> {
         &mut self.fs
     }
 
-    /// The disk underneath (for its own state, such as qcow2's dirty flag).
     pub fn device(&self) -> &D {
         self.fs.device()
     }
@@ -215,7 +176,6 @@ impl<D: BlockRead> XboxHdd<D> {
         Ok(self.fs.find(root, "UDATA")?.filter(DirEntry::is_dir))
     }
 
-    /// Every `E:\UDATA\<8 hex digits>` folder, in on-disk order.
     pub fn titles(&mut self) -> XboxResult<Vec<TitleDir>> {
         let Some(udata) = self.udata()? else { return Ok(Vec::new()) };
         Ok(self
@@ -227,15 +187,10 @@ impl<D: BlockRead> XboxHdd<D> {
             .collect())
     }
 
-    /// The save for one title as Argosy's zip: `<SAVE_ID>/...`, every file and sub-folder of
-    /// `UDATA\<save id>`. `None` when the title has no folder or no files, as Argosy refuses an
-    /// empty archive too. TDATA is not included (Argosy's unit does not carry it either).
     pub fn export_zip(&mut self, save_id: &str) -> XboxResult<Option<Vec<u8>>> {
         Ok(self.export_save(save_id)?.map(|s| s.zip))
     }
 
-    /// The same, with how old the save is: the newest write time of any file in it, which is a
-    /// property of the save and not of whichever disk image or copy of one holds it.
     pub fn export_save(&mut self, save_id: &str) -> XboxResult<Option<SaveExport>> {
         if !is_title_id(save_id) {
             return Err(XboxError::Fatx(format!("{save_id:?} is not an 8-digit title id")));
@@ -252,7 +207,6 @@ impl<D: BlockRead> XboxHdd<D> {
             return Ok(None);
         }
 
-        // Nothing written by a console can be from the future; a clock that says so was wrong.
         let now = SystemTime::now();
         let modified = nodes
             .iter()
@@ -313,15 +267,11 @@ impl<D: BlockRead> XboxHdd<D> {
     }
 }
 
-/// A save read out of the disk.
 pub struct SaveExport {
-    /// The zip, Argosy's shape. Its entries carry the times the console wrote them.
     pub zip: Vec<u8>,
-    /// The newest write time of any file in it, if the disk's clock held anything usable.
     pub modified: Option<SystemTime>,
 }
 
-/// Zip entry options carrying `t` as the entry's time, when it is a real one.
 fn zip_options(t: FatxTime) -> SimpleFileOptions {
     let base = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let dt = t.parts().and_then(|(y, mo, d, h, mi, s)| {
@@ -333,8 +283,6 @@ fn zip_options(t: FatxTime) -> SimpleFileOptions {
     }
 }
 
-/// The console time for a zip entry's time. Zips that carry no time hold the format's earliest
-/// (1980); that, and anything before the console existed, means "unknown", not a date.
 fn fatx_time_from_zip(dt: Option<zip::DateTime>) -> Option<FatxTime> {
     let dt = dt?;
     if !(2001..=2127).contains(&dt.year()) {
@@ -348,11 +296,6 @@ enum Node {
     File(String, Vec<u8>, FatxTime),
 }
 
-// ---------------------------------------------------------------------------------------------
-// Putting a save back
-// ---------------------------------------------------------------------------------------------
-
-/// What an import did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImportSummary {
     pub files: usize,
@@ -360,19 +303,12 @@ pub struct ImportSummary {
     pub bytes: u64,
 }
 
-/// One entry of a save zip, below the title folder.
 struct SaveNode {
-    /// Path under the title folder, `/`-separated.
     rel: String,
-    /// `None` for a folder.
     data: Option<Vec<u8>>,
-    /// The time the zip records for it, when it records a real one.
     modified: Option<FatxTime>,
 }
 
-/// Reads and vets a save zip (Argosy's shape: everything under `<TITLE ID>/`) before anything is
-/// written. Anything the console could not hold, or that tries to reach outside the title folder,
-/// is refused outright. Parents come before the things in them.
 fn parse_save_zip(save_id: &str, bytes: &[u8]) -> XboxResult<Vec<SaveNode>> {
     parse_save_zip_within(save_id, bytes, MAX_ARCHIVE_ENTRIES, MAX_EXPORT_BYTES)
 }
@@ -410,7 +346,6 @@ fn parse_save_zip_within(save_id: &str, bytes: &[u8], max_entries: usize, max_by
             fatx::check_name(c).map_err(|e| bad(e.to_string()))?;
         }
         let key = |n: usize| rel_comps[..n].join("/").to_ascii_lowercase();
-        // The folders above it exist whether or not the zip lists them.
         for n in 1..rel_comps.len() {
             match nodes.get(&key(n)) {
                 Some(SaveNode { data: Some(_), .. }) => return Err(bad(format!("{raw:?} is inside a file"))),
@@ -449,10 +384,6 @@ fn parse_save_zip_within(save_id: &str, bytes: &[u8], max_entries: usize, max_by
 }
 
 impl<D: BlockRead + BlockWrite> XboxHdd<D> {
-    /// Replaces `E:\UDATA\<save id>` with the contents of `zip` (Argosy's shape). The folder and
-    /// everything in it is swapped as one: what the zip does not hold is removed. It then reads the
-    /// result back, and fails if it is not exactly the zip. Nothing is permanent until the caller
-    /// commits the disk's transaction, so a failure here is for the caller to roll back.
     pub fn import_zip(&mut self, save_id: &str, zip: &[u8]) -> XboxResult<ImportSummary> {
         if !is_title_id(save_id) {
             return Err(XboxError::Fatx(format!("{save_id:?} is not an 8-digit title id")));
@@ -461,7 +392,6 @@ impl<D: BlockRead + BlockWrite> XboxHdd<D> {
         let bpc = self.fs.bytes_per_cluster();
         let per_dir = bpc / 64;
 
-        // Room, counting what the folder being replaced gives back. Directory growth is allowed for.
         let udata_existing = self.udata()?;
         let existing = match &udata_existing {
             Some(u) => self.fs.find(u.first_cluster, save_id)?,
@@ -498,7 +428,6 @@ impl<D: BlockRead + BlockWrite> XboxHdd<D> {
             Some(u) => u.first_cluster,
             None => self.fs.create_dir(root, "UDATA", ts)?,
         };
-        // Keep the name the folder has; a new one is named as the console names them.
         let dir_name = match &existing {
             Some(e) => e.name.clone(),
             None => save_id.to_ascii_lowercase(),
@@ -528,7 +457,6 @@ impl<D: BlockRead + BlockWrite> XboxHdd<D> {
         }
         self.fs.flush_fat()?;
 
-        // Trust nothing: read it back and compare, name for name and byte for byte.
         let root_name = save_id.to_ascii_uppercase();
         let mut got = Vec::new();
         let mut budget = MAX_EXPORT_BYTES;
@@ -549,14 +477,10 @@ impl<D: BlockRead + BlockWrite> XboxHdd<D> {
     }
 }
 
-/// Whether another program (xemu, most likely) seems to have the image open right now. Reading an
-/// image in that state can show half-made changes, so callers should not trust what they read.
 pub fn image_in_use(image: &Path) -> Option<String> {
     lock::in_use(image)
 }
 
-/// Whether [`import_save`] could write to `image` right now: not in use, and nothing in it that
-/// the writer can't handle. Cheap, and changes nothing (except undoing an interrupted write).
 pub fn check_writable(image: &Path) -> XboxResult<()> {
     if let Some(why) = lock::in_use(image) {
         return Err(XboxError::Fatx(format!("the disk image is in use: {why}")));
@@ -568,7 +492,6 @@ pub fn check_writable(image: &Path) -> XboxResult<()> {
     }
 }
 
-/// The title id a save zip is for: its root folder, when that is eight hex digits (upper-cased).
 pub fn zip_title_id(zip: &[u8]) -> Option<String> {
     let mut z = ZipArchive::new(Cursor::new(zip)).ok()?;
     let name = z.by_index(0).ok()?.name().ok()?.into_owned();
@@ -576,13 +499,8 @@ pub fn zip_title_id(zip: &[u8]) -> Option<String> {
     is_title_id(root).then(|| root.to_ascii_uppercase())
 }
 
-/// Puts `zip` (a save in Argosy's shape) into the E: partition of the xemu image at `image`, as the
-/// folder `UDATA\<save id>`. All or nothing: a failure leaves the image exactly as it was, and so
-/// does a crash (the next open of the image undoes it). The image must not be open in xemu.
 pub fn import_save(image: &Path, save_id: &str, zip: &[u8]) -> XboxResult<ImportSummary> {
     qcow2::recover_journal(image)?;
-    // Held for the whole write: xemu is refused the image meanwhile, and this is refused it if
-    // xemu already has it.
     let file = lock::open_exclusive(image)?;
     let mut hdd = XboxHdd::open_e(Qcow2::new(file)?)?;
     hdd.device_mut().begin(Some(&qcow2::journal_path(image)))?;
@@ -637,7 +555,6 @@ mod zip_limit_tests {
 
     #[test]
     fn the_real_limits_are_the_ones_the_save_zip_is_held_to() {
-        // `parse_save_zip` is `parse_save_zip_within` with the real limits; a small honest zip passes.
         let z = zip_of(&[("4D5307E6/SaveData.dat", b"data")]);
         assert_eq!(parse_save_zip("4D5307E6", &z).unwrap().len(), 1);
         assert_eq!(MAX_ARCHIVE_ENTRIES, 20_000);

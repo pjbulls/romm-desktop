@@ -10,7 +10,6 @@ const game = (o: Partial<Game> = {}): Game => ({
   versions: [], versionLabel: null, ...o,
 });
 
-/** Primary 10 (Europe), others 11 (USA) and 12 (Japan). */
 const multi = (installedIds: number[] = []): Game =>
   game({
     installed: installedIds.length > 0,

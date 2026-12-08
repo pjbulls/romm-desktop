@@ -79,7 +79,6 @@ describe("safety: input held while the app wasn't listening", () => {
   });
 });
 
-// A 5-column grid of 178×238 cards with 18px gutters, like the library, plus a sidebar on the left.
 const card = (col: number, row: number): Box => ({ left: 288 + col * 196, top: 80 + row * 297, right: 288 + col * 196 + 178, bottom: 80 + row * 297 + 238 });
 const grid = Array.from({ length: 15 }, (_, i) => ({ item: i, box: card(i % 5, Math.floor(i / 5)) }));
 const side = Array.from({ length: 4 }, (_, i) => ({ item: 100 + i, box: { left: 10, top: 220 + i * 34, right: 249, bottom: 252 + i * 34 } }));
@@ -99,12 +98,10 @@ describe("spatial navigation", () => {
     expect(next(12, "down")).toBeNull();
   });
   it("leaves the grid for the sidebar entry level with the card", () => {
-    // A tall sidebar list (one row per 34px from y=80) so there is an entry at every card's height.
     const tall = Array.from({ length: 20 }, (_, i) => ({ item: 200 + i, box: { left: 10, top: 80 + i * 34, right: 249, bottom: 112 + i * 34 } }));
     const entryAt = (item: number) => tall.find((t) => t.item === item)!.box;
     const pick = (from: number) => pickNext(grid.find((g) => g.item === from)!.box, tall, "left");
     const centre = (id: number | null) => { const b = entryAt(id!); return (b.top + b.bottom) / 2; };
-    // Row 0 (centre y=199) and row 1 (centre y=496) each land on the entry closest to their own height.
     expect(Math.abs(centre(pick(0)) - 199)).toBeLessThan(20);
     expect(Math.abs(centre(pick(5)) - 496)).toBeLessThan(20);
   });
@@ -123,8 +120,6 @@ describe("spatial navigation", () => {
 });
 
 describe("spatial navigation with a focused element that is lifted and scaled", () => {
-  // Controller mode lifts the focused card 4px and scales it 1.04, which used to make its same-row
-  // neighbour look "below" it, so Down moved sideways instead of to the next row.
   const lifted = (b: Box): Box => {
     const w = b.right - b.left, h = b.bottom - b.top, grow = 0.04;
     return { left: b.left - (w * grow) / 2, right: b.right + (w * grow) / 2, top: b.top - 4 - (h * grow) / 2, bottom: b.bottom - 4 + (h * grow) / 2 };
@@ -146,7 +141,6 @@ describe("spatial navigation with a focused element that is lifted and scaled", 
 describe("spatial navigation prefers elements that are lined up, however far", () => {
   const box = (left: number, top: number, w = 200, h = 40): Box => ({ left, top, right: left + w, bottom: top + h });
   it("Down stays in the page instead of hopping to a nearer sidebar item", () => {
-    // A button near the bottom of the visible page; a sidebar item is physically closer than the next page item.
     const from = box(400, 600);
     const sidebarItem = { item: "sidebar", box: box(10, 780, 239, 32) };
     const nextInPage = { item: "page", box: box(400, 1500) };

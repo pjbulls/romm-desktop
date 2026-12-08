@@ -1,20 +1,14 @@
 import type { Platform } from "../types";
 
-/** Text for one option: choices whose emulator or core isn't installed are flagged, not hidden. */
 export function choiceText(label: string, installed: boolean): string {
   return installed ? label : `${label} (not installed)`;
 }
 
-/**
- * One row of "Which emulator plays what". The dropdown lists only what can really play this
- * platform (the backend decides), so Game Boy shows Game Boy cores and never an Xbox emulator.
- */
 export function PlatformChoice({
   platform: p, onChange, onToggleHidden,
 }: {
   platform: Platform;
   onChange: (slug: string, value: string) => void;
-  /** When given, the row has a checkbox to show or hide the platform (and all its games) in the game browser. */
   onToggleHidden?: (slug: string, hidden: boolean) => void;
 }) {
   const lead = (note?: string) => (

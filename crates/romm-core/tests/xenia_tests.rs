@@ -1,9 +1,3 @@
-//! Xbox 360 on Xenia, end to end against a mock RomM server: how a game is identified, and how its
-//! saved-game folder is negotiated, uploaded, restored and remembered.
-//!
-//! The folder layout and the archive are Argosy's (`Xbox360FolderHandler`); `xenia.rs` has the unit
-//! tests of the bytes, these check the protocol around them.
-
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -27,15 +21,10 @@ const TITLE_ID: u32 = 0x4D5307E6;
 const TITLE: &str = "4D5307E6";
 const XUID: &str = "E0001234567890AB";
 
-// ------------------------------------------------------------------------------------------
-// Harness
-// ------------------------------------------------------------------------------------------
-
 fn env(root: &Path) -> EmuEnv {
     EmuEnv { profile: profiles::get("xenia").unwrap(), data_root: root.to_path_buf(), retroarch: None, core: None, xdg_config: None }
 }
 
-/// An extracted disc: `<dir>/<folder>/default.xex`, installed as a multi-file ROM is.
 fn folder_game(dir: &Path, folder: &str, title: u32) -> LocalRom {
     let root = dir.join(folder);
     std::fs::create_dir_all(&root).unwrap();
@@ -51,7 +40,6 @@ fn folder_game(dir: &Path, folder: &str, title: u32) -> LocalRom {
     }
 }
 
-/// A single-file disc image: `<dir>/<file>`.
 fn disc_game(dir: &Path, file: &str, title: u32) -> LocalRom {
     std::fs::create_dir_all(dir).unwrap();
     let p = dir.join(file);
@@ -73,7 +61,6 @@ fn put(root: &Path, rel: &str, data: &[u8]) {
     std::fs::write(p, data).unwrap();
 }
 
-/// `<storage>/content/<XUID>/<TITLE>/00000001/<rel>`
 fn save_file(storage: &Path, rel: &str, data: &[u8]) {
     put(storage, &format!("content/{XUID}/{TITLE}/00000001/{rel}"), data);
 }
@@ -82,7 +69,6 @@ fn saved_dir(storage: &Path) -> PathBuf {
     storage.join(format!("content/{XUID}/{TITLE}/00000001"))
 }
 
-/// The archive Argosy or another desktop would have uploaded for these files.
 fn archive_of(files: &[(&str, &[u8])]) -> (Vec<u8>, String) {
     let t = tempfile::tempdir().unwrap();
     for (rel, data) in files {
@@ -144,10 +130,6 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-// ------------------------------------------------------------------------------------------
-// Knowing which game it is
-// ------------------------------------------------------------------------------------------
-
 #[test]
 fn the_title_id_is_read_from_a_bare_xex_an_extracted_disc_and_a_disc_image() {
     let t = tempfile::tempdir().unwrap();
@@ -157,7 +139,6 @@ fn the_title_id_is_read_from_a_bare_xex_an_extracted_disc_and_a_disc_image() {
         let id = unit::identify(launch, "xbox360");
         assert_eq!(xenia::title_id_of(&id).as_deref(), Some(TITLE), "{what}: {id:?}");
     }
-    // The id is the folder name Xenia writes under: eight upper-case hex digits.
     let id = unit::identify(&folder.launch_path, "xbox360");
     assert_eq!(id.title_id, TITLE);
 }
@@ -165,15 +146,10 @@ fn the_title_id_is_read_from_a_bare_xex_an_extracted_disc_and_a_disc_image() {
 #[test]
 fn a_file_that_is_not_a_game_has_no_title_id() {
     let t = tempfile::tempdir().unwrap();
-    // What a Games on Demand / STFS package starts with: not an XEX, not a disc image.
     put(t.path(), "pkg/LIVE-package", b"LIVE\0\0\0\0 not a disc");
     let id = unit::identify(&t.path().join("pkg/LIVE-package"), "xbox360");
     assert!(xenia::title_id_of(&id).is_none(), "{id:?}");
 }
-
-// ------------------------------------------------------------------------------------------
-// Uploading
-// ------------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_local_save_is_negotiated_and_uploaded_as_argosys_archive() {
@@ -193,7 +169,6 @@ async fn a_local_save_is_negotiated_and_uploaded_as_argosys_archive() {
     let mut st = State::default();
     let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&game, &env(&storage), None).await.unwrap();
 
-    // Named after the game's folder, not `default.zip` after its launch file.
     assert_eq!(rep.uploaded, ["Halo 3.zip"], "{rep:?}");
     assert!(rep.is_clean());
 
@@ -218,7 +193,6 @@ async fn a_local_save_is_negotiated_and_uploaded_as_argosys_archive() {
 async fn a_game_that_was_never_played_has_nothing_to_upload() {
     let t = tempfile::tempdir().unwrap();
     let storage = t.path().join("xenia");
-    // A profile and another game's save exist; this game has none.
     put(&storage, &format!("content/{XUID}/41560817/00000001/S/f"), b"x");
     let server = MockServer::start().await;
     mock_negotiate(&server, vec![]).await;
@@ -268,10 +242,6 @@ async fn a_moved_content_root_is_honoured() {
     assert_eq!(neg["saves"][0]["content_hash"], expected.as_str());
 }
 
-// ------------------------------------------------------------------------------------------
-// Downloading
-// ------------------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn a_fresh_machine_gets_the_save_with_its_header_and_the_next_sync_is_quiet() {
     let (zip, server_hash) = archive_of(&[("SAVE1/data.bin", b"FROM-THE-OTHER-PC"), ("SAVE1/__thumbnail.png", b"PNG")]);
@@ -283,7 +253,6 @@ async fn a_fresh_machine_gets_the_save_with_its_header_and_the_next_sync_is_quie
 
     let t = tempfile::tempdir().unwrap();
     let storage = t.path().join("xenia");
-    // Xenia has been started once, so it made a profile; nothing else.
     std::fs::create_dir_all(storage.join(format!("content/{XUID}"))).unwrap();
     let game = folder_game(&t.path().join("roms"), "Halo 3", TITLE_ID);
     let c = client(&server);
@@ -294,27 +263,21 @@ async fn a_fresh_machine_gets_the_save_with_its_header_and_the_next_sync_is_quie
     assert!(rep.is_clean());
 
     assert_eq!(std::fs::read(saved_dir(&storage).join("SAVE1/data.bin")).unwrap(), b"FROM-THE-OTHER-PC");
-    // Xenia would not list the package without this.
     let header = storage.join(format!("content/{XUID}/{TITLE}/Headers/00000001/SAVE1.header"));
     assert_eq!(std::fs::read(&header).unwrap(), xenia::legacy_header(TITLE_ID, "SAVE1").unwrap());
     assert_eq!(st.saves[&save_key(7, "xenia")].last_hash.as_deref(), Some(server_hash.as_str()));
-    // What was exchanged, taken now: the sync below counts as an exchange too, and when the server gives no
-    // time it records the moment it happened, so reading this afterwards would compare against a later second.
     let recorded = st.saves[&save_key(7, "xenia")].server_updated_at.clone().unwrap();
 
-    // Syncing again must not see the restored files as a change (that would upload them straight back).
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&game, &env(&storage), None).await.unwrap();
     assert_eq!(rep.unchanged, 1, "{rep:?}");
     let second: Value = reqs(&server, "POST", "/api/sync/negotiate").await[1].body_json().unwrap();
     assert_eq!(second["saves"][0]["content_hash"], server_hash.as_str());
-    // While unchanged, what is reported back is what was last exchanged, so it can't look newer.
     assert_eq!(second["saves"][0]["updated_at"], recorded.as_str());
     assert!(reqs(&server, "POST", "/api/saves").await.is_empty(), "no upload");
 }
 
 #[tokio::test]
 async fn a_zip_carrying_argosys_hardcore_marker_is_restored_and_the_next_sync_is_quiet() {
-    // Argosy appends its marker after the archive; the marker must not stop the zip being read.
     let (zip, server_hash) = archive_of(&[("SAVE1/data.bin", b"FROM-ARGOSY")]);
     let marked = [zip.as_slice(), b"{\"h\":true,\"v\":1}\x10\x00\x00\x00ARGOSY\x01\x00".as_slice()].concat();
     let server = MockServer::start().await;
@@ -358,13 +321,11 @@ async fn restoring_keeps_a_copy_of_what_was_there_and_leaves_dlc_alone() {
     let c = client(&server);
     let mut st = State::default();
     let bak = t.path().join("bak");
-    // The local save was never synced, so the server's is a conflict; the policy decides.
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::ServerWins).sync_rom(&game, &env(&storage), None).await.unwrap();
     assert_eq!(rep.downloaded, ["Halo 3.zip"], "{rep:?}");
     assert_eq!(std::fs::read(saved_dir(&storage).join("SAVE1/data.bin")).unwrap(), b"SERVER");
     assert_eq!(std::fs::read(storage.join(format!("content/{XUID}/{TITLE}/00000002/DLC/pack.bin"))).unwrap(), b"dlc");
 
-    // The old save is on disk as the zip that would have been uploaded.
     let backups: Vec<_> = walk(&bak).into_iter().filter(|p| p.file_name().unwrap() == "Halo 3.zip").collect();
     assert_eq!(backups.len(), 1, "{:?}", walk(&bak));
     let kept = std::fs::read(&backups[0]).unwrap();
@@ -396,7 +357,6 @@ async fn with_no_profile_the_download_fails_plainly_and_is_not_recorded() {
 
 #[tokio::test]
 async fn a_save_that_is_not_a_xenia_saved_game_is_refused_and_nothing_changes() {
-    // Another emulator's (or an older romm-desktop's) unit under the same RomM game.
     let other = {
         let t = tempfile::tempdir().unwrap();
         put(t.path(), "SAVEDATA/ULUS10064/DATA.BIN", b"psp");
@@ -423,10 +383,6 @@ async fn a_save_that_is_not_a_xenia_saved_game_is_refused_and_nothing_changes() 
     assert_eq!(std::fs::read(saved_dir(&storage).join("SAVE1/data.bin")).unwrap(), b"MINE");
 }
 
-// ------------------------------------------------------------------------------------------
-// Conflicts, deletion, the unidentifiable
-// ------------------------------------------------------------------------------------------
-
 #[tokio::test]
 async fn keep_both_archives_the_local_folder_then_adopts_the_servers() {
     let (zip, _) = archive_of(&[("SAVE1/data.bin", b"SERVER")]);
@@ -448,7 +404,6 @@ async fn keep_both_archives_the_local_folder_then_adopts_the_servers() {
     let q: std::collections::HashMap<_, _> = up.url.query_pairs().into_owned().collect();
     assert!(!q.contains_key("slot"), "an archival save must not claim the slot");
     let body = String::from_utf8_lossy(&up.body).into_owned();
-    // Named after the game, not after default.xex.
     assert!(body.contains("Halo 3.conflict-") && body.contains(".zip"), "{body}");
     assert!(!body.contains("default.conflict-"), "{body}");
     assert_eq!(std::fs::read(saved_dir(&storage).join("SAVE1/data.bin")).unwrap(), b"SERVER");
@@ -479,7 +434,6 @@ async fn a_game_whose_id_cannot_be_read_says_so_and_syncs_nothing() {
     let t = tempfile::tempdir().unwrap();
     let storage = t.path().join("xenia");
     save_file(&storage, "SAVE1/data.bin", b"MINE");
-    // A package Sigil can't open.
     put(t.path(), "roms/Halo 3 GoD/LIVE", b"LIVE\0\0\0\0");
     let game = LocalRom {
         rom_id: 7,
@@ -501,10 +455,6 @@ async fn a_game_whose_id_cannot_be_read_says_so_and_syncs_nothing() {
     assert!(msg.contains("Halo 3 GoD") && msg.contains("title id") && msg.contains("Games on Demand"), "{msg}");
     assert!(rep.uploaded.is_empty() && reqs(&server, "POST", "/api/saves").await.is_empty());
 }
-
-// ------------------------------------------------------------------------------------------
-// Local view and routing
-// ------------------------------------------------------------------------------------------
 
 #[test]
 fn the_saves_overview_follows_never_synced_synced_modified() {
@@ -544,17 +494,10 @@ fn xenia_only_plans_saves_for_xbox_360_games() {
     let plan = route::plan(&e, &game, &id).expect("an Xbox 360 game under Xenia has a save plan");
     assert_eq!(plan.label, "xenia");
     assert!(matches!(&plan.kind, route::Kind::Folder { title_id, .. } if title_id == TITLE));
-    // An original Xbox game belongs to xemu, which syncs nothing.
     game.platform_slug = "xbox".into();
     assert!(route::plan(&e, &game, &id).is_none());
 }
 
-// ------------------------------------------------------------------------------------------
-// Multi-disc games (a playlist is the launch file)
-// ------------------------------------------------------------------------------------------
-
-/// `<dir>/MyGame/{MyGame (Disk 1).iso, MyGame (Disk 2).iso, MyGame.m3u}`, as RomM serves it and
-/// install_rom stores it: the playlist is the launch file, the folder is the install.
 fn multi_disc_game(dir: &Path, title: u32) -> LocalRom {
     let root = dir.join("MyGame");
     std::fs::create_dir_all(&root).unwrap();
@@ -580,8 +523,6 @@ fn a_playlist_identifies_the_game_from_its_first_disc() {
     assert_eq!(xenia::title_id_of(&id).as_deref(), Some(TITLE), "{id:?}");
 }
 
-/// The save side never needed the playlist resolved at install: Sigil follows it, so a multi-disc game
-/// syncs like any other and is named after its folder.
 #[tokio::test]
 async fn a_multi_disc_game_syncs_its_saves_through_the_playlist() {
     let t = tempfile::tempdir().unwrap();

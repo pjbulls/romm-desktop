@@ -34,7 +34,6 @@ async fn single_file_rom_installs_into_platform_folder_and_is_not_redownloaded()
     assert_eq!(a.launch_path, t.path().join("snes/Zelda.sfc"));
     assert_eq!(a.stem, "Zelda");
     assert_eq!(std::fs::read(&a.launch_path).unwrap(), b"ROMDATA");
-    // Second install finds the right size on disk and skips the network (expect(1) enforces it).
     install_rom(&c, &rom, t.path(), &mut |_, _| {}).await.unwrap();
 }
 
@@ -126,10 +125,6 @@ async fn corrupt_bios_is_rejected_and_removed() {
     assert!(!t.path().join("bios/scph5501.bin").exists());
 }
 
-// ---------------------------------------------------------------------------------------------
-// A server that names a folder it should not
-// ---------------------------------------------------------------------------------------------
-
 fn rom_named(multi: bool, platform_fs_slug: &str, fs_name: &str, fs_name_no_ext: &str) -> Rom {
     serde_json::from_value(json!({
         "id": 21, "name": "Game", "fs_name": fs_name, "fs_name_no_ext": fs_name_no_ext, "fs_size_bytes": 4,
@@ -139,7 +134,6 @@ fn rom_named(multi: bool, platform_fs_slug: &str, fs_name: &str, fs_name_no_ext:
     .unwrap()
 }
 
-/// A server whose every download would succeed: if nothing is fetched, it was the client that said no.
 async fn willing_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET")).respond_with(ResponseTemplate::new(200).set_body_bytes(b"DATA".to_vec())).mount(&server).await;
@@ -188,10 +182,6 @@ async fn an_installed_rom_remembers_the_folder_it_went_into() {
     assert_eq!(l.root.as_deref(), Some(t.path()));
     assert!(l.path.starts_with(t.path()));
 }
-
-// ---------------------------------------------------------------------------------------------
-// A BIOS that fails its check must not take the one that was there with it
-// ---------------------------------------------------------------------------------------------
 
 async fn bios_server(body: &[u8]) -> MockServer {
     let server = MockServer::start().await;
@@ -257,11 +247,6 @@ async fn a_bios_download_that_fails_midway_leaves_the_existing_bios_alone_too() 
     assert_eq!(names_in(&dir), ["scph5501.bin"]);
 }
 
-// ---------------------------------------------------------------------------------------------
-// install_platform_bios: platform → emulator → its BIOS folder, then the install
-// ---------------------------------------------------------------------------------------------
-
-/// A config whose PCSX2 is a stand-in executable, and a resolver that looks only under `root`.
 fn pcsx2_in(root: &std::path::Path) -> Config {
     let exe = root.join("pcsx2-qt");
     std::fs::write(&exe, "").unwrap();
@@ -359,7 +344,6 @@ fn an_archive_entry_that_climbs_out_of_the_folder_is_refused_and_nothing_is_writ
 
 #[test]
 fn a_damaged_archive_entry_is_an_error_not_a_quietly_broken_file() {
-    // Stored entry whose bytes are flipped after the CRC was written: copying to the end must notice.
     let t = tempfile::tempdir().unwrap();
     let zip_path = t.path().join("bad.zip");
     let mut zw = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
@@ -375,12 +359,6 @@ fn a_damaged_archive_entry_is_an_error_not_a_quietly_broken_file() {
     assert!(err.to_string().to_lowercase().contains("checksum") || err.to_string().to_lowercase().contains("crc"), "{err}");
 }
 
-// ---------------------------------------------------------------------------------------------
-// An archive that fails part-way leaves no half-unpacked game behind
-// ---------------------------------------------------------------------------------------------
-
-/// A zip of stored entries, in order. With `damage`, the bytes of the entry named `disc.bin` are changed
-/// after its checksum was written, so that unpacking gets as far as that entry and then fails on it.
 fn zip_with(entries: &[(&str, &[u8])], damage: bool) -> Vec<u8> {
     let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -398,7 +376,6 @@ fn zip_with(entries: &[(&str, &[u8])], damage: bool) -> Vec<u8> {
 
 const DISC: [u8; 4096] = [0x55; 4096];
 
-/// Entries that are fine, then one that is not: whatever is written before the failure is what is left.
 fn damaged_game() -> Vec<u8> {
     zip_with(&[("Game.cue", b"FILE \"disc.bin\" BINARY"), ("extras/readme.txt", b"hello"), ("disc.bin", &DISC)], true)
 }
@@ -506,7 +483,6 @@ async fn a_multi_file_rom_whose_archive_is_damaged_installs_nothing() {
     let err = install_rom(&client(&server), &rom, root.path(), &mut |_, _| {}).await.unwrap_err().to_string().to_lowercase();
 
     assert!(err.contains("checksum") || err.contains("crc"), "{err}");
-    // The download, its temporary zip, the game folder and the staging folder: none of them is left.
     assert!(names_in(&root.path().join("psx")).is_empty(), "{:?}", names_in(&root.path().join("psx")));
 }
 
@@ -528,12 +504,6 @@ async fn a_bios_name_that_leaves_the_bios_folder_is_refused_before_anything_is_f
     assert!(!t.path().join("escaped.bin").exists() && !dir.exists());
 }
 
-// ---------------------------------------------------------------------------------------------
-// A name the server has that Windows would mangle is made into one it takes; the server is still
-// asked for the game by its own name
-// ---------------------------------------------------------------------------------------------
-
-/// What the server's `name` is on this machine's disk: as it is anywhere but Windows, where a colon would make a stream.
 fn on_disk(name: &str, windows_name: &str) -> String {
     if cfg!(windows) { windows_name } else { name }.to_string()
 }
@@ -604,7 +574,6 @@ async fn a_bios_with_a_name_windows_would_mangle_is_installed_under_one_the_disk
 
 #[tokio::test]
 async fn a_rom_name_that_is_not_one_files_name_is_still_refused_however_it_could_be_changed() {
-    // A change can make `Zelda: Ocarina` a name, not `a/b` or `..`: nothing is fetched and nothing written.
     let server = willing_server().await;
     let root = tempfile::tempdir().unwrap();
     for rom in [rom_named(false, "n64", "a/../../x: y.z64", "x"), rom_named(false, "n64", "???", "x"), rom_named(true, "n64", "x", "../y: z")] {

@@ -4,7 +4,6 @@ import type { Game, Version, VersionSize } from "./types";
 
 const v = (id: number, label: string, o: Partial<Version> = {}): Version => ({ id, label, isDefault: false, installed: false, ...o });
 
-/** Primary 10 (Europe, 8 MB), others 11 and 12. */
 const game: Game = {
   id: 10, name: "G", platformId: 1, platformSlug: "gba", installed: false, sizeBytes: 8 * 1024 * 1024, multiFile: false, coverPath: null, versionLabel: null,
   versions: [v(10, "Europe", { isDefault: true }), v(11, "USA"), v(12, "Japan")],

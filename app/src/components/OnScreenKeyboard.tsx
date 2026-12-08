@@ -3,7 +3,6 @@ import { applyKey, OSK_ROWS, setNativeValue } from "../gamepad/osk";
 
 const GLYPH: Record<string, string> = { Backspace: "⌫", Space: "Space", Shift: "⇧", Done: "Done" };
 
-/** Types into a real <input>, so the page behaves exactly as if a keyboard had been used. */
 export function OnScreenKeyboard({ target, onClose }: { target: HTMLInputElement; onClose: () => void }) {
   const [value, setValue] = useState(target.value);
   const [shift, setShift] = useState(false);
@@ -24,7 +23,6 @@ export function OnScreenKeyboard({ target, onClose }: { target: HTMLInputElement
     [target, onClose],
   );
 
-  // Face buttons (X = delete, Y = shift) arrive as events from the gamepad layer.
   useEffect(() => {
     const h = (e: Event) => press((e as CustomEvent<string>).detail);
     window.addEventListener("romm:osk-key", h);

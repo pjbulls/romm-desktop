@@ -5,7 +5,6 @@ import type {
   AchievementsView, Bios, Details, EmulationScope, Emulator, EmulatorSettings, GamesArgs, GamesPage, JobEvent, LibraryEvent, LoginArgs, Platform, ProgressEvent, Settings, Status, VersionSize,
 } from "./types";
 
-/** Tauri rejects with the Rust `String` error; normalise anything else. */
 export function errMsg(e: unknown): string {
   if (typeof e === "string") return e;
   if (e instanceof Error) return e.message;
@@ -18,14 +17,10 @@ export const api = {
   logout: () => invoke<Status>("logout"),
   platforms: () => invoke<Platform[]>("platforms"),
   games: (args: GamesArgs) => invoke<GamesPage>("games", { args }),
-  /** The size of each of these versions of a game. The library list knows only the primary's, so the panel asks for the rest. Versions the server can't answer for are left out. */
   versionSizes: (ids: number[]) => invoke<VersionSize[]>("version_sizes", { ids }),
-  /** Loads the whole library if it isn't loaded (or `force`: reloads it). Rejects when a forced reload fails; the old copy stays in use. Resolves to the number of games. */
   loadLibrary: (force = false) => invoke<number>("load_library", { force }),
   cover: (romId: number, path: string) => invoke<string | null>("cover", { romId, path }),
-  /** Falls back to a saved copy (`stale`) when the server is unreachable. `force` skips the profile cache. */
   achievements: (romId: number, force = false) => invoke<AchievementsView>("achievements", { romId, force }),
-  /** Needs the `me.write` scope; rejects with an explanation when the token doesn't have it. */
   refreshAchievements: (romId: number) => invoke<AchievementsView>("refresh_achievements", { romId }),
   installGame: (romId: number) => invoke<void>("install_game", { romId }),
   uninstallGame: (romId: number) => invoke<void>("uninstall_game", { romId }),
@@ -65,7 +60,6 @@ export function onLibrary(fn: (e: LibraryEvent) => void): Promise<UnlistenFn> {
   return listen<LibraryEvent>("romm://library", (e) => fn(e.payload));
 }
 
-/** The backend asked RomM to re-pull RetroAchievements progress and it worked, so what an open panel shows is out of date. */
 export function onAchievementsRefreshed(fn: () => void): Promise<UnlistenFn> {
   return listen("romm://achievements", () => fn());
 }
@@ -74,8 +68,6 @@ export function onProgress(fn: (e: ProgressEvent) => void): Promise<UnlistenFn> 
   return listen<ProgressEvent>("romm://progress", (e) => fn(e.payload));
 }
 
-// Cover art (and RetroAchievements badges, which are ordinary server assets) is fetched through the backend (it needs the auth token) and cached on disk there;
-// this just de-duplicates concurrent requests for the same image.
 const covers = new Map<string, Promise<string | null>>();
 export function loadCover(romId: number, path: string): Promise<string | null> {
   const key = `${romId}:${path}`;

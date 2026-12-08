@@ -1,5 +1,3 @@
-//! Fixtures shared by the integration tests: real-format save files, so Sigil (which validates
-//! what it reads, as Argosy's does) accepts them.
 #![allow(dead_code)]
 
 use std::path::Path;
@@ -8,13 +6,9 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// RomM's `content_hash` of the PSP unit for `psp_memory_stick`, as returned by argosy-sigil's
-/// `collect` in the Argosy-pinned build (the reference run), recomputed with RomM's own algorithm.
 pub const PSP_HASH: &str = "fa53bdf2019e7a46ab7b2b16b22cf712";
-/// Same, for `dolphin_gc_folder` (Melee's two saves).
 pub const GC_HASH: &str = "3ca1d87afcdb9dd507f5c31aba7a45ab";
 
-/// A minimal PSF (`PARAM.SFO`) with UTF-8 string entries, laid out like the console writes it.
 pub fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
     let mut keys = Vec::new();
     let mut key_offsets = Vec::new();
@@ -55,12 +49,10 @@ pub fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
     out
 }
 
-/// A PSP save folder's PARAM.SFO: it carries the two keys that make PPSSPP treat it as save data.
 pub fn psp_save_sfo() -> Vec<u8> {
     sfo(&[("SAVEDATA_PARAMS", "xxxxxxxx"), ("SAVEDATA_FILE_LIST", "yyyyyyyy"), ("TITLE", "Save")])
 }
 
-/// The PARAM.SFO of installed game data (a PSN/minis install), which is *not* a save.
 pub fn psp_install_sfo() -> Vec<u8> {
     sfo(&[("TITLE", "Installed game data"), ("DISC_ID", "ULUS10064")])
 }
@@ -71,9 +63,6 @@ pub fn write(root: &Path, rel: &str, data: &[u8]) {
     std::fs::write(p, data).unwrap();
 }
 
-/// The exact fixture the Argosy/Sigil reference run used (see the PSP oracle in the repo notes):
-/// two save folders of one game, an installed-data folder with the same id prefix, and another
-/// game's save.
 pub fn psp_memory_stick(ms: &Path) {
     write(ms, "PSP/SAVEDATA/ULUS10064DATA00/PARAM.SFO", &psp_save_sfo());
     write(ms, "PSP/SAVEDATA/ULUS10064DATA00/DATA.BIN", &[b'A'; 300]);
@@ -93,9 +82,6 @@ pub fn zip_entries(bytes: &[u8]) -> Vec<String> {
     v
 }
 
-// ---- GameCube ---------------------------------------------------------------------------------
-
-/// A `.gci` file: 0x40-byte header (as Dolphin's GCI folder stores it) plus `blocks` × 8 KiB.
 pub fn gci(gamecode: &[u8; 4], maker: &[u8; 2], name: &str, blocks: u16, fill: u8) -> Vec<u8> {
     let mut h = vec![0u8; 0x40];
     h[0..4].copy_from_slice(gamecode);
@@ -111,16 +97,12 @@ pub fn gci(gamecode: &[u8; 4], maker: &[u8; 2], name: &str, blocks: u16, fill: u
     h
 }
 
-/// Dolphin's GCI folder for two games: Melee (GALE) with two saves, and Zelda (GZLE) with one.
 pub fn dolphin_gc_folder(root: &Path) {
     write(root, "GC/USA/Card A/01-GALE-gzle.gci", &gci(b"GALE", b"01", "melee_save", 3, 0x11));
     write(root, "GC/USA/Card A/01-GALE-opts.gci", &gci(b"GALE", b"01", "melee_opts", 1, 0x22));
     write(root, "GC/USA/Card A/01-GZLE-zelda.gci", &gci(b"GZLE", b"01", "zelda_save", 2, 0x33));
 }
 
-// ---- PlayStation ------------------------------------------------------------------------------
-
-/// A raw PS1 memory card holding `saves` = (directory name, block count), laid out in order.
 pub fn ps1_card(saves: &[(&str, usize)]) -> Vec<u8> {
     let mut card = vec![0u8; 128 * 1024];
     card[0..2].copy_from_slice(b"MC");
@@ -144,16 +126,12 @@ pub fn ps1_card(saves: &[(&str, usize)]) -> Vec<u8> {
         }
         block += blocks;
     }
-    // Data frames carry a recognisable payload, so two cards differ.
     for f in 16..1024usize {
         card[f * 128] = ((f * 7) & 0xFF) as u8;
     }
     card
 }
 
-// ---- Wii and 3DS ------------------------------------------------------------------------------
-
-/// Wii Sports' (RSBE) save data under Dolphin's user folder.
 pub fn wii_title(root: &Path) {
     write(root, "Wii/title/00010000/52534245/data/rs_save.dat", &[b's'; 64]);
     write(root, "Wii/title/00010000/52534245/data/banner.bin", &[b'b'; 32]);
@@ -161,7 +139,6 @@ pub fn wii_title(root: &Path) {
 
 const N3DS_SD: &str = "sdmc/Nintendo 3DS/00000000000000000000000000000000/00000000000000000000000000000000/";
 
-/// One 3DS title's save, metadata and extdata, its installed content (not a save), and another game's save.
 pub fn azahar_sdmc(root: &Path) {
     write(root, &format!("{N3DS_SD}title/00040000/0017c400/data/00000001/save.bin"), &[b'3'; 128]);
     write(root, &format!("{N3DS_SD}title/00040000/0017c400/data/00000001.metadata"), &[b'm'; 16]);
@@ -169,8 +146,6 @@ pub fn azahar_sdmc(root: &Path) {
     write(root, &format!("{N3DS_SD}title/00040000/0017c400/content/00000000.app"), &b"installed".repeat(9));
     write(root, &format!("{N3DS_SD}title/00040000/00033500/data/00000001/other.bin"), &[b'o'; 8]);
 }
-
-// ---- Disc images -------------------------------------------------------------------------------
 
 fn both_u32(v: u32) -> [u8; 8] {
     let mut o = [0u8; 8];
@@ -186,7 +161,6 @@ fn both_u16(v: u16) -> [u8; 4] {
     o
 }
 
-/// One ISO 9660 directory record.
 fn iso_record(extent: u32, size: u32, is_dir: bool, name: &[u8]) -> Vec<u8> {
     let mut len = 33 + name.len();
     if len % 2 == 1 {
@@ -204,12 +178,9 @@ fn iso_record(extent: u32, size: u32, is_dir: bool, name: &[u8]) -> Vec<u8> {
     r
 }
 
-/// A minimal but valid ISO 9660 image with `files` in its root directory: enough for a real
-/// container parser to read, which is what identifying a game from its disc needs.
 pub fn iso9660(files: &[(&str, &[u8])]) -> Vec<u8> {
     const S: usize = 2048;
     let root_extent = 18u32;
-    // Directory records: ".", "..", then each file (data follows the directory, a sector apiece or more).
     let mut dir = iso_record(root_extent, S as u32, true, &[0]);
     dir.extend(iso_record(root_extent, S as u32, true, &[1]));
     let mut next = root_extent + 1;
@@ -249,18 +220,12 @@ pub fn iso9660(files: &[(&str, &[u8])]) -> Vec<u8> {
     img
 }
 
-/// A PSP UMD as far as identification goes: `UMD_DATA.BIN` at the root names the disc.
 pub fn psp_disc(serial_with_dash: &str) -> Vec<u8> {
     iso9660(&[("UMD_DATA.BIN", format!("{serial_with_dash}|0000000000000000|0001|G").as_bytes())])
 }
 
-// ---- Dreamcast --------------------------------------------------------------------------------
-
-/// What a claimed `MYGAME_SAV` (1 KiB of 0x07) travels as, from the reference run through argosy-sigil.
 pub const VMU_CLAIMED_HASH: &str = "d03449138a9bbd350f60966f3cce1fc6";
 
-/// A 128 KiB Dreamcast VMU holding `saves` (name, data), laid out as the console does: 256 blocks of
-/// 512 bytes, root block 255, FAT 254, directory 253 down to 241, user blocks 0..200.
 pub fn vmu(saves: &[(&str, &[u8])]) -> Vec<u8> {
     const B: usize = 512;
     let stamp = [0x20u8, 0x26, 0x10, 0x29, 0x12, 0, 0, 0];
@@ -310,20 +275,13 @@ pub fn vmu(saves: &[(&str, &[u8])]) -> Vec<u8> {
     img
 }
 
-/// The shared VMU Flycast keeps, holding a save of the game played and one of another game.
 pub fn vmu_with_both() -> Vec<u8> {
     vmu(&[("MYGAME_SAV", &[7u8; 1024]), ("OTHER_SAV", &[9u8; 512])])
 }
 
-/// The same VMU before the game was played: only the other game's save.
 pub fn vmu_before_play() -> Vec<u8> {
     vmu(&[("OTHER_SAV", &[9u8; 512])])
 }
-
-// ---------------------------------------------------------------------------------------------
-// QEMU as the referee for xemu disk images. The tests that need it skip (loudly) where
-// `qemu-img` is not installed; where it is, it judges the image independently of this crate.
-// ---------------------------------------------------------------------------------------------
 
 pub mod qemu {
     use std::path::Path;
@@ -333,19 +291,11 @@ pub mod qemu {
         Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success())
     }
 
-    /// Whether the real QEMU tools are here: `qemu-img` to judge an image, `qemu-io` to hold one open.
-    /// Both come in the `qemu-utils` package.
     fn installed() -> bool {
         static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *INSTALLED.get_or_init(|| runs("qemu-img") && runs("qemu-io"))
     }
 
-    /// Call before a check that needs QEMU. `true`: go ahead.
-    ///
-    /// Without QEMU there is nothing independent to judge a disk image by, and a test that skips
-    /// itself still reports as passed, which reads as a guarantee nobody checked. So on a developer's
-    /// machine it says so and returns `false`, but where the run must not skip (`CI` is set, as GitHub
-    /// Actions does; or `ROMM_REQUIRE_QEMU`) a missing QEMU fails the test and says how to fix it.
     pub fn require() -> bool {
         if installed() {
             return true;
@@ -357,7 +307,6 @@ pub mod qemu {
         false
     }
 
-    /// `qemu-img check`: every refcount, L1 and L2 entry consistent, nothing leaked or corrupt.
     pub fn check(img: &Path) -> Result<(), String> {
         let out = Command::new("qemu-img").args(["check", "-f", "qcow2"]).arg(img).output().map_err(|e| e.to_string())?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
@@ -368,13 +317,11 @@ pub mod qemu {
         }
     }
 
-    /// The guest disk as a sparse raw file, read by QEMU.
     pub fn to_raw(img: &Path, raw: &Path) {
         let st = Command::new("qemu-img").args(["convert", "-f", "qcow2", "-O", "raw"]).arg(img).arg(raw).status().unwrap();
         assert!(st.success(), "qemu-img convert failed");
     }
 
-    /// Whether QEMU reads the two disks as identical (a raw model against a qcow2 image).
     pub fn same_disk(raw: &Path, img: &Path) -> Result<(), String> {
         let out = Command::new("qemu-img").args(["compare", "-f", "raw", "-F", "qcow2"]).arg(raw).arg(img).output().map_err(|e| e.to_string())?;
         if out.status.success() {
@@ -385,7 +332,6 @@ pub mod qemu {
     }
 }
 
-/// A file that starts failing after a set number of writes, to stop a transaction at every point.
 pub struct Flaky {
     pub f: std::fs::File,
     pub left: std::rc::Rc<std::cell::Cell<i64>>,
@@ -431,14 +377,11 @@ impl romm_core::xbox::qcow2::BackingFile for Flaky {
     }
 }
 
-/// A real QEMU process (`qemu-io`) holding an image open read-write, as xemu does while it runs.
-/// Linux only: that is where a QEMU can be had here, and where its locks can be seen.
 #[cfg(target_os = "linux")]
 pub struct QemuHolder(std::process::Child);
 
 #[cfg(target_os = "linux")]
 impl QemuHolder {
-    /// `None` if `qemu-io` is not installed. Returns once the image is visibly in use.
     pub fn start(img: &Path) -> Option<QemuHolder> {
         let child = std::process::Command::new("qemu-io")
             .args(["-c", "sleep 120000"])
@@ -457,7 +400,6 @@ impl QemuHolder {
         panic!("qemu-io never took the image's locks");
     }
 
-    /// Ends it and waits until the image is free again.
     pub fn stop(mut self, img: &Path) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -479,8 +421,6 @@ impl Drop for QemuHolder {
     }
 }
 
-/// A minimal XEX2: the magic, and one `0x00040006` (execution info) optional header whose title id
-/// is `title_id`. Enough for Sigil to read the game's id.
 pub fn xex(title_id: u32) -> Vec<u8> {
     let mut b = vec![0u8; 0x100];
     b[0..4].copy_from_slice(b"XEX2");
@@ -491,7 +431,6 @@ pub fn xex(title_id: u32) -> Vec<u8> {
     b
 }
 
-/// A trimmed Xbox 360 disc image (XDVDFS at offset 0) whose root holds `default.xex`.
 pub fn xbox360_disc(xex: &[u8]) -> Vec<u8> {
     const SECTOR: usize = 2048;
     const MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
@@ -504,7 +443,6 @@ pub fn xbox360_disc(xex: &[u8]) -> Vec<u8> {
     img[vd + 0x7EC..vd + 0x7EC + 20].copy_from_slice(MAGIC);
     let table = root_sector * SECTOR;
     img[table..table + SECTOR].fill(0xFF);
-    // One directory entry: no left/right subtree, the file's sector and size, "normal file", its name.
     let name = b"default.xex";
     let mut e = vec![0u8; 14 + name.len()];
     e[4..8].copy_from_slice(&(file_sector as u32).to_le_bytes());
@@ -517,22 +455,15 @@ pub fn xbox360_disc(xex: &[u8]) -> Vec<u8> {
     img
 }
 
-// ---------------------------------------------------------------------------------------------
-// The negotiate answer, as the sync tests (`sync_tests`, `xenia_tests`) word it
-// ---------------------------------------------------------------------------------------------
-
-/// An operation as RomM words it in a negotiate answer, for game `rom_id`.
 pub fn op_for(rom_id: i64, action: &str, save_id: impl Into<Option<i64>>, name: &str) -> Value {
     let save_id: Option<i64> = save_id.into();
     json!({"action": action, "rom_id": rom_id, "save_id": save_id, "file_name": name, "slot": "autosave", "emulator": null})
 }
 
-/// `op_for` game 7, which is the game the sync tests are about.
 pub fn op(action: &str, save_id: Option<i64>, name: &str) -> Value {
     op_for(7, action, save_id, name)
 }
 
-/// Answers every negotiate with `ops`, in a session numbered 42.
 pub async fn mock_negotiate(server: &MockServer, ops: Vec<Value>) {
     Mock::given(method("POST"))
         .and(path("/api/sync/negotiate"))

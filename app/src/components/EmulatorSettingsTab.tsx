@@ -1,11 +1,6 @@
 import { chosen, clearScope, countChosen, setChoice } from "../emulation";
 import type { EmulationScope, EmulatorSettings } from "../types";
 
-/**
- * Emulators & BIOS → Emulator settings: how the user's own emulators should run games. Nothing is
- * installed or managed here (the emulators stay the user's); what is chosen is applied each time a
- * game is launched from this app. A setting left on "Don't change" is never touched.
- */
 export function EmulatorSettingsTab({
   scopes, error, values, onChange,
 }: {
@@ -38,7 +33,6 @@ function ScopeCard({ sc, values, onChange }: { sc: EmulationScope; values: Emula
         </span>
       </div>
 
-      {/* The same rows as Emulator mapping: the name (with its note under it) on the left, the dropdown on the right. */}
       <ul className="rows">
         {sc.settings.map((s) => (
           <li key={s.id}>

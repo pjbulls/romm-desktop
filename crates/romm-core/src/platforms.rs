@@ -1,21 +1,11 @@
-//! Which emulator plays which RomM platform, and which choices make sense for each.
-//!
-//! Two things are offered for a platform and nothing else: standalone emulators whose
-//! profile lists the platform, and RetroArch cores that are listed for it in
-//! [`retroarch::CORES`]. So Game Boy offers Game Boy cores and never an Xbox or PlayStation
-//! emulator, and the same rules reject a nonsensical choice when one is saved.
-
 use std::collections::BTreeMap;
 
 use crate::profiles::{self, RETROARCH};
 use crate::retroarch;
 
-/// One thing a user can pick for a platform: a standalone emulator, or RetroArch with a core.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
-    /// Profile id (`dolphin`, `retroarch`, …).
     pub emulator: String,
-    /// Libretro core; only meaningful for RetroArch.
     pub core: Option<String>,
 }
 
@@ -28,7 +18,6 @@ impl Choice {
         Choice { emulator: RETROARCH.to_string(), core: Some(core.to_string()) }
     }
 
-    /// Compact form shared by the UI and the config setters: `dolphin`, `retroarch:gambatte`.
     pub fn value(&self) -> String {
         match &self.core {
             Some(c) => format!("{}:{c}", self.emulator),
@@ -43,7 +32,6 @@ impl Choice {
         }
     }
 
-    /// `Dolphin`, `RetroArch · Gambatte`.
     pub fn label(&self) -> String {
         let name = profiles::get(&self.emulator).map(|p| p.name).unwrap_or_else(|| self.emulator.clone());
         match &self.core {
@@ -53,9 +41,6 @@ impl Choice {
     }
 }
 
-/// Everything that can play `slug`: standalone emulators that claim it, then the RetroArch
-/// cores listed for it. The first entry is what "Automatic" picks. Empty means nothing here
-/// can play the platform yet.
 pub fn choices_for(slug: &str) -> Vec<Choice> {
     let mut out: Vec<Choice> = profiles::builtin()
         .into_iter()
@@ -66,7 +51,6 @@ pub fn choices_for(slug: &str) -> Vec<Choice> {
     out
 }
 
-/// The platforms `profile` plays: the ones it lists, or for RetroArch every platform it has a core for.
 pub fn handled_by(profile: &profiles::Profile) -> Vec<String> {
     if profile.id == RETROARCH {
         retroarch::supported_slugs().map(String::from).collect()
@@ -75,7 +59,6 @@ pub fn handled_by(profile: &profiles::Profile) -> Vec<String> {
     }
 }
 
-/// Can this emulator play this platform at all?
 pub fn can_play(slug: &str, emulator: &str) -> bool {
     if emulator == RETROARCH {
         return !retroarch::cores_for(slug).is_empty();
@@ -83,15 +66,10 @@ pub fn can_play(slug: &str, emulator: &str) -> bool {
     profiles::get(emulator).is_some_and(|p| p.platforms.iter().any(|s| s == slug))
 }
 
-/// What "Automatic" resolves to: a profile that claims the platform, else RetroArch if it
-/// has a core for it.
 fn automatic(slug: &str) -> Option<String> {
     choices_for(slug).into_iter().next().map(|c| c.emulator)
 }
 
-/// Resolution order: the user's choice → automatic. A saved choice that can't play the
-/// platform (e.g. left over from when any emulator could be assigned to any system) is
-/// ignored rather than launching the wrong emulator.
 pub fn emulator_for(slug: &str, overrides: &BTreeMap<String, String>) -> Option<String> {
     if let Some(id) = overrides.get(slug).filter(|id| can_play(slug, id)) {
         return Some(id.clone());
@@ -99,12 +77,9 @@ pub fn emulator_for(slug: &str, overrides: &BTreeMap<String, String>) -> Option<
     automatic(slug)
 }
 
-/// What the config currently says about a platform.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Saved {
-    /// A usable explicit choice; `None` means Automatic.
     pub choice: Option<Choice>,
-    /// A saved emulator that can't play this platform, so it's being ignored.
     pub ignored: Option<String>,
 }
 
@@ -118,15 +93,12 @@ pub fn saved(slug: &str, emulators: &BTreeMap<String, String>, cores: &BTreeMap<
         }
         Some(id) => Saved { choice: None, ignored: Some(id.clone()) },
         None => {
-            // Automatic, but a core may still have been picked (by hand in the config file).
             let by_hand = (automatic(slug).as_deref() == Some(RETROARCH)).then(|| cores.get(slug)).flatten();
             Saved { choice: by_hand.map(|c| Choice::core(c)), ignored: None }
         }
     }
 }
 
-/// Validates and applies a choice (`None` = back to Automatic), keeping the emulator and core
-/// maps consistent. On error nothing is changed.
 pub fn set_choice(
     emulators: &mut BTreeMap<String, String>,
     cores: &mut BTreeMap<String, String>,
@@ -200,9 +172,7 @@ mod tests {
     #[test]
     fn ds_stays_on_retroarch_and_the_two_xboxes_do_not_share_an_emulator() {
         let none = BTreeMap::new();
-        // No standalone DS profile: save sync for DS goes through RetroArch's melonDS core.
         assert_eq!(emulator_for("nds", &none).unwrap(), "retroarch");
-        // xemu is original Xbox only and Xenia is Xbox 360 only; neither is offered for the other.
         assert!(!can_play("xbox360", "xemu"));
         assert!(!can_play("xbox", "xenia"));
     }
@@ -225,7 +195,6 @@ mod choice_tests {
         choices_for(slug).iter().map(Choice::value).collect()
     }
 
-    /// Every platform anything knows about: standalone profiles plus RetroArch's table.
     fn all_slugs() -> std::collections::BTreeSet<String> {
         let mut s: std::collections::BTreeSet<String> = retroarch::supported_slugs().map(String::from).collect();
         for p in profiles::builtin() {
@@ -240,7 +209,6 @@ mod choice_tests {
             values("gb"),
             ["retroarch:gambatte", "retroarch:mgba", "retroarch:sameboy", "retroarch:gearboy", "retroarch:tgbdual", "retroarch:vbam"]
         );
-        // No console emulators, and no cores for other systems.
         for v in values("gb") {
             assert!(v.starts_with("retroarch:"), "{v}");
         }
@@ -277,8 +245,6 @@ mod choice_tests {
         assert!(choices_for("not-a-platform").is_empty());
     }
 
-    /// The core guarantee: a standalone emulator is only ever offered for platforms its own
-    /// profile lists, whatever gets added later.
     #[test]
     fn no_emulator_is_offered_for_a_platform_it_does_not_play() {
         let slugs = all_slugs();
@@ -321,7 +287,6 @@ mod choice_tests {
                 assert!(can_play(&slug, &c.emulator));
             }
         }
-        // And across every platform, anything not offered is refused.
         for slug in all_slugs() {
             let offered = values(&slug);
             for p in profiles::builtin() {
@@ -344,10 +309,8 @@ mod choice_tests {
         assert_eq!(emulator_for("gb", &o).unwrap(), "retroarch");
         o.insert("nds".into(), "no-such-emulator".into());
         assert_eq!(emulator_for("nds", &o).unwrap(), "retroarch");
-        // A valid alternative is still honoured.
         o.insert("psx".into(), "retroarch".into());
         assert_eq!(emulator_for("psx", &o).unwrap(), "retroarch");
-        // And a platform nothing can play stays unplayable even with an override.
         o.insert("switch".into(), "dolphin".into());
         assert!(emulator_for("switch", &o).is_none());
     }
@@ -362,10 +325,8 @@ mod choice_tests {
         assert!(!k.contains_key("psx"), "a stale core must not linger");
         set_choice(&mut e, &mut k, "psx", None).unwrap();
         assert!(e.is_empty() && k.is_empty());
-        // Bare "retroarch" means its default core for that platform.
         set_choice(&mut e, &mut k, "snes", Some("retroarch")).unwrap();
         assert_eq!(k["snes"], "snes9x");
-        // ...and is refused where RetroArch has nothing.
         assert!(set_choice(&mut e, &mut k, "ps2", Some("retroarch")).is_err());
     }
 
@@ -377,7 +338,6 @@ mod choice_tests {
         let err = set_choice(&mut e, &mut k, "gb", Some("retroarch:mupen64plus_next")).unwrap_err();
         assert_eq!(err, "RetroArch · Mupen64Plus-Next can't play 'gb' games");
         assert!(set_choice(&mut e, &mut k, "xbox", Some("dolphin:gambatte")).is_err());
-        // Xenia is Xbox 360 only, and xemu is original Xbox only.
         assert_eq!(set_choice(&mut e, &mut k, "xbox", Some("xenia")).unwrap_err(), "Xenia Canary can't play 'xbox' games");
         assert_eq!(set_choice(&mut e, &mut k, "xbox360", Some("xemu")).unwrap_err(), "xemu can't play 'xbox360' games");
     }
@@ -387,20 +347,16 @@ mod choice_tests {
         let (mut e, mut k) = (Map::new(), Map::new());
         assert_eq!(saved("gb", &e, &k), Saved::default());
 
-        // Older config: RetroArch chosen for PS1 with no core recorded → its default core.
         e.insert("psx".into(), "retroarch".into());
         assert_eq!(saved("psx", &e, &k).choice.unwrap().value(), "retroarch:pcsx_rearmed");
 
-        // A core picked by hand while the platform is on Automatic (RetroArch) still shows.
         k.insert("snes".into(), "bsnes".into());
         assert_eq!(saved("snes", &e, &k).choice.unwrap().value(), "retroarch:bsnes");
 
-        // A core outside the table (hand-edited, e.g. a newer one) is kept, not dropped.
         e.insert("snes".into(), "retroarch".into());
         k.insert("snes".into(), "bsnes_hd_beta".into());
         assert_eq!(saved("snes", &e, &k).choice.unwrap().value(), "retroarch:bsnes_hd_beta");
 
-        // An emulator that can't play the platform is reported as ignored.
         e.insert("gb".into(), "xemu".into());
         let s = saved("gb", &e, &k);
         assert_eq!((s.choice, s.ignored.as_deref()), (None, Some("xemu")));

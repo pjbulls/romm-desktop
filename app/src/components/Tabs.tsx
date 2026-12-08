@@ -3,15 +3,9 @@ import { useRef, type ReactNode } from "react";
 export interface TabDef<T extends string> {
   id: T;
   label: string;
-  /** Unsaved changes on this tab: shown as a dot. */
   dirty?: boolean;
 }
 
-/**
- * A row of tabs. Every tab stays in the tab order (no roving tabindex) because the game controller
- * navigates by moving focus to the nearest focusable element, and would skip tabs that aren't.
- * Arrow keys, Home and End also move between them, as on any tab list.
- */
 export function Tabs<T extends string>({
   tabs, active, onChange, label, idPrefix,
 }: {
@@ -59,7 +53,6 @@ export function Tabs<T extends string>({
   );
 }
 
-/** The content of the active tab. Only that one is rendered, so hidden controls are never focusable. */
 export function TabPanel({ id, idPrefix, children }: { id: string; idPrefix: string; children: ReactNode }) {
   return (
     <div role="tabpanel" id={`${idPrefix}-panel-${id}`} aria-labelledby={`${idPrefix}-tab-${id}`}>

@@ -4,12 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EmulationScope, Emulator, EmulatorSettings, EmulatorsTab, Platform } from "../types";
 
-/**
- * Mounts the real Emulators & BIOS page against a fake Tauri backend. What this guards: the page's
- * three blocks each have their own tab (Executables, BIOS, Emulator mapping) and the emulator
- * settings, moved here from Settings, are the last one; edits to those survive switching tabs, are
- * saved on their own and only when asked, and nothing about them is requested until that tab is opened.
- */
 const h = vi.hoisted(() => ({
   calls: [] as { cmd: string; args: any }[],
   backend: null as null | ((cmd: string, args: any) => Promise<unknown>),
@@ -287,7 +281,6 @@ describe("Emulators & BIOS → Emulator settings", () => {
     const card = tid("emu-scope-dolphin")!;
     const rows = [...card.querySelectorAll("ul.rows > li")];
     expect(rows.map((r) => r.querySelector(".row-main .row-name")!.textContent)).toEqual(["Internal resolution", "Screen mode"]);
-    // The dropdown is a sibling of the name in the same row, not a control stacked under a label.
     expect(rows[0].querySelector(":scope > select.choice-select")).toBe(tid("emu-dolphin-resolution"));
     expect(rows[1].querySelector(":scope > select.choice-select")).toBe(tid("emu-dolphin-fullscreen"));
     expect(card.querySelector("label")).toBeNull();
@@ -308,7 +301,6 @@ describe("Emulators & BIOS → Emulator settings", () => {
     const note = [...host.querySelectorAll("ul.rows > li")].find((r) => r.textContent?.includes("How sharp the picture is."))!;
     expect(note.querySelector(".row-main")!.textContent).toBe("Internal resolutionHow sharp the picture is.");
     expect(note.querySelector(":scope > select")).not.toBeNull(); // still beside it, not inside it
-    // A setting with no note has just its name.
     expect([...host.querySelectorAll("ul.rows > li")].find((r) => r.textContent?.includes("Screen mode"))!.querySelector(".row-main")!.textContent).toBe("Screen mode");
   });
 

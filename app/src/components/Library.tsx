@@ -23,7 +23,6 @@ interface Props {
   mode: Mode;
   platforms: Platform[];
   onGoEmulators: () => void;
-  /** The library was reloaded from the server: the sidebar's game counts are out of date. */
   onLibraryChanged: () => void;
 }
 
@@ -33,12 +32,9 @@ export function Library({ mode, platforms, onGoEmulators, onLibraryChanged }: Pr
   const q = useDebounced(search.trim(), 250);
   const [items, setItems] = useState<Game[]>([]);
   const [total, setTotal] = useState<number | null>(null);
-  // Starts true: the first fetch begins right after mount, and rendering "nothing" for that frame
-  // flashed a "No games" message and left a gap in which controller focus recovery could misfire.
   const [loading, setLoading] = useState(true);
   const [done, setDone] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // The whole library is fetched before the first list can be shown; say how far along that is.
   const [fetching, setFetching] = useState<{ loaded: number; total: number | null } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [open, setOpen] = useState<Game | null>(null);
@@ -49,7 +45,6 @@ export function Library({ mode, platforms, onGoEmulators, onLibraryChanged }: Pr
   }, []);
   const closeGame = useCallback(() => {
     setOpen(null);
-    // Put focus back on the card (matters for keyboard and controller users).
     requestAnimationFrame(() => opener.current?.isConnected && opener.current.focus());
   }, []);
 
@@ -102,7 +97,6 @@ export function Library({ mode, platforms, onGoEmulators, onLibraryChanged }: Pr
     return () => { un.then((f) => f()).catch(() => {}); };
   }, []);
 
-  // Fetches the whole library again (new ROMs, a changed default version) and starts the list over.
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
@@ -126,7 +120,6 @@ export function Library({ mode, platforms, onGoEmulators, onLibraryChanged }: Pr
     return () => io.disconnect();
   }, [fetchPage, done]);
 
-  // "/" jumps to search, like most library apps.
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (e.key === "/" && document.activeElement?.tagName !== "INPUT") {

@@ -1,6 +1,3 @@
-// Gamepad → actions. Pure functions, no DOM, so the timing rules are unit-testable.
-// Assumes the W3C "standard" button layout, which browsers apply to Xbox/PlayStation/Switch pads.
-
 export type Action =
   | "up" | "down" | "left" | "right"
   | "accept" | "back" | "x" | "y"
@@ -16,7 +13,6 @@ const BUTTONS: Record<number, Action> = {
 
 export const STICK_THRESHOLD = 0.55;
 export const SCROLL_DEADZONE = 0.2;
-/** Only these keep firing while held. */
 const REPEATABLE: ReadonlySet<Action> = new Set<Action>(["up", "down", "left", "right", "lt", "rt"]);
 
 export interface Snapshot {
@@ -30,8 +26,6 @@ export interface Held {
 }
 
 export interface InputState {
-  /** False until the pad has been seen fully released, so a button that's still down when we
-   *  (re)gain focus, e.g. the one that quit the emulator, can't trigger anything. */
   armed: boolean;
   held: Partial<Record<Action, Held>>;
 }
@@ -53,14 +47,12 @@ export function activeActions(s: Snapshot): Set<Action> {
   const ax = s.axes[0] ?? 0;
   const ay = s.axes[1] ?? 0;
   if (Math.max(Math.abs(ax), Math.abs(ay)) > STICK_THRESHOLD) {
-    // Dominant axis only, so a diagonal flick doesn't fire two directions.
     if (Math.abs(ax) >= Math.abs(ay)) out.add(ax < 0 ? "left" : "right");
     else out.add(ay < 0 ? "up" : "down");
   }
   return out;
 }
 
-/** Right stick vertical, −1…1 with a deadzone; used for smooth scrolling. */
 export function scrollAxis(s: Snapshot): number {
   const v = s.axes[3] ?? 0;
   return Math.abs(v) < SCROLL_DEADZONE ? 0 : v;
@@ -98,7 +90,6 @@ export function step(state: InputState, snap: Snapshot, now: number, timing: Tim
   return { state: { armed: true, held }, fired, scrollY };
 }
 
-/** Combine several pads: any pad's button counts, and the strongest axis wins. */
 export function mergeSnapshots(snaps: Snapshot[]): Snapshot {
   const buttons: boolean[] = [];
   const axes: number[] = [];

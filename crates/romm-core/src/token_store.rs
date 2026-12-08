@@ -1,51 +1,19 @@
-//! Where the RomM API token is kept.
-//!
-//! The token is a long-lived credential: with the scopes this app asks for it can read the whole
-//! library and overwrite saves. So on a normal install it goes into the operating system's
-//! keychain, where it is protected by the user's login rather than by a file's permissions:
-//!
-//! * Windows: the Credential Manager (a generic credential, local to this machine).
-//! * Linux: the Secret Service (GNOME Keyring, KWallet, KeePassXC, ...), over D-Bus.
-//!
-//! Two situations keep a plain file in the config folder (`token`, mode 0600) instead:
-//!
-//! * Portable mode (`ROMM_DESKTOP_HOME`) and `ROMM_DESKTOP_KEYCHAIN=off`: everything the user asked
-//!   to keep in one folder stays there. This is also what the test and smoke harnesses use.
-//! * No keychain is reachable (a headless box, no Secret Service running, a locked keyring nobody can
-//!   unlock). [`store_token`] then falls back to the file and says so in [`TokenStorage`], so the
-//!   caller can tell the user rather than quietly keeping a secret somewhere weaker than they expect.
-//!
-//! A token file written by an earlier version is moved into the keychain the first time it is read,
-//! and only deleted once the keychain has been read back with the same value.
-//!
-//! The keychain is reached through the small [`Vault`] trait so that the logic above (fallbacks,
-//! migration, what gets deleted when) is tested with an in-memory vault and never touches the
-//! keychain of whoever runs the tests.
-
 use std::fs;
 use std::sync::Arc;
 
 use crate::config::AppDirs;
 use crate::error::{Error, Result};
 
-/// The keychain item's service and user: together they name the one item this app keeps.
 const KEYCHAIN_SERVICE: &str = "app.romm.romm-desktop";
 const KEYCHAIN_USER: &str = "api-token";
 
-/// Where [`store_token`] put the token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenStorage {
-    /// In the operating system's keychain.
     Keychain,
-    /// In the `token` file of the config folder. `why_not_keychain` is `None` when that was the
-    /// intent (portable mode, or the keychain switched off), and the keychain's own error when it
-    /// was a fallback.
     File { why_not_keychain: Option<String> },
 }
 
 impl TokenStorage {
-    /// What to tell the user, when the token ended up somewhere other than they would expect: only a
-    /// fallback from the keychain is worth a warning.
     pub fn warning(&self, dirs: &AppDirs) -> Option<String> {
         match self {
             TokenStorage::File { why_not_keychain: Some(why) } => Some(format!(
@@ -58,20 +26,15 @@ impl TokenStorage {
     }
 }
 
-/// A place that can hold exactly one secret: the keychain item, or a stand-in for it in tests.
-/// Errors are the place's own words, for the user.
 pub(crate) trait Vault {
     fn get(&self) -> std::result::Result<Option<String>, String>;
     fn set(&self, secret: &str) -> std::result::Result<(), String>;
-    /// Deleting what is not there is not an error.
     fn delete(&self) -> std::result::Result<(), String>;
 }
 
 pub(crate) enum Backend {
-    /// The file only (portable mode, keychain switched off).
     File,
     Keychain(Box<dyn Vault>),
-    /// The keychain was wanted but could not be reached; the file stands in and the reason is kept.
     KeychainUnavailable(String),
 }
 
@@ -85,35 +48,21 @@ fn backend(dirs: &AppDirs) -> Backend {
     }
 }
 
-// ------------------------------------------------------------------------------ public functions
-
-/// Keeps `token` (surrounding whitespace is dropped) and says where it went. The keychain is
-/// tried first and read back; if that fails the token is written to the file instead, so that
-/// signing in never fails for want of a keychain, and the result says so (see
-/// [`TokenStorage::warning`]). Whatever the old place held is removed once the new one is good.
 pub fn store_token(dirs: &AppDirs, token: &str) -> Result<TokenStorage> {
     store_in(dirs, token, &backend(dirs))
 }
 
-/// The saved token, if there is one and it can be read.
 pub fn load_token(dirs: &AppDirs) -> Option<String> {
     read_token(dirs).ok().flatten()
 }
 
-/// The saved token. `Ok(None)` is "nothing saved"; an error means a token may well be saved but
-/// cannot be read right now (the keychain is locked or unreachable and no file has it either),
-/// which is different from having none and is worth telling the user.
 pub fn read_token(dirs: &AppDirs) -> Result<Option<String>> {
     read_in(dirs, &backend(dirs))
 }
 
-/// Forgets the token everywhere it might be: the keychain and the file. Both are always tried; if
-/// either fails the error says which, because a token that is still stored is not a sign-out.
 pub fn delete_token(dirs: &AppDirs) -> Result<()> {
     delete_in(dirs, &backend(dirs))
 }
-
-// ------------------------------------------------------------------------------------- the logic
 
 pub(crate) fn store_in(dirs: &AppDirs, token: &str, backend: &Backend) -> Result<TokenStorage> {
     let token = token.trim();
@@ -125,8 +74,6 @@ pub(crate) fn store_in(dirs: &AppDirs, token: &str, backend: &Backend) -> Result
         Backend::KeychainUnavailable(why) => Some(why.clone()),
         Backend::Keychain(vault) => match put_and_verify(vault.as_ref(), token) {
             Ok(()) => {
-                // The keychain has it. A file left by an earlier version (or an earlier fallback)
-                // holds an older copy in the clear: remove it.
                 remove_token_file(dirs)?;
                 return Ok(TokenStorage::Keychain);
             }
@@ -137,8 +84,6 @@ pub(crate) fn store_in(dirs: &AppDirs, token: &str, backend: &Backend) -> Result
     Ok(TokenStorage::File { why_not_keychain })
 }
 
-/// Writes to the vault and reads it back: some stores accept a write they then do not keep (a keyring
-/// that locked meanwhile), and the file must not be deleted on their word alone.
 fn put_and_verify(vault: &dyn Vault, token: &str) -> std::result::Result<(), String> {
     vault.set(token)?;
     match vault.get()? {
@@ -148,9 +93,6 @@ fn put_and_verify(vault: &dyn Vault, token: &str) -> std::result::Result<(), Str
     }
 }
 
-/// Moves the token in the file into the keychain and removes the file, but only once the keychain has
-/// proved it holds the token (see `put_and_verify`). If it will not take it, the file stays the only
-/// copy and goes on being used.
 fn move_file_token_into(dirs: &AppDirs, vault: &dyn Vault, token: &str) {
     match put_and_verify(vault, token) {
         Ok(()) => {
@@ -178,18 +120,12 @@ pub(crate) fn read_in(dirs: &AppDirs, backend: &Backend) -> Result<Option<String
         Ok(Some(token)) => match file {
             None => Ok(Some(token)),
             Some(file_token) if file_token == token => {
-                // The same token twice: the file is a leftover (`store_in` removes it once the keychain has the token).
                 if let Err(e) = remove_token_file(dirs) {
                     tracing::warn!("could not remove the old token file: {e}");
                 }
                 Ok(Some(token))
             }
             Some(file_token) => {
-                // Two different tokens. `store_in` removes the file as soon as the keychain takes a token, so a
-                // file that is still there beside another token was written after it: when the keychain was locked
-                // at sign-in and the file stood in, or by an older version of the app run in between. It is the
-                // newer, and it must not lose to what it replaced (that would sign the user back in with the old
-                // token and delete the file holding the new one).
                 move_file_token_into(dirs, vault, &file_token);
                 Ok(Some(file_token))
             }
@@ -197,8 +133,6 @@ pub(crate) fn read_in(dirs: &AppDirs, backend: &Backend) -> Result<Option<String
         Ok(None) => match file {
             None => Ok(None),
             Some(token) => {
-                // An earlier version kept it in the file. Move it, once the keychain has proved it
-                // holds it; if the keychain will not take it, keep using the file as before.
                 move_file_token_into(dirs, vault, &token);
                 Ok(Some(token))
             }
@@ -226,9 +160,6 @@ pub(crate) fn delete_in(dirs: &AppDirs, backend: &Backend) -> Result<()> {
         Backend::File => {}
     }
     match remove_token_file(dirs) {
-        // A keychain that cannot be reached cannot be cleared, but if the token was in the file
-        // (which is where `store_in` put it when it could not be reached) there is nothing in it to clear.
-        // Only when there was no file is the token possibly still out of reach in there.
         Ok(removed) => {
             if let (Some(why), false) = (unreachable, removed) {
                 failures.push(format!("from the OS keychain (which cannot be reached: {why})"));
@@ -243,13 +174,10 @@ pub(crate) fn delete_in(dirs: &AppDirs, backend: &Backend) -> Result<()> {
     }
 }
 
-// -------------------------------------------------------------------------------------- the file
-
 fn read_token_file(dirs: &AppDirs) -> Option<String> {
     fs::read_to_string(dirs.token_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Whether there was a file to remove.
 fn remove_token_file(dirs: &AppDirs) -> std::io::Result<bool> {
     match fs::remove_file(dirs.token_file()) {
         Ok(()) => Ok(true),
@@ -258,19 +186,13 @@ fn remove_token_file(dirs: &AppDirs) -> std::io::Result<bool> {
     }
 }
 
-// ---------------------------------------------------------------------------- the OS keychain
-
 use keyring_core::api::CredentialStore;
 
-/// The one keychain item, in whatever store this platform has.
 struct OsKeychain {
     store: Arc<CredentialStore>,
 }
 
 impl OsKeychain {
-    /// Connects to the platform's credential store (on Linux this opens a D-Bus session, so it is
-    /// done once per operation rather than kept: the app reads the token at start-up and at login,
-    /// not per request, and a connection kept for days would not survive the keyring restarting).
     fn connect() -> std::result::Result<OsKeychain, String> {
         platform_store().map(|store| OsKeychain { store })
     }
@@ -321,9 +243,6 @@ fn platform_store() -> std::result::Result<Arc<CredentialStore>, String> {
     Err("this platform has no supported keychain".into())
 }
 
-/// Windows credentials default to roaming with the user's domain profile; a token for one LAN server
-/// and one registered device should stay on this machine. (Other stores reject modifiers they do not
-/// know, so this is Windows-only.)
 #[cfg(windows)]
 fn entry_modifiers() -> Option<std::collections::HashMap<&'static str, &'static str>> {
     Some(std::collections::HashMap::from([("persistence", "Local")]))
@@ -334,22 +253,18 @@ fn entry_modifiers() -> Option<std::collections::HashMap<&'static str, &'static 
     None
 }
 
-// ------------------------------------------------------------------------------------------ tests
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
     use std::sync::Mutex;
 
-    /// An in-memory keychain item that can be told to misbehave.
     #[derive(Default)]
     struct FakeVault {
         value: Mutex<Option<String>>,
         fail_get: bool,
         fail_set: bool,
         fail_delete: bool,
-        /// Accepts a write and does not keep it.
         forgetful: bool,
     }
 
@@ -402,8 +317,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(p).unwrap().permissions().mode() & 0o777
     }
-
-    // ---- storing
 
     #[test]
     fn a_token_goes_into_the_keychain_and_no_file_is_made() {
@@ -491,8 +404,6 @@ mod tests {
         assert_eq!(read_in(&d, &Backend::File).unwrap().as_deref(), Some("rmm_two"));
     }
 
-    // ---- reading
-
     #[test]
     fn nothing_saved_is_none_not_an_error() {
         let t = tempfile::tempdir().unwrap();
@@ -522,7 +433,6 @@ mod tests {
         assert_eq!(read_in(&d, &kc(&v)).unwrap().as_deref(), Some("rmm_old"), "the sign-in survives the upgrade");
         assert_eq!(v.holding().as_deref(), Some("rmm_old"), "now in the keychain");
         assert!(!d.token_file().exists(), "and gone from disk");
-        // A second read comes from the keychain alone.
         assert_eq!(read_in(&d, &kc(&v)).unwrap().as_deref(), Some("rmm_old"));
     }
 
@@ -562,7 +472,6 @@ mod tests {
         assert!(err.contains("no bus"), "{err}");
     }
 
-    /// The keychain as it was when `store_in` could not write to it (locked), holding the old token.
     fn locked_keychain_holding(token: &str) -> Arc<FakeVault> {
         let v = Arc::new(FakeVault { fail_set: true, ..Default::default() });
         *v.value.lock().unwrap() = Some(token.into());
@@ -571,9 +480,6 @@ mod tests {
 
     #[test]
     fn a_token_the_file_took_while_the_keychain_was_locked_outranks_the_old_keychain_one() {
-        // Signing in again while the keychain refused the write leaves the new token in the file, and
-        // the old one in the keychain. When the keychain is back it must not win: that would sign the
-        // user back in with the token they replaced, and delete the file holding the one they just made.
         let t = tempfile::tempdir().unwrap();
         let d = dirs(&t, true);
         let stored = store_in(&d, "rmm_new", &kc(&locked_keychain_holding("rmm_old"))).unwrap();
@@ -598,8 +504,6 @@ mod tests {
         assert_eq!(v.holding().as_deref(), Some("rmm_old"), "and the keychain was not touched");
     }
 
-    // ---- deleting
-
     #[test]
     fn signing_out_clears_the_keychain_and_the_file() {
         let t = tempfile::tempdir().unwrap();
@@ -623,14 +527,12 @@ mod tests {
         assert!(err.contains("OS keychain") && err.contains("keyring is locked"), "{err}");
         assert!(!d.token_file().exists(), "one failure does not stop the other removal");
 
-        // No file left and the keychain out of reach: the token may still be in there.
         let err = delete_in(&d, &Backend::KeychainUnavailable("no bus".into())).unwrap_err().to_string();
         assert!(err.contains("cannot be reached") && err.contains("no bus"), "{err}");
     }
 
     #[test]
     fn signing_out_where_the_keychain_never_worked_is_not_an_alarm() {
-        // A headless machine: `store_in` fell back to the file, so the file is all there is to remove.
         let t = tempfile::tempdir().unwrap();
         let d = dirs(&t, true);
         let down = Backend::KeychainUnavailable("no bus".into());
@@ -649,11 +551,6 @@ mod tests {
         delete_in(&d, &Backend::File).expect("nothing to remove is fine");
     }
 
-    // ---- the real thing
-
-    /// Round-trips a token through this machine's actual keychain, under a throwaway service name's
-    /// worth of care: it uses the app's real item, so it refuses to run if one already exists.
-    /// `cargo test -p romm-core real_os_keychain -- --ignored` on a desktop session.
     #[test]
     #[ignore = "uses the real OS keychain of whoever runs it"]
     fn real_os_keychain_roundtrip() {

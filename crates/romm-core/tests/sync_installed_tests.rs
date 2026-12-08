@@ -1,6 +1,3 @@
-//! What syncing one installed game, or a sweep of them, says about how it went: the one place that
-//! decides it, for the desktop app and the CLI alike.
-
 use std::path::Path;
 
 use romm_core::api::RommClient;
@@ -84,7 +81,6 @@ async fn a_round_that_cannot_reach_the_server_fails_the_saves_and_keeps_the_stat
     assert!(states.failed[0].starts_with("states: "), "the states failing is kept as an entry, not raised: {:?}", states.failed);
     assert!(out.failed());
 
-    // In a sweep, a game whose saves failed as a whole is listed by name with the reason.
     let mut totals = SyncTotals::default();
     totals.add("Crisis Core", out);
     assert_eq!(totals.skipped.len(), 1);

@@ -1,10 +1,3 @@
-//! Unpacking a multi-file ROM must use memory in proportion to a copy buffer, not to the size of the
-//! game. A two-disc Xbox 360 game once took ~50 GB of RAM because the whole archive was read into
-//! memory and then every entry was buffered again.
-//!
-//! This file holds ONE test on purpose: it measures the process's peak heap with a counting global
-//! allocator, so nothing else may be allocating in parallel.
-
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -38,7 +31,6 @@ static A: Counting = Counting;
 const MIB: usize = 1 << 20;
 const ENTRY_MIB: usize = 32;
 
-/// One MiB with a pattern that differs between blocks, so a wrong or shuffled copy is noticed.
 fn block(n: usize) -> Vec<u8> {
     (0..MIB).map(|i| ((i * 31 + n * 7) % 251) as u8).collect()
 }
@@ -48,7 +40,6 @@ fn unpacking_uses_memory_for_a_copy_buffer_not_for_the_game() {
     let t = tempfile::tempdir().unwrap();
     let zip_path = t.path().join("game.zip");
     {
-        // Stored (not compressed), so the archive on disk is as big as what it holds.
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
         let mut zw = zip::ZipWriter::new(BufWriter::new(File::create(&zip_path).unwrap()));
         zw.add_directory("Disc 1/", opts).unwrap();
@@ -70,7 +61,6 @@ fn unpacking_uses_memory_for_a_copy_buffer_not_for_the_game() {
     extract_zip(&zip_path, &dest).unwrap();
     let extra = PEAK.load(SeqCst) - before;
 
-    // What came out is exactly what went in.
     for disc in ["Disc 1/data.iso", "Disc 2/data.iso"] {
         let mut f = File::open(dest.join(disc)).unwrap();
         for n in 0..ENTRY_MIB {
@@ -82,8 +72,6 @@ fn unpacking_uses_memory_for_a_copy_buffer_not_for_the_game() {
     }
     assert_eq!(std::fs::metadata(dest.join("Disc 2/empty.bin")).unwrap().len(), 0);
 
-    // The game is 64 MiB; a copy buffer is a few MiB at most. Anything near the size of the
-    // archive or of one entry means it is being held in memory.
     eprintln!("unpacked {} MiB, peak extra heap {} KiB", zip_len / MIB, extra / 1024);
     let limit = 8 * MIB;
     assert!(extra < limit, "unpacking a {} MiB game peaked at {} MiB of extra heap (limit {} MiB)", zip_len / MIB, extra / MIB, limit / MIB);

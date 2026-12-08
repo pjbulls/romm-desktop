@@ -1,6 +1,3 @@
-//! RetroAchievements through the real HTTP client against a fake RomM.
-//! Payload shapes follow RomM's `RomSchema`, `UserSchema` and `RAUserProgression`.
-
 use romm_core::achievements::{build, RaState};
 use romm_core::api::RommClient;
 use serde_json::{json, Value};
@@ -11,7 +8,6 @@ fn client(server: &MockServer) -> RommClient {
     RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap()
 }
 
-/// A ROM response with plenty of unrelated fields, as the real endpoint returns.
 fn rom_response() -> Value {
     json!({
         "id": 7, "name": "Sonic the Hedgehog", "fs_name": "sonic.md", "platform_id": 2, "platform_slug": "genesis",

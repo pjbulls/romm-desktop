@@ -1,6 +1,3 @@
-//! Finds installed emulators: user override, then PATH, then known Windows install
-//! locations, then Flatpak.
-
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -23,14 +20,12 @@ impl Installed {
     pub fn is_flatpak(&self) -> bool {
         matches!(self.kind, InstallKind::Flatpak(_))
     }
-    /// How the emulator is started, in words: the path of its program, or the flatpak it is run as.
     pub fn describe(&self) -> String {
         match &self.kind {
             InstallKind::Native(p) => p.display().to_string(),
             InstallKind::Flatpak(id) => format!("flatpak run {id}"),
         }
     }
-    /// Directory containing the executable (for portable-mode data dirs).
     pub fn exe_dir(&self) -> Option<PathBuf> {
         match &self.kind {
             InstallKind::Native(p) => p.parent().map(Path::to_path_buf),
@@ -87,7 +82,6 @@ pub fn detect(
                 if let Some(p) = ctx.expand(exe).filter(|p| p.is_file()) {
                     return mk(InstallKind::Native(p));
                 }
-                // Also look the exe's file name up on PATH.
                 if let Some(name) = Path::new(exe).file_name().and_then(|n| n.to_str()) {
                     if let Some(p) = which(name, path_env, os) {
                         return mk(InstallKind::Native(p));

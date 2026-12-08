@@ -1,34 +1,9 @@
-//! Settings the app takes over for the user's own emulators.
-//!
-//! The emulators stay the user's: installed by them, found by `detect`, run as before. What this
-//! adds is a way to say "play PS2 games at 3x" once, in this app, and have it true every time a
-//! game is launched from here, without opening the emulator's own settings.
-//!
-//! What can be controlled is declared per emulator in its profile (`[[settings]]`), each choice
-//! carrying the effects it has (see `profiles::Apply`): command-line arguments, keys in an INI or
-//! TOML settings file, or libretro core options in RetroArch's per-core options file.
-//!
-//! Rules this module keeps, because it edits files that belong to someone else:
-//!
-//! * Nothing is touched until the user picks a value. "Don't change" is the default.
-//! * Edits are minimal: the one key is changed, and comments, ordering and spacing around it stay.
-//! * A settings file that doesn't exist is not created (RetroArch's per-core options excepted, see
-//!   below). An emulator that has never run has no settings file, and one we wrote would stop it
-//!   running its first-time setup. The user gets a message instead.
-//! * The original of a file is copied aside before it is first changed.
-//! * Nothing here can stop a game starting: problems become messages.
-//!
-//! Planning (`plan`) only works out what to do; `Tuning::apply` does the writing, just before launch.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::profiles::{self, Apply, Profile, Root, Setting, TomlKind};
 use crate::retroarch::{self, Layout};
 
-/// What the user chose: scope -> setting id -> choice value. A scope is an emulator's profile id,
-/// or `retroarch:<core>` for one libretro core (each names its options differently). A missing
-/// entry, or an empty value, means "don't change".
 pub type Values = BTreeMap<String, BTreeMap<String, String>>;
 
 pub fn scope_id(profile_id: &str, core: Option<&str>) -> String {
@@ -38,9 +13,6 @@ pub fn scope_id(profile_id: &str, core: Option<&str>) -> String {
     }
 }
 
-// ------------------------------------------------------------------------------------ schema
-
-/// An emulator (or one RetroArch core) and the settings the app can control for it.
 #[derive(Debug, Clone)]
 pub struct Scope {
     pub scope: String,
@@ -51,8 +23,6 @@ pub struct Scope {
 }
 
 impl Scope {
-    /// Does any choice here edit a file of the emulator's? (Otherwise everything is passed on the
-    /// command line, and the emulator's own files are never touched.)
     pub fn changes_files(&self) -> bool {
         self.settings.iter().any(|s| {
             s.apply.iter().chain(s.choices.iter().flat_map(|c| c.apply.iter())).any(|a| !matches!(a, Apply::Args { .. }))
@@ -60,7 +30,6 @@ impl Scope {
     }
 }
 
-/// Every scope that has settings, in profile order (RetroArch's cores in the order declared).
 pub fn scopes() -> Vec<Scope> {
     let mut out: Vec<Scope> = Vec::new();
     for p in profiles::builtin() {
@@ -81,9 +50,6 @@ pub fn scopes() -> Vec<Scope> {
     out
 }
 
-/// Keeps only what the schema knows: an emulator or setting a newer version dropped, or a value
-/// that is no longer one of its choices, is forgotten rather than carried around forever. Empty
-/// values ("don't change") are not stored.
 pub fn sanitize(values: Values) -> Values {
     let known = scopes();
     let mut out = Values::new();
@@ -100,48 +66,33 @@ pub fn sanitize(values: Values) -> Values {
     out
 }
 
-// ------------------------------------------------------------------------------------ planning
-
-/// Everything planning needs to know about one emulator on this machine.
 pub struct PlanCtx<'a> {
     pub data_root: &'a Path,
     pub config_root: &'a Path,
-    /// RetroArch's layout, when the emulator is RetroArch.
     pub retroarch: Option<&'a Layout>,
-    /// The libretro core this game will run in, when the emulator is RetroArch.
     pub core: Option<&'a str>,
 }
 
-/// A change to one settings file, with every path already resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Op {
-    /// `section` is empty for a file without sections (RetroArch's `.opt`), where `quote` writes
-    /// values as `key = "value"` the way RetroArch does.
     Ini { section: String, sets: Vec<(String, String)>, quote: bool },
     Toml { path: Vec<String>, value: String, kind: TomlKind },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEdit {
-    /// Shown in messages: "PCSX2 · Internal resolution".
     pub label: String,
     pub scope: String,
     pub path: PathBuf,
     pub op: Op,
-    /// May the file be created? Only RetroArch's per-core options: RetroArch makes that file
-    /// itself on first use, so making it is not a departure from what it would do.
     pub create: bool,
-    /// When the file is created: start from this one's contents (see `retroarch::OptionsTarget`).
     pub seed: Option<PathBuf>,
 }
 
-/// What a game's launch should do for the chosen settings.
 #[derive(Debug, Default, Clone)]
 pub struct Tuning {
-    /// Added to the command line ahead of the user's own extra args (so those still win).
     pub args: Vec<String>,
     pub edits: Vec<FileEdit>,
-    /// Things planning found that the user should hear about.
     pub notes: Vec<String>,
 }
 
@@ -149,11 +100,9 @@ fn subst(s: &str, value: &str) -> String {
     s.replace("{value}", value)
 }
 
-/// Works out the launch arguments and file edits for `profile` from `values`. Does no writing.
 pub fn plan(profile: &Profile, values: &Values, cx: &PlanCtx) -> Tuning {
     let mut t = Tuning::default();
     for setting in &profile.settings {
-        // A RetroArch setting belongs to one core, and only applies when that core is the one running.
         if let Some(core) = &setting.core {
             if cx.core != Some(core.as_str()) {
                 continue;
@@ -161,7 +110,6 @@ pub fn plan(profile: &Profile, values: &Values, cx: &PlanCtx) -> Tuning {
         }
         let scope = scope_id(&profile.id, setting.core.as_deref());
         let Some(chosen) = values.get(&scope).and_then(|m| m.get(&setting.id)).filter(|v| !v.is_empty()) else { continue };
-        // A value the profile no longer offers is ignored, not guessed at.
         let Some(choice) = setting.choices.iter().find(|c| &c.value == chosen) else { continue };
 
         let label = match &setting.core {
@@ -232,16 +180,11 @@ fn root_dir<'a>(root: Root, cx: &'a PlanCtx) -> &'a Path {
     }
 }
 
-// ------------------------------------------------------------------------------------ applying
-
 impl Tuning {
     pub fn is_empty(&self) -> bool {
         self.args.is_empty() && self.edits.is_empty()
     }
 
-    /// Writes the planned file edits, copying each original into `backup_dir` first. Returns what
-    /// the user should be told. Never fails: a setting that can't be applied is a message, and the
-    /// game still starts.
     pub fn apply(&self, backup_dir: &Path) -> Vec<String> {
         let mut notes = self.notes.clone();
         for edit in &self.edits {
@@ -293,8 +236,6 @@ fn apply_edit(e: &FileEdit, backup_dir: &Path) -> Result<(), String> {
         .map_err(|err| format!("{}: couldn't write {}: {err}", e.label, e.path.display()))
 }
 
-/// Keeps the first version of a file this app changed, so the user can always get back to what
-/// the emulator itself wrote. Later changes don't replace it.
 fn backup_once(path: &Path, scope: &str, backup_dir: &Path) -> std::io::Result<()> {
     let scope_dir: String = scope.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "settings".into());
@@ -307,8 +248,6 @@ fn backup_once(path: &Path, scope: &str, backup_dir: &Path) -> std::io::Result<(
     }
     std::fs::copy(path, dest).map(|_| ())
 }
-
-// ------------------------------------------------------------------------------------ INI
 
 enum Line<'a> {
     Section(&'a str),
@@ -343,11 +282,6 @@ fn split_terminator(line: &str) -> (&str, &str) {
     }
 }
 
-/// Sets `sets` in `section` of an INI file's text and returns the new text, changing as little as
-/// possible: an existing key keeps its position, spacing and line ending, a missing one is added
-/// at the end of its section, a missing section at the end of the file. Comments are never
-/// treated as keys. `section` is empty for keys outside any section (before the first `[...]`).
-/// Keys are matched exactly (the Qt-style `key\default` is a different key from `key`).
 pub fn patch_ini(text: &str, section: &str, sets: &[(String, String)], quote: bool) -> String {
     let (bom, body) = match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
@@ -402,8 +336,6 @@ fn set_key(lines: &mut Vec<String>, section: &str, key: &str, value: &str, eol: 
 
     let line_for = |spaced: bool| format!("{key}{}{value}{eol}", if spaced { " = " } else { "=" });
     if section_exists {
-        // Straight after the section's last key (or its header), or the top of the file for keys
-        // outside any section when there are none yet.
         let at = last_content.map(|i| i + 1).unwrap_or(0);
         if at > 0 && !lines[at - 1].ends_with('\n') {
             lines[at - 1].push_str(eol);
@@ -423,11 +355,6 @@ fn set_key(lines: &mut Vec<String>, section: &str, key: &str, value: &str, eol: 
     }
 }
 
-// ------------------------------------------------------------------------------------ TOML
-
-/// Sets the value at a dotted `path` in a TOML file's text, keeping everything else (comments,
-/// order, formatting) and the comment on the line it replaces. Missing tables on the way are
-/// created. `Err` is a sentence ending the message "<file> ...", and means the text was not changed.
 pub fn patch_toml(text: &str, path: &[String], value: &str, kind: TomlKind) -> Result<String, String> {
     use toml_edit::{DocumentMut, Item, Table, Value};
 

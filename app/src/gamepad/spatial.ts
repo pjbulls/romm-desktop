@@ -1,5 +1,3 @@
-// Directional ("spatial") focus navigation on plain rectangles. DOM-free, so it's unit-testable.
-
 export type Dir = "up" | "down" | "left" | "right";
 
 export interface Box {
@@ -12,21 +10,10 @@ export interface Box {
 const cx = (b: Box) => (b.left + b.right) / 2;
 const cy = (b: Box) => (b.top + b.bottom) / 2;
 
-/** Distance between two 1-D intervals; 0 when they overlap. */
 const gap = (a0: number, a1: number, b0: number, b1: number) => Math.max(0, Math.max(a0, b0) - Math.min(a1, b1));
 
-/** How much two 1-D intervals overlap. */
 const overlap = (a0: number, a1: number, b0: number, b1: number) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
 
-/**
- * Best candidate in a direction, in two tiers:
- *  1. elements lined up with the current one on the other axis (at least a quarter overlap), nearest first.
- *     This keeps Down inside a long page instead of hopping to a closer but unrelated sidebar item, and keeps
- *     Down from a grid card on the card below rather than one diagonally;
- *  2. otherwise the nearest of the rest, penalising sideways drift.
- * A candidate must be meaningfully ahead (half the smaller element's size), not merely a pixel or two:
- * a focused element lifted/scaled by a few px would otherwise see its same-row neighbours as "below" it.
- */
 export function pickNext<T>(from: Box, cands: { item: T; box: Box }[], dir: Dir): T | null {
   const horizontal = dir === "left" || dir === "right";
   let best: { item: T; score: number } | null = null;

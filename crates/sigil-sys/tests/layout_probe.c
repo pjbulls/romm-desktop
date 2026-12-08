@@ -1,5 +1,3 @@
-/* Prints sizeof/offsetof of the sigil.h structs that sigil-sys transcribes, as Rust `assert_eq!`
- * lines for src/lib.rs. Run through scripts/check-sigil-layout.sh. */
 #include <stddef.h>
 #include <stdio.h>
 #include "sigil.h"

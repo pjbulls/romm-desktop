@@ -1,40 +1,11 @@
-//! Save sync for a RomM with snapshots (5.5 and later). A child of `sync`, which has the legacy engine.
-//!
-//! From 5.5 a game's saves are not slots any more but *channels*: a line of snapshots with a current
-//! one, keyed to one of the ROM's files. A client lists the channel, decides on its own device what
-//! to do, then pushes a new snapshot or downloads the current one. Argosy does exactly that for every
-//! game ("Save sync against RomM's snapshot API for every game RomM knows"), and this follows it.
-//!
-//! Why the older engine (`negotiate`, slots) can't just carry on, though 5.5 still answers it:
-//!
-//! - A unit Sigil builds is pushed as a `neutral` save, and `negotiate` never offers a neutral save to
-//!   a client (`slot_heads` leaves them out), so a PSP save Argosy pushed would never reach this app.
-//! - Hardcore is a flag of the channel, set by a snapshot's manifest. A slot upload to a hardcore
-//!   channel is left out of it ("A hardcore channel... stays legacy"), and the server knows nothing of
-//!   the marker Argosy used to append (`hardcore`), so that mechanism has no meaning here.
-//!
-//! Which engine runs is the server's say, by its heartbeat (`RommClient::capabilities`): one that isn't
-//! new enough gets the older one, as before, and one that can't be asked gets neither (`sync_rom`).
-
 use super::*;
 use crate::neutral;
 use crate::report::PendingConflict;
 use crate::state::{channel_key, ChannelRecord, DEFAULT_CHANNEL};
 
-/// A save RomM calls `native`: the bytes the emulator keeps, packed into a zip only when it keeps more than one file.
 const FORMAT_NATIVE: &str = "native";
-/// A save RomM calls `neutral`: the layout Sigil defines for a platform, which only Sigil can read and write.
 const FORMAT_NEUTRAL: &str = "neutral";
 
-/// Can this app put the save of a snapshot where `plan` keeps its game's save?
-///
-/// A neutral save is Sigil's own layout, so only a plan Sigil runs (`Kind::Unit`) can take one. Every other plan
-/// keeps its save the way the emulator does, and the bytes of a neutral save are not those: a core with a
-/// layout of its own would be handed a file it can't read, and could overwrite the good save it has with it.
-/// This is what stops an Argosy that has learned a platform this app's tables (`route`) haven't from
-/// writing into a save file that looks like the right one.
-///
-/// It has to be asked before the snapshot is read with `hold`, which tells the server this device has it.
 fn readable_save(plan: &Plan, save: Option<&SnapshotSave>) -> Result<()> {
     let neutral = save.and_then(|s| s.format.as_deref()) == Some(FORMAT_NEUTRAL);
     if neutral && !matches!(plan.kind, Kind::Unit(_)) {
@@ -47,12 +18,6 @@ fn readable_save(plan: &Plan, save: Option<&SnapshotSave>) -> Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------------
-// The decision, ported from Argosy's `SnapshotDecision`
-// ---------------------------------------------------------------------------------------------
-
-/// A save as the two hashes RomM keeps of it. `identity` is of the saves themselves, unmoved by
-/// timestamps and placement; `content` is of the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hashes {
     pub content: String,
@@ -60,14 +25,11 @@ pub(crate) struct Hashes {
 }
 
 impl Hashes {
-    /// The same save, even when it was packed again: the identity hash is of the saves alone. An
-    /// identity that is empty says nothing and never matches.
     pub fn same_save_as(&self, other: &Hashes) -> bool {
         (!self.identity.is_empty() && self.identity == other.identity) || (!self.content.is_empty() && self.content == other.content)
     }
 }
 
-/// A snapshot, and the save in it when it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Point {
     pub id: i64,
@@ -77,36 +39,20 @@ pub(crate) struct Point {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Decision {
     Nothing,
-    /// Write a snapshot on top of `expected` (what the push believes is the channel's current; `None`:
-    /// an empty channel), built on `parent`.
     Push { expected: Option<i64>, parent: Option<i64> },
     Download(i64),
-    /// The save on disk already is the channel's current; only note that this device holds it.
     Adopt(i64),
-    /// Both this device and the channel moved on from what the device held.
     Conflict(i64),
 }
 
-/// Has the save on disk changed since the snapshot this device holds? A missing local save never reads as a change.
-/// A held snapshot whose hashes weren't kept counts any local save as one, and nothing held counts the same.
-/// `decide` and the hardcore bookkeeping in `sync_channel` both ask it, so that they can't disagree.
 pub(crate) fn changed_since(local: Option<&Hashes>, held: Option<&Point>) -> bool {
     local.is_some_and(|l| held.and_then(|h| h.save.as_ref()).is_none_or(|h| !l.same_save_as(h)))
 }
 
-/// Is the save on disk already the channel's current one? A snapshot with no save has none to match.
 fn is_current(local: Option<&Hashes>, current: &Point) -> bool {
     local.is_some_and(|l| current.save.as_ref().is_some_and(|c| l.same_save_as(c)))
 }
 
-/// What to do for one channel, from the snapshot this device last pushed or applied (`held`), the
-/// channel's `current`, and the save on disk now (`local`). A missing local save never reads as a
-/// change, so a cleared save folder is refilled and not pushed as empty.
-///
-/// A local save that already is the channel's current is never a conflict and never a transfer,
-/// whatever the device held: it is adopted. That is a push whose answer was lost, or a save folder
-/// that two machines share; the snapshot held being older than the current, and differing from the
-/// save here, would otherwise read as both sides having moved on.
 pub(crate) fn decide(held: Option<&Point>, current: Option<&Point>, local: Option<&Hashes>) -> Decision {
     let Some(current) = current else {
         return if local.is_some() { Decision::Push { expected: None, parent: held.map(|h| h.id) } } else { Decision::Nothing };
@@ -136,25 +82,8 @@ pub(crate) fn decide(held: Option<&Point>, current: Option<&Point>, local: Optio
     }
 }
 
-/// Stands in for a snapshot id this device held but can no longer name. Real ids start at 1, so it is
-/// never the channel's current, and it is never sent to the server (see `sync_channel`).
 pub(crate) const NO_SNAPSHOT: i64 = 0;
 
-/// What a device that has only ever synced this game the older way can be taken to hold.
-///
-/// Such a device has no channel record (`decide` would call it a device that holds nothing, and any
-/// difference from the server a conflict), but it does know the save it last exchanged: `last_synced`,
-/// the content hash the older engine kept. That is enough to tell which side has moved since:
-///
-/// - the channel's current is still that save: the device holds the current, so what changed here
-///   is a change to push, not a conflict;
-/// - the channel's current is something else: the device holds an earlier snapshot it can't name
-///   ([`NO_SNAPSHOT`]), so the channel moved on, and a clean device follows it while one that changed
-///   too has a real conflict.
-///
-/// `None` (so `decide` goes on as for a device that holds nothing) when there is nothing to go by: no
-/// last-synced hash, an empty channel, or a local save that already is the channel's current, which
-/// `decide` adopts.
 pub(crate) fn seed_held(last_synced: &str, current: Option<&Point>, local: Option<&Hashes>) -> Option<Point> {
     let current = current?;
     if last_synced.is_empty() {
@@ -167,18 +96,10 @@ pub(crate) fn seed_held(last_synced: &str, current: Option<&Point>, local: Optio
     }
     match &current.save {
         Some(c) if c.content == last_synced => Some(current.clone()),
-        // Only the content hash was kept, so the identity is unknown, and an empty one matches nothing.
         _ => Some(Point { id: NO_SNAPSHOT, save: Some(Hashes { content: last_synced.to_string(), identity: String::new() }) }),
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// What this module needs to know about a game, from the server and from this machine
-// ---------------------------------------------------------------------------------------------
-
-/// The ROM file a game's channels key to: the file this app launches when RomM lists it among the game
-/// files, else the one RomM keys the game's slots by: a disc set's loader (`.cue`...) before its
-/// tracks, then the first game file by name (`legacy.sync_file` on the server).
 fn channel_file<'f>(files: &'f [RomFile], launched: Option<&str>) -> Option<&'f RomFile> {
     let games = |f: &&RomFile| f.category.as_deref().is_none_or(|c| c.eq_ignore_ascii_case("game")) && !f.missing_from_fs;
     if let Some(name) = launched {
@@ -192,8 +113,6 @@ fn channel_file<'f>(files: &'f [RomFile], launched: Option<&str>) -> Option<&'f 
     candidates.iter().copied().find(is_loader).or_else(|| candidates.first().copied())
 }
 
-/// How a save that is not a Sigil unit travels: a plain file is one; a zip is flat when no member
-/// sits in a folder, else a folder's worth. Argosy sorts native saves the same way.
 fn native_shape(bytes: &[u8]) -> &'static str {
     if !saves::is_zip(bytes) {
         return "SINGLE";
@@ -203,7 +122,6 @@ fn native_shape(bytes: &[u8]) -> &'static str {
     if in_folder { "FOLDER" } else { "MULTI" }
 }
 
-/// The hashes of a save on the server, when it names them.
 fn save_hashes(s: &SnapshotSave) -> Option<Hashes> {
     let content = s.content_hash.clone().filter(|h| !h.is_empty())?;
     Some(Hashes { identity: s.identity_hash.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| content.clone()), content })
@@ -216,9 +134,6 @@ fn local_hashes(l: &LocalUnit) -> Hashes {
     }
 }
 
-/// How RomM knows a plain (not zip) save that an older engine uploaded as a hardcore one: with
-/// Argosy's marker after it, and, since RomM hashes anything but a zip whole, under the hash of that.
-/// A zip is hashed by its entries, marker or not, so it has no such form.
 fn marked_form(l: &LocalUnit) -> Option<Hashes> {
     let data = l.bytes().ok()?;
     if saves::is_zip(&data) {
@@ -228,14 +143,6 @@ fn marked_form(l: &LocalUnit) -> Option<Hashes> {
     Some(Hashes { identity: h.clone(), content: h })
 }
 
-/// The hashes to measure a local save by, and whether it is known only in its marked form.
-///
-/// The emulator's file never carries the marker, but the server's copy of a hardcore save an older
-/// engine uploaded does, and that copy is hashed with it. Measured plainly such a save looks changed
-/// (and would go up again, as a casual one, with no marker and no flag for RomM to guard). `known` is
-/// every content hash that names the save on the server or on record here: when the plain hash is
-/// one the marked form is not looked for, and when only the marked form is, that is the save, and
-/// proof that it is a hardcore one.
 pub(crate) fn known_form(plain: Hashes, marked: impl FnOnce() -> Option<Hashes>, known: &[&str]) -> (Hashes, bool) {
     if known.contains(&plain.content.as_str()) {
         return (plain, false);
@@ -250,22 +157,17 @@ fn newest_first(c: &Channel) -> String {
     c.current.as_ref().and_then(|s| s.created_at.clone()).unwrap_or_default()
 }
 
-/// The channel as the server and this device have it.
 struct View {
     file_id: i64,
     channel_id: String,
-    /// The server has no such channel yet; the first push creates it, naming it.
     is_new: bool,
     current: Option<Snapshot>,
     held: Option<ChannelRecord>,
 }
 
-/// Why a game can't just be pushed or pulled.
 #[derive(Clone, Copy)]
 enum Why {
-    /// The channel moved on while this device did too.
     Moved,
-    /// A casual save would replace a hardcore one.
     Hardcore,
 }
 
@@ -278,45 +180,30 @@ impl Why {
     }
 }
 
-/// What a push is built on, and what it claims to be.
 #[derive(Clone, Copy)]
 struct Push {
-    /// What the push believes the channel's current is (`None`: an empty channel).
     expected: Option<i64>,
-    /// The snapshot it is built on.
     parent: Option<i64>,
-    /// The save counts as hardcore (see `push_is_hardcore`).
     hardcore: bool,
-    /// The server may let it replace a hardcore current with a casual save. Only `DeviceWins` says so.
     approve_downgrade: bool,
 }
 
-/// A game whose save can't just be pushed or pulled, with what settling it needs to know.
 struct Divergence<'a> {
-    /// The channel's current snapshot, if there is one.
     current: Option<&'a Snapshot>,
-    /// This device's save.
     local: &'a LocalUnit,
-    /// The snapshot this device last pushed or applied, if it holds one.
     held_id: Option<i64>,
-    /// This device's save counts as hardcore (see `push_is_hardcore`).
     hardcore: bool,
     why: Why,
-    /// The server already stored this device's save as a branch (a push it refused did).
     branched: bool,
 }
 
 enum Pushed {
     Done(Box<Snapshot>),
-    /// Refused because the channel moved on; the server kept the push as a branch.
     Moved(Box<PushConflict>),
-    /// Refused because it would replace a hardcore save with a casual one.
     Downgrade,
 }
 
 impl<'a> Syncer<'a> {
-    /// `sync_rom` against a server with snapshots: the same game, the same save, and the play time
-    /// reported on its own. See the module docs for why this is not the `negotiate` flow.
     pub(super) async fn sync_rom_snapshots(&mut self, rom: &LocalRom, env: &EmuEnv, play: Option<PlaySession>) -> Result<SyncReport> {
         let id = identity_for(self.state, rom);
         let plan = route::plan(env, rom, &id);
@@ -328,7 +215,6 @@ impl<'a> Syncer<'a> {
             }
         }
         if let Some(p) = &plan {
-            // A save Sigil refuses to read is no save to sync, and no reason to lose the play time.
             match gather_from_state(self.state, rom, &id, p) {
                 Err(e) => report.failed.push(format!("{}: {e}", name_base(rom, plan.as_ref()))),
                 Ok(local) => {
@@ -374,13 +260,9 @@ impl<'a> Syncer<'a> {
             let content = h.held_content_hash.clone()?;
             Some(Point { id: h.held_snapshot_id?, save: Some(Hashes { identity: h.held_identity_hash.clone().unwrap_or_else(|| content.clone()), content }) })
         });
-        // A held snapshot with no hashes on record is still a held snapshot.
         let held = held.or_else(|| view.held.as_ref().and_then(|h| h.held_snapshot_id).map(|id| Point { id, save: None }));
         let current = view.current.as_ref().map(|s| Point { id: s.id, save: s.save.as_ref().and_then(save_hashes) });
         let last_synced = self.state.last_synced_hash(rom_id, &plan.label).map(str::to_owned);
-        // An older engine uploaded a hardcore save that is a plain file with the marker after it, and
-        // RomM hashes it so; the emulator's file has no marker. Match them, or the same save would
-        // look changed and go up again without the marker (see `known_form`).
         let (local_h, local_marked) = match (local, local_h) {
             (Some(l), Some(plain)) => {
                 let known: Vec<&str> = [current.as_ref(), held.as_ref()]
@@ -394,9 +276,6 @@ impl<'a> Syncer<'a> {
             }
             (_, h) => (h, false),
         };
-        // A game this install has synced only the older way has no channel record yet, though it knows
-        // what it last exchanged: without that, its first sync would call every change here, or on the
-        // server, a conflict. Once a sync writes the channel record, this is no longer asked.
         let held = held.or_else(|| {
             if self.state.channels.contains_key(&channel_key(rom_id)) {
                 return None;
@@ -409,7 +288,6 @@ impl<'a> Syncer<'a> {
 
         let dirty = changed_since(local_h.as_ref(), held.as_ref());
         let hardcore = self.push_is_hardcore(rom_id, &plan.label, cx.env, dirty, in_session);
-        // `NO_SNAPSHOT` is no snapshot the server knows; naming it would only draw a 404 for the parent.
         let held_id = held.as_ref().map(|h| h.id).filter(|id| *id != NO_SNAPSHOT);
 
         match action {
@@ -423,8 +301,6 @@ impl<'a> Syncer<'a> {
                 if let Some(cur) = &view.current {
                     self.record(cx, plan, &view, cur, current.as_ref().and_then(|c| c.save.clone()), local_marked);
                 }
-                // Tell the server this device holds it. Nothing is lost if that fails: the next sync
-                // finds the same hashes and adopts again.
                 if let Err(e) = self.client.snapshot(snapshot_id, self.device_id, true).await {
                     tracing::warn!("couldn't tell the server this device holds snapshot {snapshot_id}: {e}");
                 }
@@ -439,8 +315,6 @@ impl<'a> Syncer<'a> {
                 let local = local.ok_or_else(|| Error::msg("nothing to push"))?;
                 match self.push_local(cx, plan, &view, local, Push { expected, parent, hardcore, approve_downgrade: false }).await? {
                     Pushed::Done(snap) => self.pushed(cx, plan, &view, local, &snap, report),
-                    // The channel moved between listing it and writing to it; the server kept the push
-                    // as a branch, so nothing is lost and only the choice of which save to play is left.
                     Pushed::Moved(c) => {
                         let current = c.current.as_ref().or(view.current.as_ref());
                         self.settle(cx, plan, &view, Divergence { current, local, held_id, hardcore, why: Why::Moved, branched: true }, report).await?
@@ -460,19 +334,10 @@ impl<'a> Syncer<'a> {
         Ok(())
     }
 
-    /// Whether what this game pushes counts as hardcore: the session that made the changes was one, as
-    /// the emulator's settings say when it ends (see `hardcore`). Changes found outside a session count
-    /// only if the session that made them was, as remembered; a casual save is never passed off as
-    /// hardcore. Nothing changed: the held save's own kind.
-    ///
-    /// What was made of the save before is remembered by whichever engine last exchanged it
-    /// (`State::hardcore_memory`), so it counts here even on the first snapshot sync of a game the
-    /// older engine had been syncing.
     fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, env: &EmuEnv, dirty: bool, in_session: bool) -> bool {
         self.state.push_is_hardcore(rom_id, emulator, dirty, in_session, || hardcore::session_is_hardcore(env))
     }
 
-    /// Writes this device's save into the channel as a new snapshot.
     async fn push_local(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, local: &LocalUnit, push: Push) -> Result<Pushed> {
         let Push { expected, parent, hardcore, approve_downgrade } = push;
         let bytes = local.bytes()?;
@@ -487,7 +352,6 @@ impl<'a> Syncer<'a> {
             ),
             _ => (native_shape(&bytes), FORMAT_NATIVE),
         };
-        // RomM judges a neutral unit's single file by the name it is uploaded under: see `neutral::upload_name`.
         let part_name = match &local.kind {
             LocalKind::Unit(u) => neutral::upload_name(&cx.rom.platform_slug, u.shape, &u.artifact, &local.file_name),
             _ => local.file_name.clone(),
@@ -508,7 +372,6 @@ impl<'a> Syncer<'a> {
             core: core.map(|c| c.chars().take(50).collect()),
             core_version: None,
         };
-        // The server keeps what it has been sent: a push whose save it already holds carries only the manifest.
         let mut send_save = view.current.as_ref().and_then(|s| s.save.as_ref()).and_then(|s| s.content_hash.as_deref()) != Some(content.as_str());
         for _ in 0..4 {
             let part = send_save.then(|| (part_name.clone(), bytes.clone()));
@@ -516,10 +379,8 @@ impl<'a> Syncer<'a> {
                 PushOutcome::Written { snapshot, .. } => return Ok(Pushed::Done(snapshot)),
                 PushOutcome::Conflict(c) => return Ok(Pushed::Moved(c)),
                 PushOutcome::HardcoreDowngrade => return Ok(Pushed::Downgrade),
-                // It asked for the save after all (its copy of it was pruned, say).
                 PushOutcome::Missing(parts) if !send_save && parts.iter().any(|p| p == "save") => send_save = true,
                 PushOutcome::Missing(parts) => return Err(Error::msg(format!("the server asked for content this push can't send: {}", parts.join(", ")))),
-                // The snapshot this builds on is gone (pruned); the push stands without naming it.
                 PushOutcome::ParentMissing if manifest.parent_snapshot_id.is_some() => manifest.parent_snapshot_id = None,
                 PushOutcome::ParentMissing => return Err(Error::msg("the server doesn't know the snapshot this builds on")),
             }
@@ -527,39 +388,30 @@ impl<'a> Syncer<'a> {
         Err(Error::msg("the server kept asking for more before it would take the save"))
     }
 
-    /// A push landed: this device now holds it.
     fn pushed(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, local: &LocalUnit, snap: &Snapshot, report: &mut SyncReport) {
         self.record(cx, plan, view, snap, Some(local_hashes(local)), false);
         self.commit_sigil(plan, Some(local));
         report.uploaded.push(local.file_name.clone());
     }
 
-    /// Takes the server's snapshot as this device's save.
     async fn apply_snapshot(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, listed: &Snapshot, report: &mut SyncReport) -> Result<()> {
         precheck(plan)?;
         readable_save(plan, listed.save.as_ref())?;
-        // Reading it with `hold` is also what tells the server this device has it now.
         let snap = self.client.snapshot(listed.id, self.device_id, true).await?;
         let Some(save) = &snap.save else {
-            // States only: there is no save to place, but the device has caught up.
             self.record(cx, plan, view, &snap, None, false);
             return Ok(());
         };
         let bytes = self.client.download_snapshot_save(&save.download_path).await?;
         let placed = self.place(cx, plan, &bytes)?;
-        // A marker on what came down is proof it is a hardcore save, whatever the snapshot's flag says:
-        // RomM never reads it, so a save an older engine uploaded as hardcore is flagged casual there.
         self.record(cx, plan, view, &snap, save_hashes(save), placed.marked);
         report.downloaded.push(placed.name);
         Ok(())
     }
 
-    /// Both sides have a save the other lacks, or a casual save would replace a hardcore one. The
-    /// policy decides, as it does for the older sync; the server's way of keeping both is a branch.
     async fn settle(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, divergence: Divergence<'_>, report: &mut SyncReport) -> Result<()> {
         let Divergence { current, local, held_id, hardcore, why, branched } = divergence;
         let Some(cur) = current else { return Err(Error::msg("the channel has no current save to settle against")) };
-        // Taking the server's save writes to xemu's disk; find out it can be before archiving anything.
         if matches!(self.policy, ConflictPolicy::KeepBoth | ConflictPolicy::ServerWins) {
             precheck(plan)?;
         }
@@ -576,13 +428,9 @@ impl<'a> Syncer<'a> {
             ConflictPolicy::ServerWins => self.apply_snapshot(cx, plan, view, cur, report).await,
             ConflictPolicy::KeepBoth => {
                 if !branched {
-                    // A push that doesn't build on the channel's current is kept as a branch, and
-                    // doesn't need the hardcore check. Built on what this device held when that is
-                    // not the current, else on an empty channel, which a channel with a current isn't.
                     let expected = held_id.filter(|h| *h != cur.id);
                     match self.push_local(cx, plan, view, local, Push { expected, parent: held_id, hardcore, approve_downgrade: false }).await? {
                         Pushed::Done(snap) => {
-                            // The channel had not moved after all: nothing to keep apart.
                             self.pushed(cx, plan, view, local, &snap, report);
                             return Ok(());
                         }
@@ -595,7 +443,6 @@ impl<'a> Syncer<'a> {
                 self.apply_snapshot(cx, plan, view, cur, report).await
             }
             ConflictPolicy::DeviceWins => {
-                // On top of the current, and approving the downgrade: this is the one choice that says so.
                 match self.push_local(cx, plan, view, local, Push { expected: Some(cur.id), parent: held_id, hardcore, approve_downgrade: true }).await? {
                     Pushed::Done(snap) => {
                         self.pushed(cx, plan, view, local, &snap, report);
@@ -616,9 +463,6 @@ impl<'a> Syncer<'a> {
         }
     }
 
-    /// What this device holds of the channel now, and the per-save record the saves list reads (which
-    /// the older engine reads too, so it is told whether the save is a hardcore one: `marked` is proof
-    /// that it is, besides the snapshot's own flag).
     fn record(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, snap: &Snapshot, hashes: Option<Hashes>, marked: bool) {
         let held = ChannelRecord {
             channel_id: view.channel_id.clone(),
@@ -633,8 +477,6 @@ impl<'a> Syncer<'a> {
         self.state.snapshot_held(cx.rom.rom_id, &plan.label, held, saved);
     }
 
-    /// Sigil's state moves on only once a save has reached the server or been matched with it (see
-    /// `record_synced`), or a failed push would lose its change marker.
     fn commit_sigil(&mut self, plan: &Plan, local: Option<&LocalUnit>) {
         if let (Kind::Unit(route), Some(LocalUnit { kind: LocalKind::Unit(u), .. })) = (&plan.kind, local) {
             self.state.set_sigil_state(&route.state_key(), &u.state);
@@ -652,8 +494,6 @@ mod tests {
     fn pt(id: i64, c: &str) -> Point {
         Point { id, save: Some(h(c)) }
     }
-
-    // -- which saves a plan can take (`readable_save`) ---------------------------------------
 
     fn plan_of(kind: Kind) -> Plan {
         Plan { label: "mgba".into(), kind, content_name: "Game.gba".into() }
@@ -680,19 +520,15 @@ mod tests {
     #[test]
     fn a_native_save_or_none_is_never_turned_away() {
         let raw = plan_of(Kind::Raw { path: PathBuf::from("Game.srm"), exists: false });
-        // A server older than the format field says nothing; a snapshot without a save has nothing to refuse.
         for save in [Some(save_in(Some(FORMAT_NATIVE))), Some(save_in(None)), None] {
             assert!(readable_save(&raw, save.as_ref()).is_ok());
         }
     }
 
-    // -- the decision table (Argosy's SnapshotDecision) ----------------------------------------
-
     #[test]
     fn an_empty_channel_takes_the_local_save_and_nothing_else() {
         assert_eq!(decide(None, None, Some(&h("a"))), Decision::Push { expected: None, parent: None });
         assert_eq!(decide(None, None, None), Decision::Nothing);
-        // A channel emptied on the server is refilled from a device that held a snapshot of it.
         assert_eq!(decide(Some(&pt(3, "a")), None, Some(&h("a"))), Decision::Push { expected: None, parent: Some(3) });
     }
 
@@ -706,7 +542,6 @@ mod tests {
 
     #[test]
     fn a_save_found_equal_by_identity_alone_is_the_same_save() {
-        // Packed again, so the bytes differ; the saves are the same.
         let cur = Point { id: 5, save: Some(Hashes { content: "c1".into(), identity: "same".into() }) };
         let local = Hashes { content: "c2".into(), identity: "same".into() };
         assert_eq!(decide(None, Some(&cur), Some(&local)), Decision::Adopt(5));
@@ -719,8 +554,6 @@ mod tests {
         assert!(!a.same_save_as(&b));
     }
 
-    // -- a device that has only synced this game the older way ----------------------------------
-
     #[test]
     fn nothing_is_inferred_without_a_last_synced_save_or_a_current() {
         let cur = pt(5, "x");
@@ -730,7 +563,6 @@ mod tests {
 
     #[test]
     fn a_local_save_that_already_is_the_current_is_left_to_be_adopted() {
-        // Even though the server has moved on from what was last synced: the two sides agree.
         let cur = pt(6, "new");
         assert_eq!(seed_held("old", Some(&cur), Some(&h("new"))), None);
         assert_eq!(decide(None, Some(&cur), Some(&h("new"))), Decision::Adopt(6));
@@ -740,7 +572,6 @@ mod tests {
     fn a_channel_still_on_the_last_synced_save_is_held_as_the_current() {
         let cur = pt(5, "old");
         assert_eq!(seed_held("old", Some(&cur), Some(&h("mine"))), Some(cur.clone()));
-        // Its own hashes, including the identity the older engine never kept.
         assert_eq!(seed_held("old", Some(&cur), None), Some(cur));
     }
 
@@ -750,14 +581,12 @@ mod tests {
         assert_eq!(held.id, NO_SNAPSHOT);
         let kept = held.save.unwrap();
         assert_eq!((kept.content.as_str(), kept.identity.as_str()), ("old", ""));
-        // A current with no save of its own (only states) moved on as well.
         let states_only = Point { id: 7, save: None };
         assert_eq!(seed_held("old", Some(&states_only), Some(&h("mine"))).unwrap().id, NO_SNAPSHOT);
     }
 
     #[test]
     fn the_stand_in_id_is_never_a_real_snapshot() {
-        // Real ids are 1 and up, so a seeded device is never taken to hold the current.
         assert_eq!(NO_SNAPSHOT, 0);
         let held = seed_held("old", Some(&pt(1, "new")), Some(&h("mine"))).unwrap();
         assert_ne!(held.id, 1);
@@ -767,26 +596,19 @@ mod tests {
     fn what_the_seed_changes_in_the_first_snapshot_sync_of_an_upgraded_device() {
         let seeded = |last: &str, cur: &Point, local: Option<&Hashes>| seed_held(last, Some(cur), local);
 
-        // The channel is as it was last synced. Changed here: push it on top (not a conflict). Not changed:
-        // the two sides are the same save, so it is adopted (no transfer, and the device now holds it).
         let cur = pt(5, "old");
         let mine = h("mine");
         assert_eq!(decide(seeded("old", &cur, Some(&mine)).as_ref(), Some(&cur), Some(&mine)), Decision::Push { expected: Some(5), parent: Some(5) });
         assert_eq!(decide(seeded("old", &cur, Some(&h("old"))).as_ref(), Some(&cur), Some(&h("old"))), Decision::Adopt(5));
 
-        // The channel has moved on. Not changed here: follow it. Changed here too: a real conflict.
         let cur = pt(6, "new");
         assert_eq!(decide(seeded("old", &cur, Some(&h("old"))).as_ref(), Some(&cur), Some(&h("old"))), Decision::Download(6));
         assert_eq!(decide(seeded("old", &cur, Some(&mine)).as_ref(), Some(&cur), Some(&mine)), Decision::Conflict(6));
-        // No local save at all: take the channel's.
         assert_eq!(decide(seeded("old", &cur, None).as_ref(), Some(&cur), None), Decision::Download(6));
 
-        // Without the seed, every one of those differences was a conflict (or an adoption).
         assert_eq!(decide(None, Some(&pt(5, "old")), Some(&mine)), Decision::Conflict(5));
         assert_eq!(decide(None, Some(&cur), Some(&h("old"))), Decision::Conflict(6));
     }
-
-    // -- a plain hardcore save an older engine uploaded with Argosy's marker -----------------------
 
     fn hs(c: &str) -> Hashes {
         Hashes { content: c.into(), identity: c.into() }
@@ -822,7 +644,6 @@ mod tests {
     fn a_save_known_by_neither_form_stays_as_it_is() {
         let (h, marked) = known_form(hs("plain"), || Some(hs("with-marker")), &["something-else"]);
         assert_eq!((h.content.as_str(), marked), ("plain", false));
-        // A zip has no marked form, so there is nothing to match.
         let (h, marked) = known_form(hs("plain"), || None, &["with-marker"]);
         assert_eq!((h.content.as_str(), marked), ("plain", false));
     }
@@ -838,7 +659,6 @@ mod tests {
 
     #[test]
     fn a_zip_has_no_marked_form() {
-        // RomM hashes a zip by its entries, so a marker after it changes nothing.
         let z = zip_of(&["a.sav", "b.rtc"]);
         assert!(marked_form(&local_bytes(&z)).is_none());
         assert_eq!(unit::content_hash(&hardcore::mark(&z)), unit::content_hash(&z));
@@ -868,16 +688,10 @@ mod tests {
 
     #[test]
     fn a_local_save_that_already_is_the_current_is_adopted_whatever_the_device_held() {
-        // The device held 4, the channel is at 5, and the save here already is 5's: a push whose
-        // answer was lost, or a save folder two machines share. Nothing is left to settle, so it is
-        // no conflict (the older snapshot differing from both is what made it look like one).
         let cur = pt(5, "b");
         assert_eq!(decide(Some(&pt(4, "a")), Some(&cur), Some(&h("b"))), Decision::Adopt(5));
-        // Likewise when the held snapshot's hashes were never kept ...
         assert_eq!(decide(Some(&Point { id: 4, save: None }), Some(&cur), Some(&h("b"))), Decision::Adopt(5));
-        // ... and when the channel moved on to a save that merely equals the one held: no transfer.
         assert_eq!(decide(Some(&pt(4, "b")), Some(&cur), Some(&h("b"))), Decision::Adopt(5));
-        // A local save that is neither stays a conflict, and one that is unchanged still follows the server.
         assert_eq!(decide(Some(&pt(4, "a")), Some(&cur), Some(&h("c"))), Decision::Conflict(5));
         assert_eq!(decide(Some(&pt(4, "a")), Some(&cur), Some(&h("a"))), Decision::Download(5));
     }
@@ -887,8 +701,6 @@ mod tests {
         let held = Point { id: 5, save: None };
         assert_eq!(decide(Some(&held), Some(&pt(5, "a")), Some(&h("a"))), Decision::Push { expected: Some(5), parent: Some(5) });
     }
-
-    // -- which ROM file the channel keys to ---------------------------------------------------
 
     fn file(id: i64, name: &str, category: Option<&str>, missing: bool) -> RomFile {
         RomFile { id, rom_id: 1, file_name: name.into(), file_size_bytes: 0, md5_hash: None, is_top_level: true, category: category.map(Into::into), missing_from_fs: missing }
@@ -921,8 +733,6 @@ mod tests {
         assert!(channel_file(&[file(1, "x.pdf", Some("manual"), false)], None).is_none());
         assert!(channel_file(&[], None).is_none());
     }
-
-    // -- how a save that isn't a Sigil unit is described --------------------------------------
 
     fn zip_of(names: &[&str]) -> Vec<u8> {
         use std::io::Write;

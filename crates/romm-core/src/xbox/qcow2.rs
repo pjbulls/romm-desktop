@@ -1,21 +1,3 @@
-//! A qcow2 reader, and a careful writer, for the guest disk of an xemu HDD image.
-//!
-//! The format is QEMU's ([specification](https://www.qemu.org/docs/master/interop/qcow2.html)). This
-//! reader maps guest offsets through the L1/L2 tables and understands the three ways a cluster can
-//! be stored: allocated (plain), zero/unallocated, and zlib-compressed. Anything it cannot read
-//! faithfully (backing files, encryption, external data files, zstd compression, extended L2
-//! entries, or an image QEMU has flagged corrupt) is refused up front instead of returning guesses.
-//!
-//! Writing is opt-in (`begin`, then `commit` or `rollback`) and journaled: before any byte of the
-//! file is overwritten its old contents are recorded (and synced, when a journal file is given), so
-//! a failure rolls the image back exactly, and a crash is undone by [`recover_journal`] the next
-//! time the image is opened. The writer handles what an xemu image needs: data clusters in place,
-//! new clusters appended to the file (the stock image is sparse), and copy-on-write for clusters
-//! and L2 tables an internal snapshot shares. Refcounts are only ever raised or lowered by one, and
-//! never to zero, so the worst a mistake can do is leak space, never free a cluster that is in use.
-//!
-//! Neither reading nor writing takes a lock: only open an image while xemu is not running it.
-
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -26,18 +8,12 @@ use flate2::read::DeflateDecoder;
 use super::{BlockRead, BlockWrite, XboxError, XboxResult};
 
 const MAGIC: [u8; 4] = *b"QFI\xfb";
-/// Bits 9..=55 of an L1/L2 entry: the host offset.
 const OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const L2_COMPRESSED: u64 = 1 << 62;
-/// v3 only: the cluster reads as zeros whatever its host offset says.
 const L2_ZERO: u64 = 1;
-/// Set on an L1/L2 entry whose cluster has exactly one reference, so it may be written in place.
 const OFLAG_COPIED: u64 = 1 << 63;
-/// Refcount-table entries hold a cluster offset in bits 9..=63.
 const RT_OFFSET_MASK: u64 = !0x1ff;
 const JOURNAL_MAGIC: &[u8; 8] = b"RMUNDO01";
-/// What the journal remembers of the image's header, so a stale journal is never applied to another
-/// image. Nothing here ever rewrites the header, so it is the same before and after a crash.
 const JOURNAL_HEADER_ID: usize = 72;
 
 const INCOMPAT_DIRTY: u64 = 1 << 0;
@@ -73,23 +49,19 @@ pub struct Qcow2<R> {
     decompressed: HashMap<u64, Vec<u8>>,
     dirty: bool,
     l1_off: u64,
-    /// Where the refcount table is, and its entries once a transaction has loaded them.
     rt_off: u64,
     rt_entries: u64,
     rt: Vec<u64>,
-    /// Why this image must not be written, if it must not (checked by `begin`).
     cannot_write: Option<String>,
     tx: Option<Tx>,
 }
 
-/// The open write transaction: what to put back to undo it.
 struct Tx {
     orig_len: u64,
     undo: Vec<(u64, Vec<u8>)>,
     journal: Option<(File, PathBuf)>,
 }
 
-/// What a writable backing store needs beyond `Read + Write + Seek`.
 pub trait BackingFile: Read + Write + Seek {
     fn set_len(&mut self, len: u64) -> std::io::Result<()>;
     fn sync(&mut self) -> std::io::Result<()>;
@@ -218,13 +190,10 @@ impl<R: Read + Seek> Qcow2<R> {
         })
     }
 
-    /// QEMU left its "dirty" flag set: the image was not closed cleanly (lazy refcounts) or is open
-    /// in a running emulator. Reads still work, but the data may be mid-update.
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
 
-    /// Why a write transaction would be refused right now, if it would be.
     pub fn write_blocker(&self) -> Option<String> {
         if let Some(why) = &self.cannot_write {
             return Some(format!("can't be written to: {why}"));
@@ -338,20 +307,12 @@ impl<R: Read + Seek> BlockRead for Qcow2<R> {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Writing
-// ---------------------------------------------------------------------------------------------
-
-/// Where the undo journal of `image` lives: beside it, so the next open finds it.
 pub fn journal_path(image: &Path) -> PathBuf {
     let mut p = image.as_os_str().to_owned();
     p.push(".romm-undo");
     PathBuf::from(p)
 }
 
-/// Puts an image back the way a crashed (or never-finished) write found it. Returns whether there
-/// was anything to undo. A journal that does not belong to this image, or that was never given a
-/// chance to protect anything, is discarded rather than applied.
 pub fn recover_journal(image: &Path) -> XboxResult<bool> {
     let jp = journal_path(image);
     let data = match std::fs::read(&jp) {
@@ -360,7 +321,6 @@ pub fn recover_journal(image: &Path) -> XboxResult<bool> {
         Err(e) => return Err(e.into()),
     };
     let head = 8 + 8 + JOURNAL_HEADER_ID;
-    // Cut short before it was complete: it had not yet allowed a single byte of the image to change.
     if data.len() < head || &data[..8] != JOURNAL_MAGIC {
         std::fs::remove_file(&jp)?;
         return Ok(false);
@@ -381,7 +341,6 @@ pub fn recover_journal(image: &Path) -> XboxResult<bool> {
             jp.display()
         )));
     }
-    // Records, until one is cut short (its image write never happened: the journal is synced first).
     let mut records = Vec::new();
     let mut at = head;
     while at + 12 <= data.len() {
@@ -404,8 +363,6 @@ pub fn recover_journal(image: &Path) -> XboxResult<bool> {
 }
 
 impl<R: BackingFile> Qcow2<R> {
-    /// Starts a write transaction. `journal`, when given, is a new file the undo records are also
-    /// written to (and synced), so [`recover_journal`] can undo a crash. Nothing is changed yet.
     pub fn begin(&mut self, journal: Option<&Path>) -> XboxResult<()> {
         if let Some(why) = &self.cannot_write {
             return Err(unsupported(format!("this image can't be written to: {why}")));
@@ -439,7 +396,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(())
     }
 
-    /// Makes everything since `begin` permanent.
     pub fn commit(&mut self) -> XboxResult<()> {
         let Some(tx) = self.tx.take() else { return Ok(()) };
         self.r.flush()?;
@@ -451,7 +407,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(())
     }
 
-    /// Undoes everything since `begin`, exactly.
     pub fn rollback(&mut self) -> XboxResult<()> {
         let Some(tx) = self.tx.take() else { return Ok(()) };
         for (off, old) in tx.undo.iter().rev() {
@@ -466,7 +421,6 @@ impl<R: BackingFile> Qcow2<R> {
             drop(f); // closed before it is deleted, which some systems insist on
             std::fs::remove_file(p)?;
         }
-        // What was cached is what was undone.
         self.l2.clear();
         self.decompressed.clear();
         self.r.seek(SeekFrom::Start(self.l1_off))?;
@@ -476,7 +430,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(())
     }
 
-    /// Every change to the file goes through here: the old bytes are recorded first.
     fn raw_write(&mut self, off: u64, data: &[u8]) -> XboxResult<()> {
         let orig_len = self.tx.as_ref().ok_or_else(|| err("write outside a transaction"))?.orig_len;
         if off < orig_len && !data.is_empty() {
@@ -511,8 +464,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(())
     }
 
-    // ---- refcounts ------------------------------------------------------------------------
-
     fn refcounts_per_block(&self) -> u64 {
         self.cluster_size() / 2
     }
@@ -543,8 +494,6 @@ impl<R: BackingFile> Qcow2<R> {
         self.raw_write(blk + (ci % self.refcounts_per_block()) * 2, &v.to_be_bytes())
     }
 
-    /// Gives up one reference to `host`, only while another one remains. A cluster this would free
-    /// is left alone: a leaked cluster costs space, a wrongly freed one costs data.
     fn release_ref(&mut self, host: u64) -> XboxResult<()> {
         let ci = host >> self.cluster_bits;
         let rc = self.refcount_get(ci)?;
@@ -554,10 +503,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(())
     }
 
-    /// Gives back the one reference a compressed cluster holds on each host cluster its bytes touch
-    /// (several compressed clusters are packed into one, each adding one). Unlike a plain cluster
-    /// this may take a count to zero: nothing else can be using a cluster whose only reference was
-    /// this compressed data, and QEMU frees it the same way.
     fn release_compressed(&mut self, entry: u64) -> XboxResult<()> {
         let cb = self.cluster_bits;
         let shift = 62 - (cb - 8);
@@ -573,7 +518,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(())
     }
 
-    /// A new zero-filled cluster at the end of the file, with a refcount of one.
     fn alloc_cluster(&mut self) -> XboxResult<u64> {
         let cs = self.cluster_size();
         loop {
@@ -585,8 +529,6 @@ impl<R: BackingFile> Qcow2<R> {
             }
             self.extend_to(host + cs)?;
             if self.rt[bi] & RT_OFFSET_MASK == 0 {
-                // No refcount block covers this part of the file yet. The new block goes in this very
-                // cluster (QEMU does the same), so it needs no second allocation to describe itself.
                 self.raw_write(self.rt_off + bi as u64 * 8, &host.to_be_bytes())?;
                 self.rt[bi] = host;
                 self.refcount_set(ci, 1)?;
@@ -599,8 +541,6 @@ impl<R: BackingFile> Qcow2<R> {
             return Ok(host);
         }
     }
-
-    // ---- tables ---------------------------------------------------------------------------
 
     fn l2_cached(&mut self, off: u64) -> XboxResult<&mut Vec<u64>> {
         if !self.l2.contains_key(&off) {
@@ -619,8 +559,6 @@ impl<R: BackingFile> Qcow2<R> {
         Ok(self.l2.get_mut(&off).unwrap())
     }
 
-    /// The offset of an L2 table this image alone owns for `l1_index`: made if there is none, and
-    /// copied if a snapshot shares it.
     fn private_l2(&mut self, l1_index: usize) -> XboxResult<u64> {
         let entry = self.l1[l1_index];
         let old = entry & OFFSET_MASK;
@@ -630,8 +568,6 @@ impl<R: BackingFile> Qcow2<R> {
         let new = self.alloc_cluster()?;
         let mut table = vec![0u64; (self.cluster_size() / 8) as usize];
         if old != 0 {
-            // Every cluster it names is also named by the snapshot's copy, which is why none of them
-            // may be written in place through this one.
             table = self.l2_cached(old)?.clone();
             for e in &mut table {
                 *e &= !OFLAG_COPIED;
@@ -663,20 +599,16 @@ impl<R: BackingFile> Qcow2<R> {
         let zero = plain && self.version == 3 && entry & L2_ZERO != 0;
         let owned = plain && host != 0 && entry & OFLAG_COPIED != 0;
 
-        // A cluster this image alone has, holding real data: write straight into it.
         if owned && !zero {
             return self.raw_write(host + in_cluster, data);
         }
 
-        // Anything else gets the whole cluster written afresh: what it reads as now, with the new
-        // bytes laid over it (compressed, shared with a snapshot, zero, or not there at all).
         let cs = self.cluster_size() as usize;
         let mut buf = vec![0u8; cs];
         self.read_in_cluster(ci, 0, &mut buf)?;
         buf[in_cluster as usize..in_cluster as usize + data.len()].copy_from_slice(data);
 
         let target = if owned && zero {
-            // A zero cluster that was given space and is ours: reuse that space.
             host
         } else {
             self.alloc_cluster()?
@@ -688,7 +620,6 @@ impl<R: BackingFile> Qcow2<R> {
         if !plain {
             self.release_compressed(entry)?;
         } else if host != 0 && !owned {
-            // It was shared with a snapshot, which keeps its reference.
             self.release_ref(host)?;
         }
         Ok(())

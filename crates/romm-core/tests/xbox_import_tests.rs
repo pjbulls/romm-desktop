@@ -1,11 +1,3 @@
-//! Putting a save back into an xemu disk image. The properties that matter, checked against QEMU
-//! (`qemu-img check`) and against a walk of every file on the partition before and after:
-//!
-//! * the title's folder ends up holding exactly the zip, and **nothing else on the disk changes**;
-//! * the image stays structurally valid, whatever flavour it is (snapshots, compressed, FAT16 ...);
-//! * anything refused (a hostile zip, a full disk) leaves the image byte-for-byte as it was;
-//! * a failure at any point of a real import, or a crash, is undone exactly.
-
 mod common;
 
 use std::cell::Cell;
@@ -40,7 +32,6 @@ fn copy_fixture(dir: &Path, name: &str) -> PathBuf {
     img
 }
 
-/// A save zip in Argosy's shape: `<ROOT>/<path>`, with folders listed.
 fn make_zip(root: &str, dirs: &[&str], files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let o = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let mut z = ZipWriter::new(Cursor::new(Vec::new()));
@@ -58,7 +49,6 @@ fn blob(seed: u8, n: usize) -> Vec<u8> {
     (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
 
-/// A save with the awkward shapes: nesting, an empty file, an exact cluster, several clusters.
 fn sample_save(root: &str) -> Vec<u8> {
     make_zip(
         root,
@@ -75,7 +65,6 @@ fn sample_save(root: &str) -> Vec<u8> {
 
 type Tree = BTreeMap<String, Option<(usize, String)>>;
 
-/// Every folder and file on the E: partition: path -> (size, md5) for a file, `None` for a folder.
 fn walk_all<D: BlockRead>(hdd: &mut XboxHdd<D>) -> Tree {
     fn go<D: BlockRead>(hdd: &mut XboxHdd<D>, first: u32, prefix: &str, out: &mut Tree) {
         for e in hdd.fatx().read_dir(first).unwrap() {
@@ -115,8 +104,6 @@ fn check_qemu(img: &Path) {
 
 #[test]
 fn a_save_replaces_only_its_own_folder_on_every_kind_of_image() {
-    // Without QEMU the rest still runs; only the independent check of each image is skipped (or, where
-    // skipping is not allowed, fails, as it does in `check_qemu`).
     qemu::require();
     let m = manifest();
     let titles: Vec<String> = m["e"]["titles"].as_object().unwrap().keys().cloned().collect();
@@ -134,7 +121,6 @@ fn a_save_replaces_only_its_own_folder_on_every_kind_of_image() {
             let folder = format!("/udata/{}", id.to_ascii_lowercase());
             assert_eq!(outside(&after, &folder), outside(&before, &folder), "{flavour}/{id}: something else on the disk changed");
 
-            // The folder is exactly the zip, and exports to the zip's own content hash.
             let mut hdd = FileHdd::open(&img).unwrap();
             let exported = hdd.export_zip(id).unwrap().expect("the title has a save");
             assert_eq!(content_hash(&exported), content_hash(&zip), "{flavour}/{id}");
@@ -177,7 +163,6 @@ fn restoring_a_smaller_save_removes_what_the_server_save_does_not_have() {
     assert_eq!(mine.len(), 2, "{mine:?}");
     assert_eq!(outside(&after, "/udata/4d530004"), outside(&before_small, "/udata/4d530004"));
 
-    // The space came back: putting the big one in again fits, and the disk is still sound.
     import_save(&img, "4D530004", &sample_save("4D530004")).unwrap();
     check_qemu(&img);
 }
@@ -224,7 +209,6 @@ fn a_zip_the_console_could_not_hold_is_refused_before_anything_is_written() {
         assert_eq!(std::fs::read(&img).unwrap(), original, "{what}: the image must be untouched ({e})");
         assert!(!journal_path(&img).exists(), "{what}");
     }
-    // A bad title id is refused too.
     assert!(import_save(&img, "../..", &sample_save("4D530004")).is_err());
     assert_eq!(std::fs::read(&img).unwrap(), original);
 }
@@ -276,7 +260,6 @@ fn a_failure_at_any_point_of_a_real_import_leaves_the_image_exactly_as_it_was() 
         let original = std::fs::read(fixture(flavour)).unwrap();
         let zip = sample_save("4D530004");
         let (mut stopped, mut finished) = (0, false);
-        // Cut the transaction off after 1, 4, 7, ... file writes until a whole import fits.
         for budget in (1..2000i64).step_by(3) {
             let t = tempfile::tempdir().unwrap();
             let img = t.path().join("img.qcow2");
@@ -314,14 +297,12 @@ fn a_crash_during_an_import_is_undone_when_the_image_is_next_opened() {
     let original = std::fs::read(&img).unwrap();
     let before = tree_of(&img);
 
-    // The import runs to the end and the process dies before it can commit.
     let mut hdd = XboxHdd::open_e(Qcow2::new(OpenOptions::new().read(true).write(true).open(&img).unwrap()).unwrap()).unwrap();
     hdd.device_mut().begin(Some(&journal_path(&img))).unwrap();
     hdd.import_zip("4D530004", &sample_save("4D530004")).unwrap();
     drop(hdd);
     assert_ne!(std::fs::read(&img).unwrap(), original);
 
-    // Reading the image (what the next sync does) puts it right first: the half-made save is never seen.
     assert_eq!(tree_of(&img), before);
     assert_eq!(std::fs::read(&img).unwrap(), original);
     assert!(!journal_path(&img).exists());
@@ -354,7 +335,6 @@ fn consecutive_imports_keep_a_snapshot_image_valid() {
         }
         check_qemu(&img);
     }
-    // The snapshot is still there, and still intact.
     if qemu::require() {
         let out = std::process::Command::new("qemu-img").args(["snapshot", "-l"]).arg(&img).output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("before-save"));
@@ -369,7 +349,6 @@ fn free_clusters(img: &Path) -> u64 {
 #[test]
 fn replacing_a_save_gives_back_every_cluster_the_old_one_used() {
     let t = tempfile::tempdir().unwrap();
-    // One disk gets the big save and then the small one; the other gets only the small one.
     let a = copy_fixture(t.path(), "hdd-v3.qcow2");
     let b = t.path().join("b.qcow2");
     std::fs::copy(fixture("hdd-v3.qcow2"), &b).unwrap();
@@ -382,12 +361,8 @@ fn replacing_a_save_gives_back_every_cluster_the_old_one_used() {
     assert_eq!(content_hash(&FileHdd::open(&a).unwrap().export_zip("4D530004").unwrap().unwrap()), content_hash(&small));
 }
 
-// ---- directory bookkeeping, on a volume small enough to lay out by hand -----------------------
-
 const BPC: usize = 16384;
 
-/// A FAT16 FATX volume of 8 MiB at offset 0 (16 KiB clusters): FAT at 0x1000 (one page), file area
-/// at 0x2000, so cluster `c` lives at `0x2000 + (c - 1) * 16 KiB`.
 struct Mini(Vec<u8>);
 
 impl Mini {
@@ -408,7 +383,6 @@ impl Mini {
     fn at(c: u32) -> usize {
         0x2000 + (c as usize - 1) * BPC
     }
-    /// A directory cluster: these entries, then end markers (0xFF) for the rest.
     fn dir(&mut self, c: u32, entries: &[Vec<u8>]) {
         let base = Self::at(c);
         self.0[base..base + BPC].fill(0xFF);
@@ -416,7 +390,6 @@ impl Mini {
             self.0[base + i * 64..base + i * 64 + 64].copy_from_slice(e);
         }
     }
-    /// A raw slot, wherever it is (used to plant stale entries after an end marker).
     fn slot(&mut self, c: u32, i: usize, e: &[u8]) {
         let at = Self::at(c) + i * 64;
         self.0[at..at + 64].copy_from_slice(e);
@@ -452,7 +425,6 @@ fn a_new_entry_does_not_bring_a_stale_entry_after_the_end_marker_back_to_life() 
     m.fat(3, 0xFFFF);
     m.dir(1, &[dir_entry("UDATA", 2)]);
     m.dir(2, &[dir_entry("00000002", 3)]);
-    // A leftover from a deleted game, planted just after the end marker (slot 1) at slot 2.
     m.slot(2, 2, &dir_entry("deadbeef", 3));
     m.dir(3, &[]);
     let mut hdd = XboxHdd::with_region(romm_core::xbox::MemDisk(m.0), 0, Mini::SIZE).unwrap();
@@ -472,7 +444,6 @@ fn an_end_marker_in_the_last_slot_hides_the_stale_cluster_that_follows() {
     m.fat(4, 0xFFFF);
     m.fat(5, 0xFFFF);
     m.dir(1, &[dir_entry("UDATA", 2)]);
-    // 255 games, the end marker in slot 255, and a cluster after it holding a stale entry.
     let games: Vec<Vec<u8>> = (0..255).map(|i| dir_entry(&format!("{:08x}", 0x100 + i), 3)).collect();
     m.dir(2, &games);
     m.dir(3, &[]);
@@ -500,12 +471,9 @@ fn deleted_slots_are_reused_before_the_directory_grows() {
     let mut hdd = XboxHdd::with_region(romm_core::xbox::MemDisk(m.0), 0, Mini::SIZE).unwrap();
     hdd.import_zip("00000004", &tiny_zip("00000004")).unwrap();
     assert_eq!(titles_of(&mut hdd), ["00000002", "00000003", "00000004"]);
-    // It took the deleted slot (index 1), so the live ones keep their places around it.
     let order: Vec<String> = hdd.titles().unwrap().into_iter().map(|t| t.save_id).collect();
     assert_eq!(order, ["00000002", "00000004", "00000003"]);
 }
-
-// ---- the age of a save --------------------------------------------------------------------------
 
 type When = (u16, u8, u8, u8, u8, u8);
 
@@ -559,7 +527,6 @@ fn a_save_keeps_the_time_of_every_file_through_a_restore_and_an_export() {
         BTreeMap::from([("4D530004/a.bin".to_string(), a), ("4D530004/c.bin".to_string(), c), ("4D530004/d/b.bin".to_string(), b)]),
         "every file comes back out with the time it went in with"
     );
-    // The times are not part of what RomM compares, so the same save still hashes the same.
     assert_eq!(content_hash(&save.zip), content_hash(&zip));
     check_qemu(&img);
 }
@@ -573,7 +540,6 @@ fn the_age_of_a_save_does_not_depend_on_the_disk_image_file() {
     let age = |p: &Path| FileHdd::open(p).unwrap().export_save("4D530004").unwrap().unwrap().modified;
     let before = age(&img);
 
-    // Touched today, and copied (which is what a fresh disk image is): the save is as old as ever.
     std::fs::OpenOptions::new().write(true).open(&img).unwrap().set_modified(std::time::SystemTime::now()).unwrap();
     let copy = t.path().join("copy.qcow2");
     std::fs::copy(&img, &copy).unwrap();
@@ -586,7 +552,6 @@ fn the_age_of_a_save_does_not_depend_on_the_disk_image_file() {
 fn a_zip_without_times_gives_the_files_the_time_of_the_restore_and_never_1980() {
     let t = tempfile::tempdir().unwrap();
     let img = copy_fixture(t.path(), "hdd-v3.qcow2");
-    // No time at all (the zip format's default is 1980), as zips from before times were kept have.
     import_save(&img, "4D530004", &timed_zip("4D530004", &[("a.bin", blob(1, 10), None)])).unwrap();
     let m = FileHdd::open(&img).unwrap().export_save("4D530004").unwrap().unwrap().modified.expect("a real time was written");
     let age = std::time::SystemTime::now().duration_since(m).unwrap_or_default();
@@ -605,12 +570,10 @@ fn a_console_clock_that_ran_ahead_never_makes_a_save_newer_than_now() {
 #[test]
 fn console_times_decode_only_when_they_are_real_dates() {
     use romm_core::xbox::fatx::FatxTime;
-    // Round trips, including the extremes of a day; seconds are kept to the nearest 2.
     for p in [(2000, 1, 1, 0, 0, 0), (2020, 3, 4, 5, 6, 8), (2026, 11, 6, 23, 59, 58), (2127, 12, 31, 23, 59, 58), (2024, 2, 29, 12, 0, 0)] {
         assert_eq!(FatxTime::new(p.0, p.1, p.2, p.3, p.4, p.5).parts(), Some(p), "{p:?}");
     }
     assert_eq!(FatxTime::new(2020, 3, 4, 5, 6, 9).parts().unwrap().5, 8, "odd seconds round down");
-    // A disk that never had a clock, or damaged words, is not a date.
     for (time, date) in [(0u16, 0u16), (0, 0xFFFF), (0xFFFF, 0), (0xFFFF, 0xFFFF), (0, (20 << 9) | (13 << 5) | 1), (0, (20 << 9) | (2 << 5) | 31), ((24 << 11), (20 << 9) | (1 << 5) | 1)] {
         assert_eq!((FatxTime { date, time }).parts(), None, "date {date:#06x} time {time:#06x}");
     }

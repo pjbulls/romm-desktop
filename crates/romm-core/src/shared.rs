@@ -1,14 +1,3 @@
-//! Files that two programs write: `state.json` and `config.toml` are shared by the desktop app and
-//! the CLI, and each of them used to read the file once, keep it in memory for as long as it ran
-//! (the CLI's `play` for a whole emulator session) and write the whole of it back. Whatever the
-//! other program had saved in between was overwritten, and the two even wrote through one fixed
-//! temp name.
-//!
-//! The fix is in two parts. A program remembers what the file held when it last read or wrote it
-//! (its *base*), and saving becomes a short critical section under `FileLock`: read what is on disk
-//! now, `merge3` it with this program's copy against that base, write the result, and adopt it, so
-//! the copy in memory also learns what the other program did.
-
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
@@ -16,23 +5,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-/// The longest a save waits for the other program to finish its own. Holding the lock takes
-/// milliseconds (read, merge, write), so this is only reached if the other program is stuck, and
-/// then the save goes ahead without the lock, as it always did, rather than not saving.
 pub const LOCK_WAIT: Duration = Duration::from_secs(5);
 
-/// How long to sleep between looks at a lock that someone else holds.
 const LOCK_POLL: Duration = Duration::from_millis(5);
 
-/// An exclusive lock on `<target>.lock`, held until it is dropped. The operating system releases it
-/// if the program dies, so it cannot be left behind.
 pub struct FileLock {
     _file: File,
 }
 
 impl FileLock {
-    /// Waits up to `wait` for the lock on `target`'s companion file. `None` if it could not be had
-    /// (the other program kept it, or the file cannot be locked here): the caller carries on without.
     pub fn acquire(target: &Path, wait: Duration) -> Option<FileLock> {
         let mut name = target.file_name()?.to_os_string();
         name.push(".lock");
@@ -40,14 +21,6 @@ impl FileLock {
     }
 }
 
-/// Takes an exclusive lock on the file at `path` (made if it isn't there, with its folder), waiting
-/// up to `wait` for whoever holds it. The lock lasts as long as the returned file is open, and the
-/// operating system drops it if the program dies. `None` is "could not be had": still held when
-/// `wait` ran out, or a file that cannot be locked here. The caller goes ahead without, since a lock
-/// that is only there to take turns must never be what stops the work.
-///
-/// This blocks the thread while it waits. Code on an async runtime uses `lock_file_async`: the two
-/// differ only in how they sleep, and share everything else (`LockAttempt`).
 pub fn lock_file(path: &Path, wait: Duration) -> Option<File> {
     let (file, give_up) = open_lock_file(path, wait)?;
     loop {
@@ -59,7 +32,6 @@ pub fn lock_file(path: &Path, wait: Duration) -> Option<File> {
     }
 }
 
-/// `lock_file`, sleeping on the async runtime's timer rather than blocking its thread.
 pub async fn lock_file_async(path: &Path, wait: Duration) -> Option<File> {
     let (file, give_up) = open_lock_file(path, wait)?;
     loop {
@@ -71,13 +43,9 @@ pub async fn lock_file_async(path: &Path, wait: Duration) -> Option<File> {
     }
 }
 
-/// What one look at the lock found.
 enum LockAttempt {
-    /// It is ours.
     Held,
-    /// Someone else has it and there is time left: look again after a pause.
     Retry,
-    /// Out of time, or the file cannot be locked at all.
     GiveUp,
 }
 
@@ -97,15 +65,6 @@ fn attempt(file: &File, give_up: Instant) -> LockAttempt {
     }
 }
 
-/// Merges two edits of one JSON document, `mine` and `theirs`, that were both made from `base`.
-///
-/// The unit of change is a *record*: a top-level field, or one entry of a top-level table (a game's
-/// install, a save's last-synced hash). For each record, if this side did not change it the other
-/// side's version is taken (a deletion included); if it did, this side's is. Where both changed the
-/// same record, this side wins, as the later writer always did, but a record is never made of
-/// pieces of both: its fields describe one exchange with the server and mean nothing apart.
-///
-/// If either document is not an object (a damaged file) there is nothing to merge and `mine` stands.
 pub fn merge3(base: &Value, mine: &Value, theirs: &Value) -> Value {
     let (Some(m), Some(t)) = (mine.as_object(), theirs.as_object()) else { return mine.clone() };
     let empty = Map::new();
@@ -114,7 +73,6 @@ pub fn merge3(base: &Value, mine: &Value, theirs: &Value) -> Value {
     for key in keys(&[b, m, t]) {
         let (bv, mv, tv) = (b.get(key), m.get(key), t.get(key));
         let merged = match (mv, tv) {
-            // A table of records: settle each entry by itself.
             (Some(Value::Object(mt)), Some(Value::Object(tt))) => {
                 let bt = bv.and_then(Value::as_object).unwrap_or(&empty);
                 let mut table = Map::new();
@@ -134,7 +92,6 @@ pub fn merge3(base: &Value, mine: &Value, theirs: &Value) -> Value {
     Value::Object(out)
 }
 
-/// What one record becomes: the other side's unless this side changed it. `None` is "absent".
 fn pick<'a>(base: Option<&'a Value>, mine: Option<&'a Value>, theirs: Option<&'a Value>) -> Option<&'a Value> {
     if mine == base {
         theirs
@@ -189,12 +146,10 @@ mod tests {
     #[test]
     fn a_deletion_by_either_program_holds_unless_the_other_changed_that_record() {
         let base = json!({"roms": {"1": "a", "2": "b", "3": "c"}});
-        // This program uninstalled 1 and 3; the other changed 3 and left 1 and 2 alone.
         let mine = json!({"roms": {"2": "b"}});
         let theirs = json!({"roms": {"1": "a", "2": "b", "3": "changed"}});
         let merged = merge3(&base, &mine, &theirs);
         assert_eq!(merged["roms"], json!({"2": "b"}), "a deletion is this program's change like any other");
-        // The other way round: the other program uninstalled 2, this one did nothing to it.
         let mine = base.clone();
         let theirs = json!({"roms": {"1": "a", "3": "c"}});
         assert_eq!(merge3(&base, &mine, &theirs)["roms"], json!({"1": "a", "3": "c"}));
@@ -204,8 +159,6 @@ mod tests {
     fn scalar_fields_and_a_missing_base_are_handled() {
         let mine = json!({"server_url": "http://a", "device_id": null});
         let theirs = json!({"server_url": "http://b", "device_id": "dev"});
-        // No base (a first save): nothing is known to be unchanged, so this side's values stand where
-        // they differ and the other side's fields that this side lacks are kept.
         let merged = merge3(&Value::Null, &mine, &theirs);
         assert_eq!(merged["server_url"], "http://a");
         let merged = merge3(&json!({"server_url": "http://b"}), &json!({"server_url": "http://b"}), &theirs);
@@ -259,7 +212,6 @@ mod tests {
         let started = Instant::now();
         assert!(lock_file_async(&path, Duration::from_millis(60)).await.is_none(), "held: it waits and gives up");
         assert!(started.elapsed() >= Duration::from_millis(50));
-        // A lock the blocking side holds is held for the async side too: it is one lock.
         assert!(lock_file(&path, Duration::from_millis(20)).is_none());
         let waiting = tokio::spawn({
             let path = path.clone();
@@ -273,7 +225,6 @@ mod tests {
     #[test]
     fn a_lock_file_that_cannot_be_made_is_no_lock_and_not_a_hang() {
         let t = tempfile::tempdir().unwrap();
-        // A folder where the lock file should be: it cannot be opened for writing.
         let path = t.path().join("a_dir");
         std::fs::create_dir(&path).unwrap();
         let started = Instant::now();

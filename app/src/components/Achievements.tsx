@@ -7,7 +7,6 @@ import {
 import { useStore } from "../store";
 import type { Achievement, AchievementsView, Game } from "../types";
 
-/** A badge image. Loads only when scrolled near the viewport: a full set can be hundreds of images. */
 function Badge({ romId, path, earned }: { romId: number; path: string | null; earned: boolean }) {
   const holder = useRef<HTMLDivElement | null>(null);
   const [src, setSrc] = useState<string | null>(null);
@@ -66,29 +65,23 @@ interface PanelProps {
   view: AchievementsView | null;
   error: string | null;
   refreshing: boolean;
-  /** Earned or locked only, or "all" when neither is chosen. */
   filter: AchFilter;
   expanded: boolean;
   onFilter: (f: AchFilter) => void;
   onToggleExpanded: () => void;
   onRefresh: () => void;
   onRetry: () => void;
-  /** Words to search titles and descriptions for. */
   query?: string;
-  /** Show only the achievements RetroAchievements marks as missable (with `progressionOnly` too: either kind). */
   missableOnly?: boolean;
-  /** Show only the achievements RetroAchievements marks as progression (with `missableOnly` too: either kind). */
   progressionOnly?: boolean;
   onQuery?: (text: string) => void;
   onMissableOnly?: (on: boolean) => void;
   onProgressionOnly?: (on: boolean) => void;
-  /** Back to everything: no search, no kind filters, no earned/locked choice. */
   onClear?: () => void;
 }
 
 const nothing = () => {};
 
-/** Everything the section shows, as a pure function of its props (so it can be rendered in tests). */
 export function AchievementsPanel({
   romId, view, error, refreshing, filter, expanded, onFilter, onToggleExpanded, onRefresh, onRetry,
   query = "", missableOnly = false, progressionOnly = false, onQuery = nothing, onMissableOnly = nothing, onProgressionOnly = nothing,
@@ -139,7 +132,6 @@ export function AchievementsPanel({
   const facets = achievementFacets(view.achievements, q);
   const filtered = queryAchievements(view.achievements, q);
   const narrowed = isNarrowed(q);
-  // The kind toggles: each is greyed out when RetroAchievements marks none of the game's achievements that way.
   const kindFilters = [
     {
       id: "missable", label: "Missable", on: missableOnly, set: onMissableOnly, count: facets.missable,
@@ -197,14 +189,12 @@ export function AchievementsPanel({
           <input
             className="search ach-search" type="search" placeholder="Search achievements" aria-label="Search achievements" data-testid="ach-search"
             value={query} onChange={(e) => onQuery(e.target.value)}
-            // Escape clears a search before it closes the panel the search is in.
             onKeyDown={(e) => { if (e.key === "Escape" && query) { e.stopPropagation(); onQuery(""); } }}
           />
           <div className="ach-filters" role="group" aria-label="Filter achievements">
             {ready && ACH_FILTERS.map((f) => (
               <button
                 key={f.value} className="btn btn-ghost small" aria-pressed={filter === f.value} data-testid={`ach-filter-${f.value}`}
-                // A toggle: the one that's on turns off (back to everything), the other one switches to it.
                 onClick={() => onFilter(filter === f.value ? "all" : f.value)}
               >
                 {f.label} <span className="muted">{facets.status[f.value]}</span>
@@ -256,8 +246,6 @@ export function Achievements({ game }: { game: Game }) {
   const [progressionOnly, setProgressionOnly] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
-  // Reads can overlap (the backend announces a refresh while an earlier read may still be out), so an
-  // answer older than one already on screen is dropped: tickets are handed out in the order reads start.
   const issued = useRef(0);
   const applied = useRef(0);
   const show = useCallback((ticket: number, v: AchievementsView) => {
@@ -284,9 +272,6 @@ export function Achievements({ game }: { game: Game }) {
     return load();
   }, [load]);
 
-  // The backend re-pulled this user's progress from retroachievements.org after a game closed. Swap in
-  // the new answer quietly: what is on screen stays until it arrives, and if the reload fails it is
-  // still the best we have.
   const seen = useRef(achRevision);
   useEffect(() => {
     if (seen.current === achRevision) return; // also what a change of game looks like: `load` handles that

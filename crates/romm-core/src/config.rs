@@ -1,5 +1,3 @@
-//! App configuration, directories, and token storage.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -20,32 +18,16 @@ pub struct Config {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub rom_dir: Option<PathBuf>,
-    /// Self-hosted servers with self-signed certificates.
     pub accept_invalid_certs: bool,
-    /// profile id → executable (overrides auto-detection)
     pub emulator_paths: BTreeMap<String, PathBuf>,
-    /// RomM platform slug → profile id (overrides the defaults)
     pub platform_emulators: BTreeMap<String, String>,
-    /// RomM platform slug → libretro core name, e.g. "snes" → "bsnes"
     pub retroarch_cores: BTreeMap<String, String>,
-    /// profile id → extra command-line args placed before the profile's own
-    /// (e.g. duckstation → ["-fullscreen"])
     pub extra_args: BTreeMap<String, Vec<String>>,
-    /// Platforms (by slug) the user has hidden from the game browser: the sidebar, All games,
-    /// Installed and search leave them, and all their games, out. Saves of installed games still
-    /// sync, and the Emulators page still lists them so they can be shown again.
     pub hidden_platforms: BTreeSet<String>,
-    /// Emulator settings the app applies at launch: scope (a profile id, or `retroarch:<core>`) →
-    /// setting id → chosen value. Anything not listed is left as the emulator has it.
-    /// See `emu_settings`.
     pub emulator_settings: BTreeMap<String, BTreeMap<String, String>>,
-    /// Sync save states (large files) in addition to saves.
     pub sync_states: bool,
-    /// States bigger than this are skipped, in MiB.
     pub max_state_mb: u64,
     pub conflict_policy: crate::sync::ConflictPolicy,
-    /// What the file held when this copy last read or wrote it: the common ancestor that `save`
-    /// merges against, so that what the other program (app or CLI) saved meanwhile is kept.
     #[serde(skip)]
     base: Option<serde_json::Value>,
 }
@@ -73,13 +55,10 @@ impl Default for Config {
 }
 
 impl Config {
-    /// How states are synced, or `None` when the user has turned that off.
     pub fn state_options(&self) -> Option<StateOptions> {
         self.sync_states.then(|| StateOptions { max_bytes: self.max_state_mb * 1024 * 1024 })
     }
 
-    /// Points this configuration at the server just logged in to. The device registered with a
-    /// previous server means nothing to this one, so it is forgotten and registered afresh.
     pub fn set_server(&mut self, url: &str, accept_invalid_certs: bool, device_name: Option<String>) {
         self.server_url = Some(url.to_string());
         self.accept_invalid_certs = accept_invalid_certs;
@@ -87,9 +66,6 @@ impl Config {
         self.device_id = None;
     }
 
-    /// Chooses the program that runs `emulator` (a profile id), or goes back to finding it by
-    /// itself when `path` is None. An unknown emulator or a path that isn't a file is refused and
-    /// nothing changes. The caller saves the configuration.
     pub fn set_emulator_path(&mut self, emulator: &str, path: Option<PathBuf>) -> Result<()> {
         if crate::profiles::get(emulator).is_none() {
             let known: Vec<String> = crate::profiles::builtin().into_iter().map(|p| p.id).collect();
@@ -109,22 +85,17 @@ impl Config {
         Ok(())
     }
 
-    /// A client for the server and token saved at login. The errors say what is missing and leave
-    /// it to the caller to say how to log in.
     pub fn client(&self, dirs: &AppDirs) -> Result<RommClient> {
         let url = self.server_url.as_deref().ok_or_else(|| Error::msg("not logged in"))?;
         let token = match read_token(dirs) {
             Ok(Some(token)) => token,
             Ok(None) => return Err(Error::msg("no saved token")),
-            // A token may well be saved, just out of reach (a locked keyring): not the same as none.
             Err(why) => return Err(Error::msg(format!("no saved token ({why})"))),
         };
         Ok(RommClient::new(url, Some(token), self.accept_invalid_certs)?.with_process_lock(dirs.api_lock()))
     }
 }
 
-/// Registers this machine with the server as a device and returns its id. `name` is what the user
-/// chose, else one made from the host name.
 pub async fn register_device(client: &RommClient, name: Option<&str>) -> Result<String> {
     let registration = DeviceRegistration {
         name: name.map(str::to_string).unwrap_or_else(default_device_name),
@@ -145,9 +116,6 @@ pub async fn register_device(client: &RommClient, name: Option<&str>) -> Result<
 pub struct AppDirs {
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
-    /// Keep the API token in the OS keychain (see `token_store`) rather than in a file. Off in
-    /// portable mode, where everything stays under one folder, and when `ROMM_DESKTOP_KEYCHAIN` is
-    /// `off`.
     pub keychain: bool,
 }
 
@@ -157,20 +125,11 @@ fn keychain_wanted() -> bool {
 }
 
 impl AppDirs {
-    /// `ROMM_DESKTOP_HOME` makes everything live under one folder (portable mode, tests), the token
-    /// included: it is kept in a file there rather than in the OS keychain. Elsewhere the token goes
-    /// in the keychain unless `ROMM_DESKTOP_KEYCHAIN` is `off` (also `0`, `false`, `no`), for a
-    /// machine that has none and would rather not be told so at every sign-in.
-    ///
-    /// Fails when the machine has no home directory to put them in (a service account, a bare container)
-    /// and `ROMM_DESKTOP_HOME` is not set, which is for the caller to report, not to crash on.
     pub fn discover() -> Result<AppDirs> {
         let project = directories::ProjectDirs::from("app", "romm", "romm-desktop").map(|pd| (pd.config_dir().to_path_buf(), pd.data_dir().to_path_buf()));
         AppDirs::resolve(std::env::var_os("ROMM_DESKTOP_HOME"), project, keychain_wanted())
     }
 
-    /// `discover` with what it reads from the machine passed in: the portable folder if one was asked for,
-    /// the OS's (config, data) folders if it has any, whether the keychain is wanted.
     fn resolve(portable: Option<std::ffi::OsString>, project: Option<(PathBuf, PathBuf)>, keychain: bool) -> Result<AppDirs> {
         if let Some(h) = portable.filter(|v| !v.is_empty()) {
             let h = PathBuf::from(h);
@@ -191,8 +150,6 @@ impl AppDirs {
     pub fn state_file(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }
-    /// Where a copy of the records of a server this app was disconnected from is kept: see
-    /// `State::bind_server`.
     pub fn previous_servers_dir(&self) -> PathBuf {
         self.backups_dir().join("previous-servers")
     }
@@ -200,22 +157,16 @@ impl AppDirs {
     pub fn backups_dir(&self) -> PathBuf {
         self.data_dir.join("backups")
     }
-    /// The first copy of each emulator settings file this app has changed (see `emu_settings`).
     pub fn emulator_config_backups(&self) -> PathBuf {
         self.data_dir.join("emulator-config-backups")
     }
 
-    /// The file the desktop app and the CLI lock, so that they never hit RomM's auth together (they
-    /// use the same token). See `RommClient::with_process_lock`.
     pub fn api_lock(&self) -> PathBuf {
         self.data_dir.join("api.lock")
     }
 }
 
 impl Config {
-    /// The id this device has on the server, registering it first when it has none; what is registered is
-    /// kept in `self` and saved. The server answers one host and platform with one device, so registering
-    /// twice would be harmless, but a caller that holds `self` exclusively while it runs makes it happen once.
     pub async fn ensure_device_id(&mut self, dirs: &AppDirs, client: &RommClient) -> Result<String> {
         if let Some(id) = &self.device_id {
             return Ok(id.clone());
@@ -236,17 +187,10 @@ impl Config {
         Ok(cfg)
     }
 
-    /// This configuration as a JSON document: the form `merge3` works on. Everything compared goes
-    /// through here, so a setting a file lacks is the same on every side.
     fn snapshot(&self) -> Option<serde_json::Value> {
         serde_json::to_value(self).ok()
     }
 
-    /// Writes the configuration, keeping what the other program saved since this one last read or
-    /// wrote it: under a lock the file is read again and merged with this copy (see
-    /// `shared::merge3`: a setting changed here wins, one changed there stays), and this copy takes
-    /// on the result. A change made with the CLI while the app was open used to be undone the next
-    /// time the app saved anything.
     pub fn save(&mut self, dirs: &AppDirs) -> Result<()> {
         let path = dirs.config_file();
         let _lock = FileLock::acquire(&path, LOCK_WAIT);
@@ -259,8 +203,6 @@ impl Config {
             Some(theirs) => merge3(self.base.as_ref().unwrap_or(&serde_json::Value::Null), &mine, &theirs),
             None => mine,
         };
-        // The merged document came from this type, so it converts back; if it somehow does not, this
-        // copy is written as it is rather than not at all.
         let mut next: Config = serde_json::from_value(merged.clone()).unwrap_or_else(|_| self.clone());
         let text = toml::to_string_pretty(&next).map_err(|e| crate::Error::msg(e.to_string()))?;
         write_atomic(&path, text.as_bytes())?;
@@ -286,7 +228,6 @@ mod tests {
     fn a_machine_with_no_home_directory_is_an_error_that_names_the_way_out_not_a_panic() {
         let err = AppDirs::resolve(None, None, true).unwrap_err().to_string();
         assert!(err.contains("home directory") && err.contains("ROMM_DESKTOP_HOME"), "{err}");
-        // An empty variable is the same as none.
         assert!(AppDirs::resolve(Some("".into()), None, true).is_err());
     }
 
@@ -343,7 +284,6 @@ mod tests {
         assert!(c.accept_invalid_certs);
         assert_eq!(c.device_name.as_deref(), Some("Deck"));
         assert_eq!(c.device_id, None, "the old server's device id means nothing to the new one");
-        // And no name given means the default is used from then on, not the old one.
         c.set_server("http://romm.lan", false, None);
         assert_eq!(c.device_name, None);
     }
@@ -470,7 +410,6 @@ mod tests {
     }
 }
 
-/// Machine name for the device list. GUI apps don't inherit the shell's `$HOSTNAME`, so fall back to /etc/hostname.
 pub fn hostname() -> Option<String> {
     std::env::var("HOSTNAME")
         .or_else(|_| std::env::var("COMPUTERNAME"))

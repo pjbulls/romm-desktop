@@ -6,12 +6,6 @@ import type { Achievement, AchievementsView, Game } from "../types";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-/**
- * After a game closes, the backend asks RomM to re-pull RetroAchievements progress and announces
- * that it worked with `romm://achievements`. These tests drive that announcement into an open
- * panel. Each `achievements` call stays pending until the test answers it, so the order in which
- * answers arrive is under the test's control.
- */
 const h = vi.hoisted(() => {
   const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
   return {
@@ -42,7 +36,6 @@ import { Achievements } from "./Achievements";
 const ach = (id: number, earned: boolean): Achievement => ({
   id, title: `Ach ${id}`, description: "", points: 5, kind: "", earned, hardcore: false, earned_at: null, badge: null,
 });
-/** Three achievements; the first `earned` of them are earned. */
 const view = (earned: number): AchievementsView => ({
   state: "ready", ra_username: "pj", total: 3, earned, earned_hardcore: 0, points_total: 15, points_earned: earned * 5, award: null,
   last_earned: null, progress_missing: false, achievements: [1, 2, 3].map((i) => ach(i, i <= earned)), stale: false, fetched_at: null,
@@ -58,10 +51,8 @@ const rows = () => document.querySelectorAll("[data-testid=achievement]").length
 const earned = () => document.querySelectorAll("[data-testid=achievement].earned").length;
 const reads = () => h.calls.filter((c) => c === "achievements").length;
 
-/** Answer the n-th `achievements` call (in the order they were made). */
 const answer = (n: number, v: AchievementsView) => act(async () => { h.asked[n].resolve(v); await Promise.resolve(); });
 const fail = (n: number) => act(async () => { h.asked[n].reject("server down"); await Promise.resolve(); });
-/** The backend announcing that RomM has re-pulled progress. */
 const refreshed = () => act(async () => { h.emit("romm://achievements"); });
 
 async function mount(g = game(1)) {
@@ -102,7 +93,6 @@ describe("an open panel after the backend re-pulled RetroAchievements progress",
     await answer(0, view(1));
 
     await refreshed();
-    // Not back to "Loading…": the old answer stays until the new one lands.
     expect(rows()).toBe(3);
     expect(text()).not.toContain("Loading");
     expect(earned()).toBe(1);

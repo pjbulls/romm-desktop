@@ -1,14 +1,5 @@
-//! Cover art, and the other images the app fetches from a server's `/assets` (RetroAchievements badges):
-//! what counts as an image, and where one is kept on disk.
-
 use std::path::{Path, PathBuf};
 
-/// The MIME type of `bytes` if they are an image the app shows (PNG, JPEG, GIF, WebP or AVIF), judged by
-/// their first bytes, and `None` if they are anything else.
-///
-/// A server that fails in its own way does not always say so with an error status. A proxy's sign-in or error
-/// page, and the page a web app answers with for a path it does not know, both come with a 200. Taken for an
-/// image, such a reply was kept on disk as one, for good (see `cache_file`), and shown as a broken picture.
 pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some("image/png"),
@@ -20,15 +11,7 @@ pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Where the image at `path` (as the server named it, query included, so that a changed cover is a new entry
-/// and not the old one) is kept in `dir`, for the game `rom_id` on `server` (as `RommClient::base_url` gives it).
-///
-/// The server is part of the name because a game's id and an asset's path mean something else on another one:
-/// after connecting to a different server, game 12's cover must not be the one the last server had for its
-/// game 12. The type is not: it is read from the bytes when they are used (`image_mime`), not taken from a
-/// name the server chose.
 pub fn cache_file(dir: &Path, server: &str, rom_id: i64, path: &str) -> PathBuf {
-    // FNV-1a. The zero byte keeps `("a", "bc")` apart from `("ab", "c")`.
     let mut hash = 0xcbf29ce484222325u64;
     for b in server.bytes().chain(std::iter::once(0)).chain(path.bytes()) {
         hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
@@ -36,13 +19,8 @@ pub fn cache_file(dir: &Path, server: &str, rom_id: i64, path: &str) -> PathBuf 
     dir.join(format!("{rom_id}-{hash:016x}.{CACHE_EXT}"))
 }
 
-/// What an entry of `cache_file` ends in.
 const CACHE_EXT: &str = "img";
 
-/// Removes what earlier versions kept in `dir`: files named for the game and the path alone, with the type the
-/// path ended in, which belong to no server and were kept without a look at what they held. Nothing reads them
-/// any more (`cache_file` names entries otherwise), so they would only take up the room. Best effort, and a
-/// folder that is not there is not an error.
 pub fn remove_unkeyed_entries(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {

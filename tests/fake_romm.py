@@ -22,7 +22,6 @@ import hashlib, io, json, os, re, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-# What a token paired for this app has: the same list as REQUIRED_SCOPES in romm-core (a test there keeps them equal).
 SCOPES = ["me.read", "platforms.read", "roms.read", "firmware.read", "assets.read", "assets.write", "devices.read", "devices.write", "roms.user.write"]
 PAIRING_CODE = "12345678"
 
@@ -68,23 +67,14 @@ def _query(url):
 class FakeRomm(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    #: What the server accepts as `Authorization: Bearer <token>`, and hands out for the pairing code. Required.
     token = None
-    #: `{firmware id: (file name, bytes)}` served from `/api/firmware/<id>/content/<name>`.
     firmware = {}
-    #: Refuse (422) a save upload whose `content_hash` is not the hash of the bytes sent. Off by default: the
-    #: app's own hash is only checked where a harness asks for it.
     check_content_hash = False
-    #: Open log file; `serve` sets it.
     log = None
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
-        # Each server has its own world: saves and states by id, the hash each device last saw of each save,
-        # and the next id to hand out (one counter for both, as before).
         cls.states, cls.saves, cls.seen, cls.next_id = {}, {}, {}, [100]
-
-    # ---- plumbing ---------------------------------------------------------------------------------------
 
     def log_message(self, *args):
         pass
@@ -115,8 +105,6 @@ class FakeRomm(BaseHTTPRequestHandler):
         v = self.states[i]
         return dict(id=i, rom_id=v["rom_id"], file_name=v["name"], file_size_bytes=len(v["data"]), emulator=v["emulator"], updated_at=v["updated"])
 
-    # ---- what a harness adds ----------------------------------------------------------------------------
-
     def get_extra(self, path, query):
         """A harness's own GET routes (library, covers, ...). Send the response and return True, or return falsy."""
         return False
@@ -124,8 +112,6 @@ class FakeRomm(BaseHTTPRequestHandler):
     def post_extra(self, path, query, body):
         """A harness's own POST routes. Send the response and return True, or return falsy."""
         return False
-
-    # ---- GET --------------------------------------------------------------------------------------------
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -152,8 +138,6 @@ class FakeRomm(BaseHTTPRequestHandler):
             return self.send(200, raw=sv["data"])
         self.send(404, {"detail": "nope"})
 
-    # ---- PUT --------------------------------------------------------------------------------------------
-
     def do_PUT(self):
         p, data = urlparse(self.path).path, self.body()
         if not self.authed():
@@ -167,8 +151,6 @@ class FakeRomm(BaseHTTPRequestHandler):
             self.note(f"  STATE-UPLOAD {v['name']} emu={v['emulator']} (update via PUT) {blob!r}")
             return self.send(200, self._state_view(i))
         self.send(404, {"detail": "nope"})
-
-    # ---- POST -------------------------------------------------------------------------------------------
 
     def do_POST(self):
         u = urlparse(self.path)

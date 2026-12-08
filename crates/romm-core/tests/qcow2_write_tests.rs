@@ -1,9 +1,3 @@
-//! The qcow2 writer, judged by QEMU. Random writes of every awkward kind (in place, into space that
-//! was never allocated, across cluster boundaries, into compressed clusters, into clusters and L2
-//! tables a snapshot shares) are applied to a qcow2 image and, identically, to a plain raw "model"
-//! of the disk. Afterwards `qemu-img check` must find the image consistent and `qemu-img compare`
-//! must read it as the same disk as the model. Rollback and crash recovery are checked the same way.
-
 mod common;
 
 use std::cell::Cell;
@@ -38,8 +32,6 @@ impl Rng {
     }
 }
 
-/// One random write: a mix of where (the start of E: where fixtures have data, anywhere, straddling
-/// a cluster boundary) and how much (a few bytes to a couple of clusters).
 fn random_write(rng: &mut Rng, size: u64, cluster: u64) -> (u64, Vec<u8>) {
     let len = match rng.below(4) {
         0 => 1 + rng.below(64),
@@ -93,7 +85,6 @@ fn random_writes_leave_a_disk_qemu_reads_exactly_like_the_model() {
                 let (off, data) = random_write(&mut rng, size, cs);
                 disk.write_at(off, &data).unwrap_or_else(|e| panic!("{flavour}/{seed}: write {off:#x}+{}: {e}", data.len()));
                 apply_to_model(&model, off, &data);
-                // What was just written reads back, through the crate's own reader, before commit.
                 let mut back = vec![0u8; data.len()];
                 disk.read_at(off, &mut back).unwrap();
                 assert_eq!(back, data, "{flavour}/{seed}: read-back at {off:#x}");
@@ -129,7 +120,6 @@ fn rollback_restores_the_image_byte_for_byte() {
 
         assert_eq!(file_bytes(&img), before, "{flavour}: rollback is exact");
         assert!(!journal_path(&img).exists());
-        // And the in-memory view was undone with it: a read agrees with the file, not the cache.
         let mut fresh = open_rw(&img);
         let mut a = vec![0u8; 4096];
         let mut b = vec![0u8; 4096];
@@ -157,7 +147,6 @@ fn a_crash_midway_is_undone_the_next_time_the_image_is_opened() {
             let (off, data) = random_write(&mut rng, size, cs);
             disk.write_at(off, &data).unwrap();
         }
-        // The process dies here: no commit, no rollback, nothing runs (a dropped Qcow2 does neither).
         drop(disk);
         assert!(journal_path(&img).exists());
         assert_ne!(file_bytes(&img), before);
@@ -173,7 +162,6 @@ fn a_crash_midway_is_undone_the_next_time_the_image_is_opened() {
 fn a_failure_at_any_point_rolls_the_image_back_exactly() {
     for flavour in ["hdd-v3.qcow2", "hdd-compressed.qcow2", "hdd-snapshot.qcow2", "hdd-4k.qcow2"] {
         let original = file_bytes(&fixture(flavour));
-        // Stop after 1, 2, 3, ... file writes until the whole transaction fits.
         let mut stopped_early = 0;
         for budget in 1..400i64 {
             let t = tempfile::tempdir().unwrap();
@@ -214,7 +202,6 @@ fn a_failure_at_any_point_rolls_the_image_back_exactly() {
 #[test]
 fn an_image_that_is_in_use_or_not_ours_is_refused() {
     let t = tempfile::tempdir().unwrap();
-    // QEMU's dirty flag (bit 0 of the incompatible features): xemu has it open, or it crashed.
     let img = t.path().join("dirty.qcow2");
     let mut bytes = file_bytes(&fixture("hdd-v3.qcow2"));
     bytes[79] |= 1;
@@ -223,7 +210,6 @@ fn an_image_that_is_in_use_or_not_ours_is_refused() {
     let e = disk.begin(None).unwrap_err().to_string();
     assert!(e.contains("in use"), "{e}");
 
-    // A journal that belongs to a different image is never applied to this one.
     let other = t.path().join("other.qcow2");
     std::fs::copy(fixture("hdd-4k.qcow2"), &other).unwrap();
     let mut d = open_rw(&other);

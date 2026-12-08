@@ -1,16 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
-/**
- * The page reporting on itself to a log file the backend keeps (see romm_core::diagnostics). When
- * the window goes dark there is nothing on screen and no console to look at; this leaves the numbers
- * from just before, and shows whether the page was still alive after.
- *
- * Counts and timings only: no game names, no addresses.
- */
-
 type MemoryInfo = { usedJSHeapSize: number };
 
-/** One periodic report, as `key=value` pairs. `lagMs`: how late the timer that drives the reports fired. */
 export function report(lagMs: number): { line: string; visible: boolean } {
   const visible = document.visibilityState === "visible";
   const mem = (performance as unknown as { memory?: MemoryInfo }).memory;
@@ -38,7 +29,6 @@ function send(line: string, reportBeat: boolean, visible = document.visibilitySt
   invoke("diag_page", { line, report: reportBeat, visible }).catch(() => {});
 }
 
-/** Starts reporting; returns a function that stops it. */
 export function startDiagnostics({ intervalMs = 2000 }: { intervalMs?: number } = {}): () => void {
   send(`start ua=${navigator.userAgent.slice(0, 160)} size=${window.innerWidth}x${window.innerHeight}@${window.devicePixelRatio}`, false);
 
@@ -59,7 +49,6 @@ export function startDiagnostics({ intervalMs = 2000 }: { intervalMs?: number } 
   document.addEventListener("visibilitychange", onVisibility);
   document.addEventListener("securitypolicyviolation", onCsp);
 
-  // A task that kept the page busy for half a second or more (not every engine reports these).
   let longTasks: PerformanceObserver | null = null;
   try {
     longTasks = new PerformanceObserver((list) => {

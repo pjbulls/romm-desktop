@@ -34,8 +34,6 @@ def utf16(s: str) -> bytes:
     return b"\xff\xfe" + s.encode("utf-16-le")
 
 
-# ---- raw FATX helpers: libfatx cannot grow a directory past one cluster (it fails at entry 257), but real
-# ---- disks have such directories, so the generator extends one by hand. libfatx's *reader* then verifies it.
 import struct
 
 def _geom(img, offset, size):
@@ -113,8 +111,6 @@ def populate(fs: Fatx):
     put(t1 + "/a1b2c3d4e5f6/career.sav", blob("career", 100_000))   # spans 7 clusters
     put(t1 + "/a1b2c3d4e5f6/empty.bin", b"")
     put(t1 + "/a1b2c3d4e5f6/exact_cluster.bin", blob("exact", 16384))
-    # libfatx refuses 42-character names (the on-disk field holds 42), so the reference-built fixture stops at 41;
-    # the Rust tests cover the full 42 with a synthetic volume.
     put(t1 + "/a1b2c3d4e5f6/" + "abcdefghijklmnopqrstuvwxyz0123456789ABCD.x"[:41], blob("long", 77))
     mk(t1 + "/deep"); mk(t1 + "/deep/er"); mk(t1 + "/deep/er/est")
     put(t1 + "/deep/er/est/leaf.txt", b"leaf")
@@ -237,8 +233,6 @@ def build_all(tmp):
     }
     for name, opts in variants.items():
         qemu(raw, os.path.join(HERE, name), *opts)
-    # An internal snapshot, as xemu's Machine > Snapshots makes: afterwards every cluster and L2
-    # table is shared between the snapshot and the running disk, so none may be written in place.
     snap = os.path.join(HERE, "hdd-snapshot.qcow2")
     shutil.copy(os.path.join(HERE, "hdd-v3.qcow2"), snap)
     subprocess.run(["qemu-img", "snapshot", "-c", "before-save", snap], check=True)

@@ -1,18 +1,3 @@
-//! Which of an emulator's files are a game's save, and how they travel to RomM.
-//!
-//! This is Argosy's routing, so a save uploaded from here is one Argosy can restore and the other
-//! way round (`SigilSaveHandler`'s layout tables in the Argosy sources):
-//!
-//! * Standalone emulators each have a named Sigil layout (`ppsspp_standalone`, `dolphin_standalone`,
-//!   `duckstation`, `pcsx2_standalone`, `azahar`) and the save is a *unit* cut out of the
-//!   emulator's files by game id.
-//! * RetroArch cores that Sigil has a layout for (Game Boy, N64, Dreamcast, Mega-CD) travel as
-//!   units too. Every other core keeps one file per game, `<stem>.srm` (or `.sav`), which travels
-//!   as it is.
-//! * The `emulator` label RomM records is the libretro core's name for RetroArch, and the
-//!   emulator's own id otherwise (`dolphin` for both GameCube and Wii). Argosy compares it with
-//!   the emulator it is about to launch to decide whether a save needs converting.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -26,46 +11,25 @@ use crate::xenia;
 
 #[derive(Debug, Clone)]
 pub enum Kind {
-    /// Sigil decides what the save is, from the emulator's files.
     Unit(Route),
-    /// One file, as the core wrote it.
     Raw { path: PathBuf, exists: bool },
-    /// The `E:\UDATA\<title id>` folder inside an xemu hard-disk image, read out as a zip.
-    /// Read-only: nothing is ever written back to the image.
     Xbox {
         image: PathBuf,
-        /// Eight hex digits, from the ROM's XBE; empty when the ROM could not be read.
         save_id: String,
     },
-    /// A folder the emulator keeps per game, zipped the way Argosy zips it (Xenia: `xenia.rs`).
-    /// `title_id` is empty when the ROM could not be identified, which `sync::gather` reports.
     Folder { content: PathBuf, title_id: String },
 }
 
 #[derive(Debug, Clone)]
 pub struct Plan {
-    /// RomM's `emulator` for saves uploaded from this setup.
     pub label: String,
     pub kind: Kind,
-    /// File name of what the emulator loads; Sigil names RetroArch-style saves after its stem.
     pub content_name: String,
 }
 
-/// Libretro cores Argosy routes through Sigil when they run under RetroArch, by Sigil platform.
-/// Cores not listed here (snes9x, genesis_plus_gx on Mega Drive, pcsx_rearmed, ...) travel raw.
-///
-/// It follows Argosy's `LIBRETRO_LAYOUTS` (SigilSaveHandler.kt), with gaps that are on purpose, and
-/// `tests/route_table_tests.rs` holds Argosy's table beside this one and fails on any difference that
-/// isn't named there: `armgba` is an Android core; `dolphin` (Wii), `ppsspp` (PSP) and `citra` (3DS) are
-/// not routed here yet, `citra` because Argosy keeps its saves in `<save folder>/Citra` and this app
-/// uses RetroArch's save folders as they are. A bump of Sigil, and of Argosy's table with it, is where
-/// this one is brought up to date: see `crates/sigil-sys/VENDOR.md`.
 const RETROARCH_UNIT_CORES: &[(&str, &[&str])] = &[
     ("gb", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual"]),
     ("gbc", &["gambatte", "mgba", "vbam", "sameboy", "tgbdual"]),
-    // Argosy routes these since v3.1.2. Sigil keeps the save chip's bytes whatever form the core wrote
-    // (gpSP's 128 KiB padding, VBA Next's 136 KiB file, mGBA's clock inside its buffer), so a GBA save
-    // pushed from any of them restores in the form of whichever core reads it.
     ("gba", &["mgba", "vbam", "gpsp", "vba_next"]),
     ("n64", &["mupen64plus_next", "parallel_n64"]),
     ("dreamcast", &["flycast"]),
@@ -73,7 +37,6 @@ const RETROARCH_UNIT_CORES: &[(&str, &[&str])] = &[
     ("saturn", &["mednafen_saturn", "kronos", "yabause", "yabasanshiro"]),
 ];
 
-/// The table itself, for the tests that hold it against Argosy's.
 pub fn unit_core_table() -> &'static [(&'static str, &'static [&'static str])] {
     RETROARCH_UNIT_CORES
 }
@@ -82,8 +45,6 @@ pub fn is_unit_core(sigil_platform: &str, core: &str) -> bool {
     RETROARCH_UNIT_CORES.iter().any(|(p, cores)| *p == sigil_platform && cores.contains(&core))
 }
 
-/// The plan for `rom` under `env`, or `None` when this emulator has no save rule or no way to run
-/// the platform.
 pub fn plan(env: &EmuEnv, rom: &LocalRom, id: &Identity) -> Option<Plan> {
     env.profile.saves.as_ref()?;
     let content_name = rom
@@ -105,13 +66,6 @@ pub fn plan(env: &EmuEnv, rom: &LocalRom, id: &Identity) -> Option<Plan> {
     Some(Plan { label: env.profile.id.clone(), kind: Kind::Unit(route), content_name })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Emulators with a virtual hard disk (xemu)
-// ---------------------------------------------------------------------------------------------
-
-/// The save of an original Xbox game is its `UDATA` folder on the emulator's disk image. Which
-/// folder is the game's comes from the title id in its XBE, which Sigil reads (`save_id`, the
-/// 8-digit hex the console names the folder after).
 fn xbox_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String) -> Option<Plan> {
     if unit::platform_slug(&rom.platform_slug) != "xbox" {
         return None;
@@ -120,13 +74,6 @@ fn xbox_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String) 
     Some(Plan { label: env.profile.id.clone(), kind, content_name })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Emulators that keep a folder per game (Xenia)
-// ---------------------------------------------------------------------------------------------
-
-/// The saves of an Xbox 360 game are its `00000001` folder under Xenia's content root. Which folder
-/// is the game's comes from the title id in its `default.xex`, which Sigil reads; it is empty when
-/// the ROM could not be read, and `sync::gather` then says why.
 fn xenia_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String) -> Option<Plan> {
     if unit::platform_slug(&rom.platform_slug) != "xbox360" {
         return None;
@@ -134,10 +81,6 @@ fn xenia_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String)
     let kind = Kind::Folder { content: xenia::content_root(&env.data_root), title_id: xenia::title_id_of(id).unwrap_or_default() };
     Some(Plan { label: env.profile.id.clone(), kind, content_name })
 }
-
-// ---------------------------------------------------------------------------------------------
-// Standalone emulators
-// ---------------------------------------------------------------------------------------------
 
 fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
     let platform = unit::platform_slug(&rom.platform_slug);
@@ -153,7 +96,6 @@ fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
     Some(Route { layout: layout.into(), platform, root, options })
 }
 
-/// `key = value` lines of one `[section]` of an INI file; empty when the file or section is absent.
 pub fn ini_section(text: &str, section: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut inside = false;
@@ -173,8 +115,6 @@ pub fn ini_section(text: &str, section: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// The values of `keys` in `section`, keeping only ones the layout understands. `allowed` of `None`
-/// accepts any non-empty value (a card's file name).
 fn settings(text: &str, section: &str, keys: &[(&str, Option<&[&str]>)]) -> Vec<(String, String)> {
     let map = ini_section(text, section);
     keys.iter()
@@ -192,26 +132,19 @@ fn read(p: &Path) -> Option<String> {
 
 const CARD_TYPES: &[&str] = &["PerGameTitle", "PerGame", "PerGameFileTitle", "Shared"];
 
-/// DuckStation keeps its settings in the data folder.
 fn duckstation_options(root: &Path) -> Vec<(String, String)> {
     let Some(text) = read(&root.join("settings.ini")) else { return vec![] };
     settings(&text, "MemoryCards", &[("Card1Type", Some(CARD_TYPES)), ("Card2Type", Some(CARD_TYPES))])
 }
 
-/// PCSX2 names the cards in `inis/PCSX2.ini`; without these the layout assumes `Mcd001.ps2`.
 fn pcsx2_options(root: &Path) -> Vec<(String, String)> {
     let Some(text) = read(&root.join("inis/PCSX2.ini")) else { return vec![] };
     settings(&text, "MemoryCards", &[("Slot1_Filename", None), ("Slot2_Filename", None)])
 }
 
-/// Where Dolphin keeps the config file `file` (`Dolphin.ini`, `RetroAchievements.ini`): in `Config/`
-/// of its user folder, or, on a Linux install that splits config from data, in the config folder beside
-/// the data one (Flatpak) or in the user's XDG config folder (`xdg_config`, which the caller gives: it is
-/// not read from the environment here). Most likely first.
 pub fn dolphin_config_candidates(root: &Path, file: &str, xdg_config: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = vec![root.join("Config").join(file)];
     if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
-        // .../data/dolphin-emu  ->  .../config/dolphin-emu   (Flatpak)
         if parent.file_name().is_some_and(|n| n == "data") {
             if let Some(app) = parent.parent() {
                 candidates.push(app.join("config").join(name).join(file));
@@ -234,10 +167,6 @@ fn dolphin_options(root: &Path, xdg_config: Option<&Path>) -> Vec<(String, Strin
     )
 }
 
-// ---------------------------------------------------------------------------------------------
-// RetroArch
-// ---------------------------------------------------------------------------------------------
-
 fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String) -> Option<Plan> {
     let layout = env.retroarch.as_ref()?;
     let core = env.core.clone().or_else(|| retroarch::default_core(&rom.platform_slug).map(str::to_string))?;
@@ -247,8 +176,6 @@ fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: Str
     if is_unit_core(&platform, &core) {
         let options = retroarch::core_options(layout, &core);
         let mk = |root: &Path| Route { layout: core.clone(), platform: platform.clone(), root: root.to_path_buf(), options: options.clone() };
-        // The first folder that actually holds this game's saves; failing that, where RetroArch
-        // would put them (the first one that exists, else the first it could use).
         let existing: Vec<&PathBuf> = dirs.iter().filter(|d| d.is_dir()).collect();
         let root = if existing.len() > 1 {
             existing
@@ -314,7 +241,6 @@ mod tests {
             let r = unit_route(&p);
             assert_eq!((r.layout.as_str(), r.platform.as_str()), (layout, sigil_platform), "{emu}/{platform}");
             assert_eq!(r.root, t.path());
-            // Argosy uploads under the emulator's own id (Dolphin is `dolphin` for Wii too).
             assert_eq!(p.label, emu);
         }
     }
@@ -323,7 +249,6 @@ mod tests {
     fn an_emulator_is_not_routed_for_a_platform_it_does_not_play() {
         let t = tempfile::tempdir().unwrap();
         assert!(plan(&env("ppsspp", t.path()), &rom("g", "ps2"), &Identity::default()).is_none());
-        // xemu only has saves for the original Xbox.
         assert!(plan(&env("xemu", t.path()), &rom("g", "ps2"), &Identity::default()).is_none());
     }
 
@@ -332,7 +257,6 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let id = Identity { save_id: "4d530004".into(), ..Default::default() };
 
-        // No xemu.toml: the image xemu's own setup names, beside it.
         let p = plan(&env("xemu", t.path()), &rom("g", "xbox"), &id).unwrap();
         assert_eq!(p.label, "xemu");
         match &p.kind {
@@ -343,12 +267,10 @@ mod tests {
             other => panic!("expected an Xbox save, got {other:?}"),
         }
 
-        // A configured path wins, and a relative one is relative to xemu's folder.
         std::fs::write(t.path().join("xemu.toml"), "[sys.files]\nhdd_path = 'disks/mine.qcow2'\n").unwrap();
         let p = plan(&env("xemu", t.path()), &rom("g", "xbox"), &id).unwrap();
         assert!(matches!(&p.kind, Kind::Xbox { image, .. } if image == &t.path().join("disks/mine.qcow2")), "{p:?}");
 
-        // A ROM Sigil could not read still gets a plan; reading the save then says why it can't.
         let p = plan(&env("xemu", t.path()), &rom("g", "xbox"), &Identity::default()).unwrap();
         assert!(matches!(&p.kind, Kind::Xbox { save_id, .. } if save_id.is_empty()));
     }
@@ -375,7 +297,6 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         std::fs::write(t.path().join("settings.ini"), "[MemoryCards]\nCard1Type = Shared\nCard2Type = None\n").unwrap();
         let p = plan(&env("duckstation", t.path()), &rom("g", "psx"), &Identity::default()).unwrap();
-        // `None` is not a card type the layout keys on, so only slot 1 is passed.
         assert_eq!(unit_route(&p).options, [("Card1Type".to_string(), "Shared".to_string())]);
     }
 
@@ -394,18 +315,15 @@ mod tests {
     #[test]
     fn dolphin_settings_are_found_in_the_data_folder_or_a_flatpak_config_folder() {
         let t = tempfile::tempdir().unwrap();
-        // In the user folder.
         let a = t.path().join("a");
         std::fs::create_dir_all(a.join("Config")).unwrap();
         std::fs::write(a.join("Config/Dolphin.ini"), "[Core]\nSlotA = 1\nMemoryCardSize = 2\nSlotB = 255\n").unwrap();
         assert_eq!(dolphin_options(&a, None), [("SlotA".to_string(), "1".to_string()), ("MemoryCardSize".to_string(), "2".to_string())]);
-        // Flatpak: data and config are siblings.
         let data = t.path().join("app/data/dolphin-emu");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::create_dir_all(t.path().join("app/config/dolphin-emu")).unwrap();
         std::fs::write(t.path().join("app/config/dolphin-emu/Dolphin.ini"), "[Core]\nSlotA = 8\n").unwrap();
         assert_eq!(dolphin_options(&data, None), [("SlotA".to_string(), "8".to_string())]);
-        // A card type Dolphin doesn't offer (memory card disabled) is not passed.
         std::fs::write(a.join("Config/Dolphin.ini"), "[Core]\nSlotA = 255\n").unwrap();
         assert!(dolphin_options(&a, None).is_empty());
     }
@@ -413,7 +331,6 @@ mod tests {
     #[test]
     fn dolphin_config_is_looked_for_in_the_user_folder_then_beside_a_flatpak_data_folder_then_in_the_xdg_folder() {
         let p = |s: &str| std::path::PathBuf::from(s);
-        // A Flatpak install: data and config are siblings under the app's folder, and XDG is given too.
         let flatpak = p("/h/.var/app/org.DolphinEmu.dolphin-emu/data/dolphin-emu");
         assert_eq!(
             dolphin_config_candidates(&flatpak, "Dolphin.ini", Some(Path::new("/h/.config"))),
@@ -423,12 +340,10 @@ mod tests {
                 p("/h/.config/dolphin-emu/Dolphin.ini"),
             ]
         );
-        // Any other data folder has no sibling config folder to look in; XDG is still last.
         assert_eq!(
             dolphin_config_candidates(Path::new("/h/.local/share/dolphin-emu"), "RetroAchievements.ini", Some(Path::new("/x"))),
             [p("/h/.local/share/dolphin-emu/Config/RetroAchievements.ini"), p("/x/dolphin-emu/RetroAchievements.ini")]
         );
-        // No XDG folder given: none is looked in, whatever the machine running this has set.
         assert_eq!(dolphin_config_candidates(Path::new("/h/.dolphin-emu"), "Dolphin.ini", None), [p("/h/.dolphin-emu/Config/Dolphin.ini")]);
     }
 
@@ -444,7 +359,6 @@ mod tests {
 
         assert_eq!(dolphin_options(&data, Some(&xdg)), slot_a("8"));
         assert!(dolphin_options(&data, None).is_empty(), "an XDG folder that isn't given isn't looked in");
-        // What the user folder holds wins over what XDG holds.
         std::fs::create_dir_all(data.join("Config")).unwrap();
         std::fs::write(data.join("Config/Dolphin.ini"), "[Core]\nSlotA = 1\n").unwrap();
         assert_eq!(dolphin_options(&data, Some(&xdg)), slot_a("1"));

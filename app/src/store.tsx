@@ -23,11 +23,8 @@ interface Ctx {
   jobs: Record<number, Job>;
   syncingAll: boolean;
   toasts: Toast[];
-  /** Overrides the server-provided `installed` flag after an install/uninstall in this session. */
   installed: Record<number, boolean>;
-  /** Bumped when a game's saves/states may have changed, so open panels refetch. */
   revision: Record<number, number>;
-  /** Bumped when RomM has re-pulled RetroAchievements progress (for every game), so an open Achievements panel reloads. */
   achRevision: number;
   remember: (games: Game[]) => void;
   setInstalled: (id: number, v: boolean) => void;
@@ -64,7 +61,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [dismiss],
   );
   const bump = useCallback((id: number) => setRevision((r) => ({ ...r, [id]: (r[id] ?? 0) + 1 })), []);
-  // Every copy of a game is its own ROM and reports on its own id; a toast about one of several should say which.
   const remember = useCallback(
     (games: Game[]) =>
       games.forEach((g) => {

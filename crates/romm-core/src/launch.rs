@@ -1,5 +1,3 @@
-//! Building the emulator command line.
-
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -10,16 +8,6 @@ use crate::error::{Error, Result};
 use crate::profiles::Profile;
 use crate::unit;
 
-/// What to hand the emulator for an installed game. Normally the stored launch file, as it is. A
-/// multi-disc game is installed with its `.m3u` playlist as that file, and a CD image may be installed
-/// as its `.cue` sheet. An emulator that can't open one of those (`launch.no_playlists`,
-/// `launch.no_cue_sheets`) would read it as a disc image and refuse; it gets what it names instead:
-/// the first disc of a playlist, and the data track of a sheet (so a playlist of sheets resolves all
-/// the way to a track). Done here, when launching, rather than once at install, so a game that is
-/// already installed is repaired too.
-///
-/// The other discs are the emulator's business: Xenia asks for them with a file picker when the game
-/// reaches them, and PCSX2 has a Change Disc action.
 pub fn playable<'a>(profile: &Profile, rom: &'a Path) -> Result<Cow<'a, Path>> {
     let mut path = Cow::Borrowed(rom);
     if profile.launch.no_playlists && unit::is_playlist(&path) {
@@ -120,7 +108,6 @@ mod tests {
         let c = build_command(&p, &native, rom, None, &[]).unwrap();
         assert_eq!(c.as_std().get_program(), "/usr/bin/azahar");
         assert_eq!(args_of(&c), ["/g/Super Mario 3D Land.cci"]);
-        // Azahar only takes the game from the last argument when other flags are present.
         let c = build_command(&p, &native, rom, None, &["-f".into()]).unwrap();
         assert_eq!(args_of(&c), ["-f", "/g/Super Mario 3D Land.cci"]);
 
@@ -151,7 +138,6 @@ mod tests {
         assert_eq!(args_of(&c), ["-batch", "--", "/g/-weird name.cue"]);
     }
 
-    /// Extra flags come first and `--` guards the game, so a ROM named like a flag is still a game.
     #[test]
     fn xenia_takes_the_game_as_the_positional_target_after_double_dash() {
         let p = profiles::get("xenia").unwrap();
@@ -175,7 +161,6 @@ mod tests {
         (profiles::get("xenia").unwrap(), Installed { profile_id: "xenia".into(), kind: InstallKind::Native("/x/xenia_canary".into()) })
     }
 
-    /// The reported failure: a multi-disc game's playlist reached Xenia, which read it as a disc image.
     #[test]
     fn xenia_is_given_the_first_disc_not_the_playlist() {
         let t = game(&[("MyGame (Disk 1).iso", "1"), ("MyGame (Disk 2).iso", "2"), ("MyGame.m3u", "MyGame (Disk 1).iso\nMyGame (Disk 2).iso\n")]);
@@ -200,7 +185,6 @@ mod tests {
         assert!(e.contains("can't open playlists") && e.contains("MyGame.m3u") && e.contains("first disc"), "{e}");
     }
 
-    /// Only emulators that say they can't read playlists are changed; the rest still get the playlist.
     #[test]
     fn emulators_that_read_playlists_still_get_the_playlist() {
         let t = game(&[("Game (Disc 1).chd", "1"), ("Game.m3u", "Game (Disc 1).chd\n")]);
@@ -214,8 +198,6 @@ mod tests {
         assert!(args_of(&c).contains(&m3u.to_string_lossy().into_owned()));
     }
 
-    /// PCSX2 reads any unrecognised file as a disc image, so a playlist fails with "Unable to identify
-    /// the ISO image type". It gets the first disc, in the playlist's order, with its usual flags.
     #[test]
     fn pcsx2_is_given_the_first_disc_not_the_playlist() {
         let t = game(&[("Game (Disc 1).chd", "1"), ("Game (Disc 2).chd", "2"), ("Game.m3u", "Game (Disc 1).chd\nGame (Disc 2).chd\n")]);
@@ -224,7 +206,6 @@ mod tests {
         let c = build_command(&p, &i, &t.path().join("Game.m3u"), None, &["-fullscreen".into()]).unwrap();
         let disc = t.path().join("Game (Disc 1).chd");
         assert_eq!(args_of(&c), ["-fullscreen", "-batch", "--", disc.to_str().unwrap()]);
-        // A single-disc game is untouched.
         let c = build_command(&p, &i, Path::new("/g/Daxter.iso"), None, &[]).unwrap();
         assert_eq!(args_of(&c), ["-batch", "--", "/g/Daxter.iso"]);
     }
@@ -235,7 +216,6 @@ mod tests {
 
     const CUE: &str = "FILE \"Game.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
 
-    /// PCSX2 has no cue support (its reader says so), but it does open the raw `.bin` the sheet names.
     #[test]
     fn pcsx2_is_given_the_data_track_not_the_cue_sheet() {
         let t = game(&[("Game.bin", "x"), ("Game.cue", CUE)]);
@@ -244,7 +224,6 @@ mod tests {
         assert_eq!(args_of(&c), ["-fullscreen", "-batch", "--", t.path().join("Game.bin").to_str().unwrap()]);
     }
 
-    /// A multi-disc game whose discs are bin/cue: the playlist lists sheets, and the sheet names the track.
     #[test]
     fn a_playlist_of_cue_sheets_resolves_all_the_way_to_a_track() {
         let cue2 = CUE.replace("Game.bin", "Game 2.bin");
@@ -262,7 +241,6 @@ mod tests {
         assert!(e.contains("can't open cue sheets") && e.contains("Game.cue") && e.contains("FILE"), "{e}");
     }
 
-    /// Only an emulator that says it can't read a sheet is changed.
     #[test]
     fn emulators_that_read_cue_sheets_still_get_the_sheet() {
         let t = game(&[("Game.bin", "x"), ("Game.cue", CUE)]);

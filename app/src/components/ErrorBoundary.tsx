@@ -2,11 +2,6 @@ import { Component, type ReactNode } from "react";
 
 interface Props {
   children: ReactNode;
-  /**
-   * "view" (default): one screen. The parent keys it per view, so switching views resets it.
-   * "app": around everything, the last line of defence. An exception in the sidebar, the toasts or
-   * a provider is outside every view, and without this it left an empty dark window with no message.
-   */
   scope?: "view" | "app";
 }
 
@@ -15,10 +10,6 @@ interface S {
   stack: string | null;
 }
 
-/**
- * Without this, one exception while rendering unmounts the whole React tree and the window goes
- * blank with no clue why. Show the error instead.
- */
 export class ErrorBoundary extends Component<Props, S> {
   state: S = { error: null, stack: null };
 

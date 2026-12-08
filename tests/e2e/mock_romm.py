@@ -98,7 +98,6 @@ class E2E(FakeRomm):
             return self.send(200, next(r for r in ROMS if r["id"] == int(m.group(1))))
         m = re.match(r"/api/roms/(\d+)/content/", p)
         if m:
-            # Slowly, in twenty pieces, so the progress UI has something to show.
             total = 2_000_000
             self.send_response(200)
             self.send_header("Content-Length", str(total))

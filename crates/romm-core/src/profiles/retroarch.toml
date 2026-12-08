@@ -1,6 +1,5 @@
 id = "retroarch"
 name = "RetroArch"
-# RetroArch is mapped per platform via the core table in retroarch.rs (CORES).
 platforms = []
 
 [detect]
@@ -16,8 +15,6 @@ flatpak_id = "org.libretro.RetroArch"
 [launch]
 args = ["-L", "{core}", "{rom}"]
 
-# The first candidate that exists wins. On Windows RetroArch is normally portable
-# (retroarch.cfg next to the exe).
 [data]
 linux = ["{xdg_config}/retroarch"]
 flatpak = ["{home}/.var/app/org.libretro.RetroArch/config/retroarch"]
@@ -26,9 +23,6 @@ windows = [
   "{appdata}/RetroArch",
 ]
 
-# One <rom stem>.srm (or .sav) per game, found by name inside RetroArch's saves directory. Cores
-# with their own layout in Argosy (Game Boy, N64, Dreamcast, Mega-CD) travel as units instead
-# (route.rs).
 [saves]
 mode = "stem"
 extensions = ["srm", "sav"]
@@ -39,14 +33,6 @@ mode = "stem"
 [bios]
 dir = "system"
 
-# --- Settings the app can control (see emu_settings.rs) ---------------------------------------
-# RetroArch's own settings aren't touched. What is controlled is a libretro *core's* options, and each
-# core names its own, so each setting belongs to one core. They are written to the core's per-core
-# options file, `<config dir>/<core name>/<core name>.opt` (RetroArch's runloop.c). A per-game or
-# per-folder `.opt` file in the same folder outranks it, and the app says so when one exists.
-# The option names and values below are each core's own (its libretro_core_options.h).
-
-# Flycast (Dreamcast). The option keeps its old `reicast_` prefix.
 [[settings]]
 id = "resolution"
 core = "flycast"
@@ -61,8 +47,6 @@ choices = [
 ]
 apply = [{ type = "retroarch_option", sets = [{ key = "reicast_internal_resolution", value = "{value}" }] }]
 
-# Mupen64Plus-Next (Nintendo 64). Its default GLideN64 renderer has one size for 4:3 and one for
-# widescreen, so both are set together. ParaLLEl-RDP, the other renderer, has its own scaling option.
 [[settings]]
 id = "resolution"
 core = "mupen64plus_next"
@@ -75,7 +59,6 @@ choices = [
   { value = "6", label = "6× (3840×2880)", apply = [{ type = "retroarch_option", sets = [{ key = "mupen64plus-43screensize", value = "3840x2880" }, { key = "mupen64plus-169screensize", value = "3840x2160" }] }] },
 ]
 
-# SwanStation (PlayStation).
 [[settings]]
 id = "resolution"
 core = "swanstation"
@@ -91,10 +74,6 @@ choices = [
 ]
 apply = [{ type = "retroarch_option", sets = [{ key = "swanstation_GPU_ResolutionScale", value = "{value}" }] }]
 
-# --- Hardcore mode (see hardcore.rs) -------------------------------------------------------------
-# A save made while this is on goes to RomM carrying Argosy's hardcore marker. Names and defaults are
-# from RetroArch's configuration.c and config.def.h: flat keys in retroarch.cfg; hardcore is on by
-# default, achievements are off. Every core that runs under RetroArch shares these two switches.
 [hardcore]
 format = "cfg"
 file = "retroarch.cfg"

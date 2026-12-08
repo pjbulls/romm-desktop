@@ -1,6 +1,4 @@
 #!/bin/sh
-# Fake PPSSPP: reports the PSP save it finds at startup, then "plays" and saves (two save folders
-# of one game, as PPSSPP writes them, with a real PARAM.SFO so the folders count as saves).
 DATA="${XDG_CONFIG_HOME:-$HOME/.config}/ppsspp/PSP"
 SD="$DATA/SAVEDATA/ULUS10064DATA00"
 echo "   [fake-ppsspp on $FAKE_DEVICE] save at launch: $(cat "$SD/DATA.BIN" 2>/dev/null || echo '<none>')"

@@ -1,15 +1,3 @@
-//! Local file helpers: hashing, safe paths, state-file snapshots, and the reader
-//! for the zip "bundle" older romm-desktop versions uploaded.
-//!
-//! What a game's save *is*, and the format it travels in, is decided by `unit` (Sigil, as in
-//! Argosy). The bundle format here (a zip with a `romm-bundle.json` manifest and data-root-relative
-//! paths) is no longer written; it is only read, so saves uploaded before the switch still restore.
-//!
-//! Safety rules enforced here:
-//!   * restoring a bundle never writes outside the emulator's data root;
-//!   * any local file about to be overwritten is first copied to the backup dir;
-//!   * writes go through `fsio::write_atomic` (temp file, fsync, rename), so a crash can't leave a torn memory card.
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -24,8 +12,6 @@ use zip::ZipArchive;
 
 use crate::error::{Error, Result};
 
-/// The slot romm-desktop keeps its "current" save in. RomM pairs saves on
-/// (rom_id, slot), and we additionally scope negotiation to our emulator id.
 pub const SLOT: &str = "autosave";
 pub const MANIFEST: &str = "romm-bundle.json";
 
@@ -33,22 +19,10 @@ pub fn md5_bytes(b: &[u8]) -> String {
     hex::encode(Md5::digest(b))
 }
 
-/// A zip entry's name for an error message. `ZipFile::name` can fail (a name that is not UTF-8 is
-/// decoded as CP437, and the decode is fallible), so this falls back to a lossy reading of the raw
-/// bytes: a message can always be written. It is for people to read; never decide anything from it
-/// (use `entry_path`, or `name` and handle the error, for that).
 pub(crate) fn entry_label<R: Read + ?Sized>(entry: &zip::read::ZipFile<'_, R>) -> String {
     entry.name().map_or_else(|_| String::from_utf8_lossy(entry.name_raw()).into_owned(), |n| n.into_owned())
 }
 
-/// Where a zip entry would land, relative to the folder being unpacked into, or `None` if it must
-/// be refused: `enclosed_name` (no `..` out of the folder, no NUL, no root or drive *after* a first
-/// component), plus a refusal of a name that *starts* with a root or a drive.
-///
-/// The second part is deliberate. zip 2 refused an absolute entry name (`/etc/x`, `C:\x`); zip 9's
-/// `enclosed_name` instead drops a leading root or drive and keeps the rest, so `/a/b` comes back as
-/// `a/b`. That cannot leave the folder, but it is not the name the archive holds, and this code
-/// refuses archives like that (see `safe_rel`) rather than rewrite them.
 pub(crate) fn entry_path<R: Read + ?Sized>(entry: &zip::read::ZipFile<'_, R>) -> Option<PathBuf> {
     let raw = entry.name_raw();
     let rooted = matches!(raw.first(), Some(b'/' | b'\\'));
@@ -59,7 +33,6 @@ pub(crate) fn entry_path<R: Read + ?Sized>(entry: &zip::read::ZipFile<'_, R>) ->
     entry.enclosed_name()
 }
 
-/// MD5 of everything `r` yields, read in blocks so a large save is never held in memory twice.
 pub fn md5_reader<R: Read>(r: &mut R) -> std::io::Result<String> {
     let mut h = Md5::new();
     let mut buf = vec![0u8; 64 * 1024];
@@ -77,13 +50,8 @@ pub fn md5_file(path: &Path) -> std::io::Result<String> {
     md5_reader(&mut fs::File::open(path)?)
 }
 
-/// Most entries an archive from the server may have before it is refused outright. A save is a
-/// handful of files; this is for what is not a save, or is meant to do harm.
 pub const MAX_ARCHIVE_ENTRIES: usize = 20_000;
 
-/// Reads one archive entry in full, out of what is left of `budget` (which it reduces). `None` is
-/// "too much": the entry says it is over budget, or turns out to be. What counts is what the entry
-/// actually yields, not the size its header claims, so an archive can't understate itself.
 pub fn read_within_budget<R: Read>(entry: &mut R, declared_size: u64, budget: &mut u64) -> std::io::Result<Option<Vec<u8>>> {
     if declared_size > *budget {
         return Ok(None);
@@ -97,13 +65,10 @@ pub fn read_within_budget<R: Read>(entry: &mut R, declared_size: u64, budget: &m
     Ok(Some(data))
 }
 
-/// Exactly `len` hex digits.
 pub fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// An Xbox title id (original Xbox and Xbox 360 alike): 8 hex digits. It names a game's save
-/// folder in xemu's disk image and in Xenia's content folder.
 pub fn is_title_id(s: &str) -> bool {
     is_hex(s, 8)
 }
@@ -112,28 +77,18 @@ pub fn iso(t: SystemTime) -> String {
     DateTime::<Utc>::from(t).format(ISO_FORMAT).to_string()
 }
 
-/// How RomM writes a timestamp.
 pub const ISO_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
 
-/// `20260109T143000`: what a backup folder or a conflict archive is named after, so each is told
-/// apart from the others made on other occasions.
 pub fn stamp() -> String {
     Utc::now().format("%Y%m%dT%H%M%S").to_string()
 }
 
-/// Archived copies kept during conflict resolution carry this marker in their name and are never
-/// synced back.
 pub const CONFLICT_MARK: &str = ".conflict-";
 
-/// What a local copy that lost a conflict is called when it is kept on the server: `base`, the
-/// marker, then a time stamp (`Zelda.state1.conflict-20260109T143000`). A save gives `base`
-/// without its extension and puts the extension after the stamp.
 pub fn conflict_name(base: &str) -> String {
     format!("{base}{CONFLICT_MARK}{}", stamp())
 }
 
-/// Where what a sync is about to overwrite is copied first: `<backups>/<stamp>/<emulator>`. Each
-/// occasion gets a folder of its own, so a later backup can't overwrite an earlier one.
 pub fn backup_dir_for(backups: &Path, emulator: &str) -> PathBuf {
     backups.join(stamp()).join(emulator)
 }
@@ -147,36 +102,14 @@ fn rel_string(root: &Path, p: &Path) -> String {
         .join("/")
 }
 
-/// A relative path that stays inside its root, for a name that really has depth: a legacy bundle lists
-/// `memcards/Mcd001.ps2`. A name that is one file or folder (a ROM's, a BIOS's, a platform's) is for
-/// `safe_component`, which is what those are held to.
-///
-/// Every part of it must be a name `safe_component` accepts, so `..`, an empty part (which is what a
-/// leading `/` or a `//` makes), `.` and a part that is a drive all fail, and so does what Windows
-/// reads as something other than a file in that folder: a device (`NUL`, `con.txt`, `COM1`) and a
-/// stream (`file:stream`, which writes into a file called `file`). `/` separates the parts, and so does
-/// `\` on Windows. A path that `Path` would read as the same one with a part left out (`a//b`, `a/./b`,
-/// `a/`) is refused too rather than tidied, as `entry_path` does for an archive.
 pub fn safe_rel(s: &str) -> Option<PathBuf> {
     rel_is_safe(s, cfg!(windows)).then(|| PathBuf::from(s))
 }
 
-/// `safe_rel` for either kind of file system, so that what Windows refuses can be tested anywhere.
 fn rel_is_safe(s: &str, windows: bool) -> bool {
     !s.is_empty() && s.split(|c| c == '/' || (windows && c == '\\')).all(|part| component_is_safe(part, windows))
 }
 
-/// One folder or file name taken from the server (a platform folder, a multi-file ROM's folder):
-/// exactly one path component, so joining it onto a directory cannot leave that directory.
-///
-/// `safe_rel` is for a path with depth, and holds each part of one to these same rules. This is for
-/// a name that is one step down and no more: never the directory itself (`""`, `.`) or its parent.
-/// An absolute name is as bad as `..`, because `Path::join` with an absolute path *replaces* the base
-/// rather than extending it.
-/// Refused: empty, only dots (`.`, `..`, `...`), either kind of separator, control characters and,
-/// on Windows, what the file system reads as a drive, a stream or a device (`C:`, `a:b`, `NUL`).
-/// For a name that has to be what it is. A name that is only ours to choose is for `local_component`,
-/// which makes a name Windows would refuse into one it takes.
 pub fn safe_component(s: &str) -> Option<PathBuf> {
     component_is_safe(s, cfg!(windows)).then(|| PathBuf::from(s))
 }
@@ -199,41 +132,16 @@ fn component_is_safe(s: &str, windows: bool) -> bool {
     true
 }
 
-/// Whether Windows reads `s` as a device and not as a file: `CON`, `con.txt` and `NUL .x` all name one,
-/// whatever follows the first dot, and so do `COM1` to `COM9` and `LPT1` to `LPT9` (and the same with a
-/// superscript digit), `CONIN$` and `CONOUT$`.
 fn is_windows_device(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
         || ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(|n| n.chars().count() == 1 && n.chars().all(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³'))))
 }
 
-/// A name the server gave for one file or folder of ours, as this machine's file system can have it: what
-/// `safe_component` would refuse only because of what Windows does with it is changed to something it takes,
-/// and everything else is as it was. Nowhere else is a name changed, so off Windows this is `safe_component`.
-///
-/// This is for a name that is only ever *ours*: the file a ROM is saved as, the folder a multi-file ROM is
-/// unpacked into, a BIOS file. The server is still asked for the game by the name it has, and everything
-/// after that (the launch path, the save names an emulator derives from it) goes by the name on disk. It is not
-/// for a name that must stay what it is, such as an entry of an archive that a `.cue` sheet points at, or a
-/// platform's folder.
-///
-/// On Windows:
-/// - `: ` becomes ` - ` and any other `:` becomes `-` (`Zelda: Ocarina of Time.z64` is `Zelda - Ocarina of
-///   Time.z64`; unchanged, it would be a stream called ` Ocarina of Time.z64` on a file called `Zelda`);
-/// - `"` becomes `'`, `<` and `>` become `(` and `)`, `|` becomes `-`, and `?` and `*` are dropped;
-/// - dots and spaces at the end go, which Windows would drop itself, so that `Game.` and `Game` are not
-///   two names for one file;
-/// - a device name gets an `_` after its stem (`NUL.iso` is `NUL_.iso`).
-///
-/// Two names the server has can end up as one here (`A: B` and `A - B`), and the second install would find
-/// the first one's file. Refused as before, because no change makes them one file's name: an empty name, one
-/// of only dots, a separator and a control character.
 pub fn local_component(s: &str) -> Option<PathBuf> {
     local_name(s, cfg!(windows)).map(PathBuf::from)
 }
 
-/// `local_component` for either kind of file system, so that what is done for Windows can be tested anywhere.
 fn local_name(s: &str, windows: bool) -> Option<String> {
     if s.chars().any(|c| c == '/' || c == '\\' || c.is_control()) {
         return None;
@@ -245,7 +153,6 @@ fn local_name(s: &str, windows: bool) -> Option<String> {
     let (mut prev, mut chars) = (None, s.chars().peekable());
     while let Some(c) = chars.next() {
         match c {
-            // `Zelda: Ocarina` and `Zelda : Ocarina` are both `Zelda - Ocarina`.
             ':' => out.push_str(if prev != Some(' ') && chars.peek() == Some(&' ') { " -" } else { "-" }),
             '"' => out.push('\''),
             '<' => out.push('('),
@@ -264,7 +171,6 @@ fn local_name(s: &str, windows: bool) -> Option<String> {
     component_is_safe(&out, true).then_some(out)
 }
 
-/// (size, mtime in ns) per file; much cheaper than hashing for large save states.
 pub type StatSnapshot = BTreeMap<String, (u64, u128)>;
 
 pub fn mtime_ns(t: SystemTime) -> u128 {
@@ -301,13 +207,10 @@ pub fn is_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04")
 }
 
-/// A zip an older romm-desktop uploaded: it carries the `romm-bundle.json` manifest and paths
-/// relative to the emulator's data folder. Argosy's units never contain that file.
 pub fn is_legacy_bundle(bytes: &[u8]) -> bool {
     is_zip(bytes) && ZipArchive::new(Cursor::new(bytes)).is_ok_and(|mut z| z.by_name(MANIFEST).is_ok())
 }
 
-/// Copy `path` (if it exists) to `backup_dir/<rel>`.
 pub fn backup_file(path: &Path, backup_dir: &Path, rel: &str) -> std::io::Result<()> {
     if path.is_file() {
         let dest = backup_dir.join(rel);
@@ -319,12 +222,10 @@ pub fn backup_file(path: &Path, backup_dir: &Path, rel: &str) -> std::io::Result
     Ok(())
 }
 
-/// Restore an older romm-desktop bundle under `root`. Returns the relative paths written.
 pub fn unpack_bundle(bytes: &[u8], root: &Path, backup_dir: &Path) -> Result<Vec<String>> {
     unpack_bundle_within(bytes, root, backup_dir, MAX_ARCHIVE_ENTRIES, MAX_BUNDLE_BYTES)
 }
 
-/// A legacy bundle holds a few save files and memory cards; nothing legitimate comes near this.
 const MAX_BUNDLE_BYTES: u64 = 1 << 30;
 
 fn unpack_bundle_within(bytes: &[u8], root: &Path, backup_dir: &Path, max_entries: usize, max_bytes: u64) -> Result<Vec<String>> {
@@ -343,7 +244,6 @@ fn unpack_bundle_within(bytes: &[u8], root: &Path, backup_dir: &Path, max_entrie
     if manifest.files.len() > max_entries {
         return Err(Error::msg(format!("the save bundle lists {} files; refusing to unpack it", manifest.files.len())));
     }
-    // Validate every path, and read every file, up front so we never half-restore.
     for f in &manifest.files {
         safe_rel(f).ok_or_else(|| Error::msg(format!("refusing unsafe path in bundle: {f}")))?;
     }
@@ -374,7 +274,6 @@ mod tests {
 
     #[test]
     fn streaming_md5_agrees_with_hashing_the_whole_buffer_at_every_block_boundary() {
-        // The reader works in 64 KiB blocks: empty, one byte, either side of a block, several blocks.
         for len in [0usize, 1, 64 * 1024 - 1, 64 * 1024, 64 * 1024 + 1, 3 * 64 * 1024 + 17] {
             let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
             assert_eq!(md5_reader(&mut Cursor::new(&data)).unwrap(), md5_bytes(&data), "{len} bytes");
@@ -399,14 +298,12 @@ mod tests {
         for bad in ["", "4D5307E", "4D5307E6A", "4D5307EG", " 4D5307E6", "4D53 7E6"] {
             assert!(!is_title_id(bad), "{bad:?}");
         }
-        // Xenia's profile folders are named by a 16-digit XUID.
         assert!(is_hex("0123456789ABCDEF", 16) && !is_hex("0123456789ABCDE", 16));
     }
 
     #[test]
     fn a_stamp_is_a_sortable_second_resolution_timestamp() {
         let s = stamp();
-        // 20260109T143000
         assert_eq!(s.len(), 15, "{s}");
         assert_eq!(s.as_bytes()[8], b'T', "{s}");
         assert!(s.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit()), "{s}");
@@ -433,7 +330,6 @@ mod tests {
         fs::write(p, s).unwrap();
     }
 
-    /// A bundle exactly as older romm-desktop versions wrote it.
     fn legacy_bundle(emulator: &str, root: &Path, files: &[&str]) -> Vec<u8> {
         use std::io::Write;
         use zip::{write::SimpleFileOptions, ZipWriter};
@@ -478,7 +374,6 @@ mod tests {
         let mut budget = 10;
         assert_eq!(read_within_budget(&mut Cursor::new(b"abcd"), 4, &mut budget).unwrap().as_deref(), Some(&b"abcd"[..]));
         assert_eq!(budget, 6);
-        // The budget is shared by every entry of the archive, and may be used exactly.
         assert_eq!(read_within_budget(&mut Cursor::new(b"123456"), 6, &mut budget).unwrap().as_deref(), Some(&b"123456"[..]));
         assert_eq!(budget, 0);
         assert_eq!(read_within_budget(&mut Cursor::new(b""), 0, &mut budget).unwrap().as_deref(), Some(&b""[..]));
@@ -495,7 +390,6 @@ mod tests {
     #[test]
     fn an_entry_that_understates_its_size_is_still_caught_by_what_it_yields() {
         let mut budget = 50;
-        // Its header says 10 bytes; it yields 100.
         assert_eq!(read_within_budget(&mut Cursor::new(vec![0u8; 100]), 10, &mut budget).unwrap(), None);
     }
 
@@ -513,7 +407,6 @@ mod tests {
 
         assert!(err.contains("lists 3 files"), "{err}");
         assert!(!dst.exists());
-        // At the limit is fine.
         assert_eq!(unpack_bundle_within(&bundle, &dst, &t.path().join("bak"), 3, 1 << 20).unwrap().len(), 3);
     }
 
@@ -526,8 +419,6 @@ mod tests {
         let bundle = legacy_bundle("dolphin", &src, &["a.sav", "b.sav"]);
         let dst = t.path().join("dst");
 
-        // Each file is within the budget on its own; together they are not. The first must not be
-        // left behind: a bundle is restored whole or not at all.
         let err = unpack_bundle_within(&bundle, &dst, &t.path().join("bak"), 10, 1000).unwrap_err().to_string();
 
         assert!(err.contains("unpacks to more than"), "{err}");
@@ -561,7 +452,6 @@ mod tests {
         assert_eq!(fs::read_to_string(dst.join("memcards/x.mcd")).unwrap(), "server");
         assert_eq!(fs::read_to_string(bak.join("memcards/x.mcd")).unwrap(), "local-progress");
 
-        // Same content again: nothing new to back up.
         fs::remove_dir_all(&bak).unwrap();
         unpack_bundle(&bundle, &dst, &bak).unwrap();
         assert!(!bak.exists());
@@ -605,24 +495,20 @@ mod tests {
 
     #[test]
     fn a_path_with_depth_is_checked_part_by_part_with_the_rules_for_one_name() {
-        // The files a legacy bundle lists: the one place a path from the server has depth.
         for ok in ["Game.iso", "Game (USA) (Rev 1).iso", "memcards/Mcd001.ps2", "a/b/c.bin", "disc 1/Game.cue", "CONSOLE.bin", "a/COM10", ".hidden/x", "a..b/c"] {
             assert!(rel_is_safe(ok, false), "{ok:?}");
             assert!(rel_is_safe(ok, true), "{ok:?} on Windows");
         }
-        // Where the path leaves its folder, or is not a file in it, on every system.
         for bad in ["", ".", "..", "../x", "a/../x", "a/..", "/etc/passwd", "/", "a//b", "a/./b", "./a", "a/", "a/b/", "a/b\0c", "a\nb"] {
             assert!(!rel_is_safe(bad, false), "{bad:?} must be refused everywhere");
             assert!(!rel_is_safe(bad, true), "{bad:?} must be refused on Windows too");
         }
-        // A backslash separates parts on Windows, so `a\b` is a folder and a file there, and part of a name elsewhere.
         assert!(rel_is_safe("a\\b", true));
         assert!(!rel_is_safe("a\\b", false));
     }
 
     #[test]
     fn windows_devices_and_streams_are_refused_in_any_part_of_a_path() {
-        // What let a file named by the server through to Windows as a device or a stream.
         for bad in [
             "NUL", "nul.bin", "CON", "dir/CON.txt", "dir/aux.iso", "a/b/PRN", "COM1", "a/lpt9.bin", "NUL /x",
             "file:stream", "Game.iso:Zone.Identifier", "a/b:c", "C:\\x", "C:x", "dir/C:", "what?.iso", "a/<b>", "a|b", "q\"q",
@@ -630,11 +516,9 @@ mod tests {
         ] {
             assert!(!rel_is_safe(bad, true), "{bad:?} must be refused on Windows");
         }
-        // Only there: on Linux a colon is a character in a name (and RomM libraries have them), and `NUL` is a file.
         for ok in ["NUL", "dir/CON.txt", "Zelda: Ocarina of Time.z64", "file:stream", "a/b:c", "what?.iso"] {
             assert!(rel_is_safe(ok, false), "{ok:?} is an ordinary name outside Windows");
         }
-        // Names that only look like devices.
         for ok in ["COM10", "COM", "Nullsoft/x", "Auxiliary.bin", "console/log"] {
             assert!(rel_is_safe(ok, true), "{ok:?}");
         }
@@ -676,12 +560,10 @@ mod tests {
 
     #[test]
     fn what_a_change_cannot_make_into_one_files_name_is_still_refused() {
-        // Not a name for one file, wherever.
         for bad in ["", ".", "..", "...", "a/b", "a\\b", "../x", "/etc/passwd", "C:\\x", "x\0y", "x\ny", "\t"] {
             assert_eq!(local_name(bad, true), None, "{bad:?} on Windows");
             assert_eq!(local_name(bad, false), None, "{bad:?} elsewhere");
         }
-        // Names elsewhere, that nothing is left of once Windows' share of them is taken away.
         for empty in [" ", " . ", "???", "*", "?*?"] {
             assert_eq!(local_name(empty, true), None, "{empty:?} on Windows");
             assert_eq!(local_name(empty, false).as_deref(), Some(empty), "{empty:?} elsewhere");
@@ -757,10 +639,8 @@ mod tests {
         for bad in ["C:", "C:foo", "a:stream", "CON", "con", "Nul.txt", "COM1", "lpt9.iso", "AUX .x", "what?", "a|b", "<x>", "q\"q"] {
             assert!(!component_is_safe(bad, true), "{bad:?}");
         }
-        // A colon is an ordinary character in a Linux file name, and RomM libraries have them.
         assert!(component_is_safe("Zelda: Ocarina of Time", false));
         assert!(!component_is_safe("Zelda: Ocarina of Time", true));
-        // Only the exact device names: these are fine.
         for ok in ["CONSOLE", "COM10", "COM", "lpt", "Nullsoft", "Auxiliary"] {
             assert!(component_is_safe(ok, true), "{ok:?}");
         }
@@ -774,7 +654,6 @@ mod tests {
             let joined = root.join(safe_component(name).unwrap());
             assert_eq!(joined.parent(), Some(root));
         }
-        // What the check exists for: an absolute name replaces the base, `..` climbs out of it.
         assert_eq!(root.join("/home/u/.ssh"), Path::new("/home/u/.ssh"));
         assert!(safe_component("/home/u/.ssh").is_none());
         assert!(safe_component("..").is_none());

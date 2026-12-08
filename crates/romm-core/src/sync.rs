@@ -1,12 +1,3 @@
-//! Save sync against RomM's device-sync protocol: negotiate → apply operations → complete the
-//! session. That is the flow for a RomM before 5.5; a server with snapshots is synced by the child
-//! module `snapshot_sync`, which shares this one's way of finding, putting down and describing saves.
-//!
-//! What a game's save *is*, and the bytes that travel, come from `route` and `unit` (Sigil, the
-//! library Argosy uses), so a save uploaded here is one Argosy restores and vice versa. This module
-//! is the protocol around that: what to tell the server, what to do with its answer, and what to
-//! remember afterwards.
-
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -24,50 +15,33 @@ use crate::state::{save_key, LocalRom, SaveRecord, State};
 use crate::unit::{self, Identity};
 use crate::xbox;
 
-// Save sync for a server with snapshots (RomM 5.5+); this module is the older engine.
 #[path = "snapshot_sync.rs"]
 mod snapshots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
-    /// Upload the local copy as an archival (slot-less) save, then take the server's.
-    /// Nothing is lost on either side. The default.
     #[default]
     KeepBoth,
-    /// Take the server's save (local copy is backed up first).
     ServerWins,
-    /// Overwrite the server's save with the local one.
     DeviceWins,
-    /// Don't resolve; report conflicts to the caller (a UI would prompt).
     Ask,
 }
 
-/// Where one emulator keeps its data on this machine.
 #[derive(Debug, Clone)]
 pub struct EmuEnv {
     pub profile: Profile,
     pub data_root: PathBuf,
     pub retroarch: Option<retroarch::Layout>,
-    /// The libretro core in use (RetroArch only), named as RomM and Argosy name it (`snes9x`).
-    /// Which files are a game's save, and the `emulator` RomM is told, depend on it.
     pub core: Option<String>,
-    /// The user's XDG config folder (`$XDG_CONFIG_HOME`, else `~/.config`), where an emulator may keep
-    /// settings its data folder doesn't hold (Dolphin on Linux). It comes from the resolver's own view of
-    /// the machine, like `data_root`, so that nothing downstream has to read the real environment, which
-    /// is what made a test's result depend on the emulators its developer had installed.
     pub xdg_config: Option<PathBuf>,
 }
 
-/// The ids Sigil read from the ROM, cached in the state file. Argosy reads them once, when a game is
-/// installed; here that happens the first time the game is synced (and again if its launch path
-/// changes, which means the ROM did).
 pub fn identity_for(state: &mut State, rom: &LocalRom) -> Identity {
     if let Some(id) = cached_identity(state, rom) {
         return id;
     }
     let id = unit::identify(&rom.launch_path, &rom.platform_slug);
-    // Only remember a reading that found something; an unreadable ROM is tried again next time.
     let found = !id.title_id.is_empty() || !id.save_id.is_empty() || id.features != 0 || !id.n64_md5.is_empty();
     if found {
         if let Some(r) = state.roms.get_mut(&rom.rom_id) {
@@ -77,49 +51,33 @@ pub fn identity_for(state: &mut State, rom: &LocalRom) -> Identity {
     id
 }
 
-/// The cached reading of `rom`, if it is still the reading of this launch file on this platform.
 fn cached_identity(state: &State, rom: &LocalRom) -> Option<Identity> {
     let id = state.roms.get(&rom.rom_id)?.identity.as_ref()?;
     (id.source == rom.launch_path.to_string_lossy() && id.platform == unit::platform_slug(&rom.platform_slug)).then(|| id.clone())
 }
 
-/// What a game's local save is made of.
 #[derive(Debug, Clone)]
 pub enum LocalKind {
-    /// One file, uploaded as it is (RetroArch cores without a Sigil layout).
     Raw(PathBuf),
-    /// A unit Sigil collected from the emulator's files.
     Unit(unit::Unit),
-    /// Bytes read out of something that is not a file of its own (a folder in xemu's disk image).
-    /// Put back with `xbox::import_save`, never by writing a file.
     Bytes(Vec<u8>),
-    /// A game's saved-game folder, zipped by `xenia.rs`.
     Folder(xenia::Collected),
 }
 
 #[derive(Debug, Clone)]
 pub struct LocalUnit {
-    /// The `emulator` RomM is told.
     pub emulator: String,
     pub slot: String,
-    /// The name it is uploaded under: `<rom stem>.<extension>`, as Argosy names it.
     pub file_name: String,
     pub kind: LocalKind,
     pub size: u64,
-    /// When the files holding the save were last written.
     pub modified: SystemTime,
-    /// RomM's `content_hash` of the bytes as they would be uploaded.
     pub hash: String,
-    /// Differs from what was last exchanged with the server.
     pub changed: bool,
-    /// Goes up as a hardcore save, carrying Argosy's marker (see `hardcore`). Settled by
-    /// `set_marked` once it is known how the save was made; `hash` and `size` then describe the file
-    /// as it is uploaded.
     pub marked: bool,
 }
 
 impl LocalUnit {
-    /// The bytes that would be uploaded. Only a raw save has to be read; the rest are already here.
     fn data(&self) -> Result<Cow<'_, [u8]>> {
         Ok(match &self.kind {
             LocalKind::Raw(p) => Cow::Owned(std::fs::read(p)?),
@@ -129,20 +87,15 @@ impl LocalUnit {
         })
     }
 
-    /// The bytes that would be uploaded.
     pub fn bytes(&self) -> Result<Vec<u8>> {
         Ok(self.data()?.into_owned())
     }
 
-    /// The bytes as they are uploaded: the save, with Argosy's hardcore marker after it when it is a
-    /// hardcore save.
     pub fn upload_bytes(&self) -> Result<Vec<u8>> {
         let bytes = self.bytes()?;
         Ok(if self.marked { hardcore::mark(&bytes) } else { bytes })
     }
 
-    /// Settles that this save goes up as a hardcore save. RomM hashes a zip by its entries, so the
-    /// marker leaves a zip's hash alone; any other save is hashed as the whole file, marker included.
     fn set_marked(&mut self, marked: bool) -> Result<()> {
         if !marked || self.marked {
             return Ok(());
@@ -156,7 +109,6 @@ impl LocalUnit {
         Ok(())
     }
 
-    /// Keeps a copy in `dir`, in the form that would have been uploaded, before something replaces it.
     fn backup_to(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join(&self.file_name), self.upload_bytes()?)?;
@@ -179,8 +131,6 @@ impl LocalUnit {
     }
 }
 
-/// Collects `rom`'s local save under `plan`, if it has one. `rec` and `sigil_state` are what the last
-/// sync left behind; they decide `changed`.
 pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecord>, sigil_state: Option<&[u8]>) -> Result<Option<LocalUnit>> {
     let last = rec.and_then(|r| r.last_hash.as_deref());
     match &plan.kind {
@@ -191,10 +141,6 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
             let meta = std::fs::metadata(path)?;
             let hash = saves::md5_file(path)?;
             let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-            // A hardcore save came down with its marker, which the emulator's file doesn't keep, and
-            // RomM hashed the whole file: the baseline is the hash of this file with the marker back.
-            // This reads the older record's own flag, not `State::hardcore_memory`, on purpose: `last`
-            // is that record's hash, and the flag says what form of the file that hash is of.
             let unchanged = last == Some(hash.as_str())
                 || match (rec.is_some_and(|r| r.hardcore), last) {
                     (true, Some(l)) => l == unit::content_hash(&hardcore::mark(&std::fs::read(path)?)),
@@ -220,7 +166,6 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                     rom.stem
                 )));
             }
-            // Another program (xemu) with the image open can be mid-write, and so can what it shows.
             if let Some(why) = xbox::image_in_use(image) {
                 return Err(Error::msg(format!(
                     "xemu's hard disk image {} is in use ({why}), so its saves were not read. Close xemu and sync again",
@@ -229,8 +174,6 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
             }
             let mut hdd = xbox::FileHdd::open(image)
                 .map_err(|e| Error::msg(format!("reading xemu's hard disk image {}: {e}", image.display())))?;
-            // Not closed cleanly, or xemu still has it open: what is on it may be half-written, and
-            // an upload of that could replace a good save on the server.
             if hdd.device().is_dirty() {
                 return Err(Error::msg(format!(
                     "xemu's hard disk image {} is marked as in use (xemu is running, or it did not close cleanly), so its saves were not read. \
@@ -246,10 +189,6 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                 slot: SLOT.into(),
                 file_name: upload_name(&rom.stem, "zip"),
                 size: data.len() as u64,
-                // How old the save is: the newest time the console stamped on one of its files. NOT
-                // the disk image's own timestamp, which changes whenever xemu runs or the image is
-                // copied, and would make an old save in a fresh copy look newer than the server's.
-                // Only a disk whose clock holds nothing usable falls back to the image's time.
                 modified: match save.modified {
                     Some(t) => t,
                     None => std::fs::metadata(image)?.modified()?,
@@ -295,7 +234,6 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
     }
 }
 
-/// `gather` with what the last sync left behind in `state`.
 fn gather_from_state(state: &State, rom: &LocalRom, id: &Identity, plan: &Plan) -> Result<Option<LocalUnit>> {
     let rec = state.saves.get(&save_key(rom.rom_id, &plan.label));
     let blob = match &plan.kind {
@@ -305,8 +243,6 @@ fn gather_from_state(state: &State, rom: &LocalRom, id: &Identity, plan: &Plan) 
     gather(rom, id, plan, rec, blob.as_deref())
 }
 
-/// The unowned saves that appeared since `previous` was recorded. With nothing recorded there is no
-/// "since": whatever is already on the volume is not claimed for the game that happens to run.
 fn new_unowned(previous: Option<&[String]>, now: &[String]) -> Vec<String> {
     match previous {
         None => Vec::new(),
@@ -314,8 +250,6 @@ fn new_unowned(previous: Option<&[String]>, now: &[String]) -> Vec<String> {
     }
 }
 
-/// A game whose saves are found by id must have one, or there is no telling which of the
-/// emulator's files are its saves. Sigil would only say "invalid argument"; say what to do instead.
 fn ensure_identified(route: &unit::Route, id: &Identity, rom: &LocalRom) -> Result<()> {
     if unit::needs_game_id(&route.platform) && !id.has_id() {
         return Err(Error::msg(format!(
@@ -327,9 +261,6 @@ fn ensure_identified(route: &unit::Route, id: &Identity, rom: &LocalRom) -> Resu
     Ok(())
 }
 
-/// An Xbox 360 game's saves are in a folder named by its title id, which Sigil reads from the ROM's
-/// `default.xex` (or the same file inside a disc image or `.zar`). A package it can't open (Games on
-/// Demand, an STFS container) has none, and there is no file name to fall back on.
 fn ensure_title_id<'a>(title_id: &'a str, game: &str) -> Result<&'a str> {
     if title_id.is_empty() {
         return Err(Error::msg(format!(
@@ -342,11 +273,6 @@ fn ensure_title_id<'a>(title_id: &'a str, game: &str) -> Result<&'a str> {
     Ok(title_id)
 }
 
-/// The report line for play time that RomM refused or that couldn't be sent.
-///
-/// RomM answers 403 to play time from a token without `roms.user.write`: `POST /api/play-sessions` does (5.4 and
-/// 5.5 alike), and since 5.5 so does `POST /api/sync/sessions/{id}/complete`, before it completes the session. The body is
-/// a bare "Forbidden", so the status is all there is to go on; saying only that would leave the user guessing.
 pub(crate) fn play_time_failure(e: &Error) -> String {
     if e.status() == Some(403) {
         "play time wasn't recorded: RomM refused it (403), so the API token probably lacks the roms.user.write scope \
@@ -357,10 +283,6 @@ pub(crate) fn play_time_failure(e: &Error) -> String {
     }
 }
 
-/// What a game is called in a save's file name and in messages. Normally the launch file's stem (what
-/// RetroArch names its saves after). For a ROM extracted into its own folder whose save is kept as a
-/// folder it is that folder's name instead: an Xbox 360 disc's launch file is always `default.xex`,
-/// which would name every game's save `default.zip`.
 fn name_base(rom: &LocalRom, plan: Option<&Plan>) -> String {
     if matches!(plan.map(|p| &p.kind), Some(Kind::Folder { .. })) && rom.path.is_dir() {
         if let Some(n) = rom.path.file_name() {
@@ -370,7 +292,6 @@ fn name_base(rom: &LocalRom, plan: Option<&Plan>) -> String {
     rom.stem.clone()
 }
 
-/// Argosy uploads as `<rom base name>.<extension of what it uploads>`.
 fn upload_name(stem: &str, ext: &str) -> String {
     if ext.is_empty() {
         stem.to_string()
@@ -379,9 +300,6 @@ fn upload_name(stem: &str, ext: &str) -> String {
     }
 }
 
-/// What to tell the server about a local save. While the save is unchanged since the last transfer
-/// the server's own hash and timestamp are reported back (as Argosy does), so a save that was only
-/// restored, moved or touched can never look newer than the server's copy.
 fn reported(local: &LocalUnit, rec: Option<&SaveRecord>) -> (String, String) {
     if let Some(last) = rec.and_then(|r| r.last_hash.clone()).filter(|_| !local.changed) {
         let when = rec.and_then(|r| r.server_updated_at.clone()).unwrap_or_else(|| saves::iso(local.modified));
@@ -393,9 +311,7 @@ fn reported(local: &LocalUnit, rec: Option<&SaveRecord>) -> (String, String) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SaveStatus {
-    /// Matches what was last exchanged with the server.
     Synced,
-    /// Changed on this machine since the last sync.
     Modified,
     NeverSynced,
 }
@@ -405,12 +321,10 @@ pub struct SaveView {
     pub name: String,
     pub size: u64,
     pub modified: Option<String>,
-    /// e.g. "2 files" for a save made of several
     pub detail: Option<String>,
     pub status: SaveStatus,
 }
 
-/// Local view of a game's saves and whether each differs from the last sync. No network.
 pub fn saves_overview(env: &EmuEnv, rom: &LocalRom, db: &State) -> Result<Vec<SaveView>> {
     let id = cached_identity(db, rom).unwrap_or_else(|| unit::identify(&rom.launch_path, &rom.platform_slug));
     let Some(plan) = route::plan(env, rom, &id) else { return Ok(vec![]) };
@@ -425,7 +339,6 @@ pub fn saves_overview(env: &EmuEnv, rom: &LocalRom, db: &State) -> Result<Vec<Sa
 
 pub use crate::report::PendingConflict;
 
-/// What syncing a game's saves did.
 pub type SyncReport = crate::report::TransferReport;
 
 pub struct Syncer<'a> {
@@ -436,35 +349,26 @@ pub struct Syncer<'a> {
     pub policy: ConflictPolicy,
 }
 
-/// Everything an operation needs to know about the game being synced.
 pub(crate) struct Cx<'x> {
     pub(crate) rom: &'x LocalRom,
     pub(crate) env: &'x EmuEnv,
     pub(crate) id: &'x Identity,
     pub(crate) plan: Option<&'x Plan>,
     pub(crate) local: Option<&'x LocalUnit>,
-    /// The sync session a legacy sync runs in; snapshot sync has none and leaves it 0.
     pub(crate) session_id: i64,
 }
 
-/// A save as an older romm-desktop uploaded it, as it came down from the server.
 struct LegacyBundle<'a> {
     save_id: i64,
     bytes: &'a [u8],
-    /// RomM's hash of `bytes`.
     hash: &'a str,
 }
 
-/// What putting a server save on disk reported.
 pub(crate) struct Placed {
-    /// The name the save is reported under.
     pub(crate) name: String,
-    /// It carried Argosy's hardcore marker (what older servers have of hardcore; see `hardcore`).
     pub(crate) marked: bool,
 }
 
-/// What can be known about a save's destination before the save is downloaded: find out first whether
-/// the disk can take it.
 pub(crate) fn precheck(plan: &Plan) -> Result<()> {
     if let Kind::Xbox { image, .. } = &plan.kind {
         xbox::check_writable(image).map_err(|e| Error::msg(format!("the server's save was not applied: {e}. Close xemu and sync again")))?;
@@ -474,14 +378,6 @@ pub(crate) fn precheck(plan: &Plan) -> Result<()> {
 
 impl<'a> Syncer<'a> {
     pub async fn sync_rom(&mut self, rom: &LocalRom, env: &EmuEnv, play: Option<PlaySession>) -> Result<SyncReport> {
-        // A server with snapshots (RomM 5.5+) keeps saves in channels, which the flow below can't use
-        // for a unit Sigil built or a hardcore save. It is asked first; one that isn't new enough gets the
-        // flow below, which every RomM since 4.x still takes.
-        //
-        // One that can't be asked (no answer, and nothing known of it from before) is neither: it may be
-        // a 5.5 whose saves the flow below would send around their channel. The flow below still runs as
-        // far as it only looks at this machine, because that is where a hardcore session is remembered for
-        // whichever engine syncs next, and stops before its first call to the server.
         let caps = self.client.capabilities().await;
         if caps.as_ref().is_ok_and(|c| c.snapshots) {
             return self.sync_rom_snapshots(rom, env, play).await;
@@ -491,8 +387,6 @@ impl<'a> Syncer<'a> {
         let label = plan.as_ref().map_or_else(|| env.profile.id.clone(), |p| p.label.clone());
         let mut report = SyncReport::default();
 
-        // A save Sigil refuses to read (two candidate memory cards, a damaged card) must not stop
-        // playtime being recorded, nor be mistaken for "no save": sync nothing for this game and say why.
         if let Some(p @ Plan { kind: Kind::Unit(route), .. }) = &plan {
             if unit::has_unowned_saves(&route.platform) {
                 self.claim_unowned(rom, &id, p, route, play.is_some());
@@ -505,8 +399,6 @@ impl<'a> Syncer<'a> {
                 Err(e) => (None, Some(e)),
             },
         };
-        // Hardcore or casual decides how the save is uploaded, and for a plain save file its hash,
-        // so it is settled before anything is reported to the server.
         let marking = local.as_mut().map(|l| {
             let marked = self.decide_hardcore(rom, env, &label, l, play.is_some());
             l.set_marked(marked)
@@ -543,8 +435,6 @@ impl<'a> Syncer<'a> {
                 saves: saves_list,
                 rom_ids: if unreadable.is_some() { vec![] } else { vec![rom.rom_id] },
                 restore_unlisted: false,
-                // No filter, as in Argosy: other clients label the same save differently (a libretro
-                // core's name, `ppsspp_gold`), and a filter would hide theirs from us.
                 emulators: None,
             })
             .await?;
@@ -552,10 +442,6 @@ impl<'a> Syncer<'a> {
         let (mut ok, mut bad) = (0u32, 0u32);
         let sent_play_time = play.is_some();
         for op in &resp.operations {
-            // RomM before 5.3 ignores `rom_ids`: it answers with an operation for every save of the user's
-            // that this device hasn't synced, whichever game it belongs to. `apply` works on this game's
-            // files, so another game's download would be placed as this game's save. A server that honours
-            // `rom_ids` never sends one, and each game's own turn handles its own saves.
             if op.rom_id != rom.rom_id {
                 tracing::debug!("ignoring {:?} for game {} (syncing {}): {}", op.action, op.rom_id, rom.rom_id, op.file_name);
                 continue;
@@ -569,8 +455,6 @@ impl<'a> Syncer<'a> {
                 }
             }
         }
-        // Completing the session is what records playtime; failing to do so
-        // shouldn't discard the save work already done.
         if let Err(e) = self
             .client
             .complete_session(
@@ -588,15 +472,9 @@ impl<'a> Syncer<'a> {
         Ok(report)
     }
 
-    /// Sega CD, Dreamcast and Saturn saves carry no game id, so on a shared volume Sigil can't say whose
-    /// they are until a client claims them (without this such a game would silently never sync).
-    /// Argosy claims what appeared on the volume during a session, for the game that was played:
-    /// every collect records which unowned saves exist, and after a play session the new ones are
-    /// claimed. Nothing is claimed the first time a volume is seen, or outside a play session.
     fn claim_unowned(&mut self, rom: &LocalRom, id: &Identity, plan: &Plan, route: &unit::Route, claim_new: bool) {
         let key = route.state_key();
         let blob = self.state.sigil_state(&key);
-        // A refusal is reported by the collect that follows; this only maintains the baseline.
         let Ok(first) = unit::collect_claiming(route, id, &plan.content_name, blob.as_deref(), &[]) else { return };
         let fresh = if claim_new { new_unowned(self.state.sigil_unowned.get(&key).map(Vec::as_slice), &first.unowned) } else { Vec::new() };
         if fresh.is_empty() {
@@ -605,8 +483,6 @@ impl<'a> Syncer<'a> {
         }
         match unit::collect_claiming(route, id, &plan.content_name, blob.as_deref(), &fresh) {
             Ok(claimed) => {
-                // The claim is recorded only in the state Sigil returns, so keep that now. The save has
-                // not reached the server yet: until it does, it must not look unchanged.
                 if let Some(u) = &claimed.unit {
                     self.state.set_sigil_state(&key, &u.state);
                 }
@@ -624,16 +500,12 @@ impl<'a> Syncer<'a> {
         match op.action {
             Action::NoOp => {
                 report.unchanged += 1;
-                // The server already holds exactly this: remember it, so later changes are measured from here.
                 if let Some(local) = cx.local {
                     let hash = op.server_content_hash.clone().unwrap_or_else(|| local.hash.clone());
                     self.record_synced(cx, local, &hash, op.save_id, op.server_updated_at.clone());
                 }
                 Ok(())
             }
-            // A word from a newer RomM. It says nothing about what the server holds, so it is not a `NoOp`:
-            // recording the local save as exchanged would make every later change to it look unchanged.
-            // Nothing is touched, and the save is still seen as changed by the next sync.
             Action::Unknown => Err(Error::msg(
                 "the server asked for something this version of the app does not know how to do, so the save was left as it was (a newer version of the app may handle it)",
             )),
@@ -647,13 +519,9 @@ impl<'a> Syncer<'a> {
             }
             Action::Conflict => self.resolve_conflict(op, cx, report).await,
             Action::Delete => {
-                // The slot was emptied on the server. A raw save is backed up then removed; anything
-                // Sigil cut out of an emulator's own files (cards, folders) is never deleted, only untracked.
                 if let Some(l) = cx.local {
                     match &l.kind {
                         LocalKind::Raw(p) => {
-                            // Where every other backup goes (a download's is `backup/<stamp>/<emulator>`), so
-                            // this one can't be overwritten by the next, and it is found in the same place.
                             saves::backup_file(p, &saves::backup_dir_for(&self.backup_dir, &l.emulator), &l.file_name)?;
                             std::fs::remove_file(p)?;
                         }
@@ -662,9 +530,7 @@ impl<'a> Syncer<'a> {
                                 self.state.set_sigil_state(&r.state_key(), &[]);
                             }
                         }
-                        // Read out of a disk image: nothing of ours to remove, only to stop tracking.
                         LocalKind::Bytes(_) => {}
-                        // The folder is Xenia's own, like a card Sigil cut a unit out of: untracked, not deleted.
                         LocalKind::Folder(_) => {}
                     }
                     self.state.saves.remove(&save_key(cx.rom.rom_id, &l.emulator));
@@ -681,7 +547,6 @@ impl<'a> Syncer<'a> {
         match self.client.upload_save(&params, bytes).await {
             Ok(saved) => {
                 if slot.is_some() {
-                    // Only now has the save reached RomM, so only now does Sigil's state advance.
                     let stored = saved.content_hash.clone().unwrap_or(hash);
                     self.record_synced(cx, local, &stored, Some(saved.id), saved.updated_at.clone());
                     report.uploaded.push(file_name);
@@ -690,7 +555,6 @@ impl<'a> Syncer<'a> {
                 }
                 Ok(())
             }
-            // The server refuses to overwrite a slot another device filled.
             Err(e) if e.status() == Some(409) => {
                 report.conflicts.push(PendingConflict {
                     rom_id: cx.rom.rom_id,
@@ -719,9 +583,6 @@ impl<'a> Syncer<'a> {
         Ok(())
     }
 
-    /// Puts a downloaded save where the emulator keeps it, the way its kind needs, after keeping a copy
-    /// of what it replaces. Nothing is recorded: that is for the caller, once the save is in place.
-    /// Both save APIs come here, so a save is put down the same way whichever one it came by.
     pub(crate) fn place(&mut self, cx: &Cx<'_>, plan: &Plan, bytes: &[u8]) -> Result<Placed> {
         let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
         match &plan.kind {
@@ -733,12 +594,10 @@ impl<'a> Syncer<'a> {
                 if let Some(local) = cx.local {
                     local.backup_to(&backup)?;
                 }
-                // All or nothing, verified by reading it back; a failure leaves the disk as it was.
                 xbox::import_save(image, title, body)?;
                 Ok(Placed { name: upload_name(&cx.rom.stem, "zip"), marked })
             }
             Kind::Raw { path, exists } => {
-                // A hardcore save from Argosy ends in its marker; the emulator's save file must not.
                 let (body, marked) = hardcore::split(bytes);
                 if saves::is_zip(body) {
                     return Err(Error::msg(format!(
@@ -776,19 +635,12 @@ impl<'a> Syncer<'a> {
         }
     }
 
-    /// An older romm-desktop uploaded a zip with a manifest and paths relative to the emulator's data
-    /// folder. Put it back, then replace the server's copy with the same save in Argosy's form, so
-    /// every client can read it from here on.
     async fn download_legacy(&mut self, cx: &Cx<'_>, plan: &Plan, route: &unit::Route, bundle: LegacyBundle<'_>, report: &mut SyncReport) -> Result<()> {
         let LegacyBundle { save_id, bytes, hash: legacy_hash } = bundle;
         let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
         saves::unpack_bundle(bytes, &cx.env.data_root, &backup)?;
-        // Converting needs the game's id; without one the files are back in place and the server's
-        // copy simply stays as it was.
         let converted = if ensure_identified(route, cx.id, cx.rom).is_ok() { unit::collect(route, cx.id, &plan.content_name, None)? } else { None };
         let Some(u) = converted else {
-            // Put back, but Sigil can't find it by id (the ROM couldn't be identified): leave the
-            // server's copy as it was.
             self.remember_download(cx, &plan.label, legacy_hash, save_id, None, false);
             report.downloaded.push(upload_name(&cx.rom.stem, "zip"));
             return Ok(());
@@ -803,18 +655,10 @@ impl<'a> Syncer<'a> {
         Ok(())
     }
 
-    /// The server's version is now this machine's too. `hardcore` is whether it came down carrying
-    /// Argosy's hardcore marker, which the save on disk doesn't keep; it is remembered so that the
-    /// marker goes back up with the save.
     fn remember_download(&mut self, cx: &Cx<'_>, label: &str, hash: &str, save_id: i64, server_updated_at: Option<String>, hardcore: bool) {
-        // Both engines' records are told (see `State::save_exchanged`): this install may use snapshot
-        // sync next, as it may have used it before.
         self.state.save_exchanged(cx.rom.rom_id, label, hash, Some(save_id), server_updated_at, hardcore);
     }
 
-    /// Whether the save about to be exchanged is a hardcore one, which is what Argosy wants to be told
-    /// and what it keeps apart from casual saves. The rules are `State::push_is_hardcore`'s, shared with
-    /// snapshot sync.
     fn decide_hardcore(&mut self, rom: &LocalRom, env: &EmuEnv, label: &str, local: &LocalUnit, in_session: bool) -> bool {
         self.state.push_is_hardcore(rom.rom_id, label, local.changed, in_session, || hardcore::session_is_hardcore(env))
     }
@@ -834,12 +678,8 @@ impl<'a> Syncer<'a> {
     async fn resolve_conflict(&mut self, op: &Operation, cx: &Cx<'_>, report: &mut SyncReport) -> Result<()> {
         let server_id = op.save_id.ok_or_else(|| Error::msg("conflict without save_id"))?;
         let Some(local) = cx.local else {
-            // Nothing local to protect: just take the server's.
             return self.download(cx, server_id, op.server_updated_at.clone(), report).await;
         };
-        // Both of these end by writing the server's save to xemu's disk. If it can't be written right
-        // now, find out before the first half: keeping both would otherwise archive another copy of the
-        // local save on the server at every sync while the restore keeps failing.
         if let Some(Plan { kind: Kind::Xbox { image, .. }, .. }) = cx.plan {
             if matches!(self.policy, ConflictPolicy::KeepBoth | ConflictPolicy::ServerWins) {
                 xbox::check_writable(image).map_err(|e| Error::msg(format!("the conflict was not settled: {e}. Close xemu and sync again")))?;
@@ -859,9 +699,7 @@ impl<'a> Syncer<'a> {
             ConflictPolicy::KeepBoth => {
                 let ext = Path::new(&local.file_name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
                 let archive_name = upload_name(&saves::conflict_name(&name_base(cx.rom, cx.plan)), &ext);
-                // 1. preserve the local copy on the server as an archival save (no slot, never paired)
                 self.upload(cx, local, None, archive_name, report).await?;
-                // 2. then adopt the server's version; download() also backs the local save up on disk
                 self.download(cx, server_id, op.server_updated_at.clone(), report).await
             }
             ConflictPolicy::DeviceWins => {
@@ -877,8 +715,6 @@ impl<'a> Syncer<'a> {
         }
     }
 
-    /// The save is now on the server: remember what was exchanged, and let Sigil's state catch up
-    /// (it must not advance before this, or a failed upload would lose the change marker).
     fn record_synced(&mut self, cx: &Cx<'_>, local: &LocalUnit, hash: &str, save_id: Option<i64>, server_updated_at: Option<String>) {
         self.state.save_exchanged(cx.rom.rom_id, &local.emulator, hash, save_id, server_updated_at, local.marked);
         if let (LocalKind::Unit(u), Some(Plan { kind: Kind::Unit(route), .. })) = (&local.kind, cx.plan) {
@@ -887,7 +723,6 @@ impl<'a> Syncer<'a> {
     }
 }
 
-/// `zip` for a zip unit, else nothing: the extension a restored unit is reported under.
 fn extension_of_unit(bytes: &[u8]) -> String {
     if saves::is_zip(bytes) { "zip".into() } else { String::new() }
 }
@@ -923,7 +758,6 @@ mod tests {
     #[test]
     fn a_cached_identity_is_used_while_the_launch_file_and_platform_are_unchanged() {
         let state = state_with(read_as("ngc", "/roms/Game.iso"));
-        // `ngc` and `gc` are the same platform to Sigil, so a RomM that renames the slug is not a new game.
         assert_eq!(cached_identity(&state, &rom("gc", "/roms/Game.iso")).map(|i| i.title_id), Some("T".into()));
     }
 
@@ -935,8 +769,6 @@ mod tests {
 
     #[test]
     fn a_cached_identity_is_dropped_when_the_platform_changes() {
-        // What the saves overview used to miss: it checked the file but not the platform, so a game
-        // moved to another platform kept being described by the reading of the old one.
         let state = state_with(read_as("psp", "/roms/Game.iso"));
         assert!(cached_identity(&state, &rom("psvita", "/roms/Game.iso")).is_none());
     }

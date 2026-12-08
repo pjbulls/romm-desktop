@@ -2,7 +2,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cycleTab, hasTabs } from "./tabs";
 
-/** A page like Settings: a `.main` holding a tab list whose buttons select themselves when clicked. */
 function page(labels: string[], active: number, opts: { insideMain?: boolean } = {}) {
   const wrap = document.createElement("div");
   wrap.className = opts.insideMain === false ? "elsewhere" : "main";

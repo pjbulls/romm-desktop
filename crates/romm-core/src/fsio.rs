@@ -1,87 +1,38 @@
-//! Replacing a file so that a crash, a full disk or a second writer can't leave half of one behind.
-//!
-//! Every file this app replaces in place goes through here: `state.json`, `config.toml`, the token
-//! file, the saves it restores, the emulator settings it patches, and (by `rename_durable`) what a
-//! download was written to first. There used to be a separate copy of this for each of them, and only
-//! one of the copies asked the disk to keep what it had been given (`fsync`), so after a power cut the
-//! rename could survive without the bytes it was meant to put in place.
-//!
-//! The order is the point:
-//!
-//! 1. write the new contents to a temp file beside the destination (same directory, so the rename
-//!    can't cross file systems),
-//! 2. `fsync` the temp file, so its bytes are on the disk before the name points at them,
-//! 3. rename it over the destination, which readers see either as the old file or as the new one,
-//! 4. `fsync` the directory, so the rename itself survives (Unix; Windows has no equivalent in the
-//!    standard library, and a directory can't be opened there the same way).
-//!
-//! A cache is the exception (`write_atomic_cache`): steps 2 and 4 are left out, since what it holds can be
-//! fetched again and is checked when it is read, and a flush for each of hundreds of cover images would
-//! cost more than the images are worth.
-//!
-//! A failure in 1 to 3 is an error, and the temp file is removed. A failure in 4 is not: by then the new
-//! file is in place and visible, so reporting the write as failed would only make a caller redo or
-//! undo something that worked, and some file systems refuse to sync a directory at all.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Writes `bytes` to `dest`, replacing what is there, all or nothing. Creates `dest`'s folder.
-///
-/// The temp file's name is the writer's own (process and counter), not one fixed name per destination:
-/// the desktop app and the CLI both rewrite `state.json` and `config.toml`, and with a shared temp name
-/// the second writer truncated the very file the first one had just renamed into place.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(dest, bytes, Kind::Durable)
 }
 
-/// `write_atomic` for a secret: the temp file is created readable by its owner alone (0600 on Unix)
-/// from the start. Writing the file with the default mode and tightening it afterwards leaves it
-/// readable to other users for a moment. On Windows the file keeps the ACL it inherits from the
-/// user's profile folder, which only the user, administrators and the system can read.
 pub fn write_atomic_private(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(dest, bytes, Kind::Private)
 }
 
-/// `write_atomic` for a file that is only a copy of something that can be fetched again, and that is
-/// checked when it is read (a cover in the image cache): replaced whole or not at all, so a reader never
-/// sees half an image, but not flushed to disk, so after a power cut it may be missing or empty, which
-/// is what that check is for. Not for anything that would be lost.
 pub fn write_atomic_cache(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(dest, bytes, Kind::Cache)
 }
 
-/// What a write promises beyond being all or nothing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// Flushed to disk, before and after the rename.
     Durable,
-    /// `Durable`, and readable by its owner alone from the moment it exists.
     Private,
-    /// Neither: see `write_atomic_cache`.
     Cache,
 }
 
-/// Puts a finished temp file, one the caller wrote beside `dest` (a download, say), in place of `dest`,
-/// with the same guarantees as `write_atomic`: its contents are flushed to disk first, then it is
-/// renamed, then the directory is. The temp file is the caller's, so a failure leaves it where it is.
 pub fn commit(tmp: &Path, dest: &Path) -> io::Result<()> {
-    // Write access, though nothing is written: Windows refuses to flush a handle opened read-only.
     OpenOptions::new().write(true).open(tmp)?.sync_all()?;
     rename_durable(tmp, dest)
 }
 
-/// `rename`, then make the rename itself durable. For a file whose contents are already on disk (a
-/// download that was `sync_all`-ed as it finished); `commit` is for one that is not.
 pub fn rename_durable(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)?;
     sync_parent_dir(to);
     Ok(())
 }
 
-/// A name for a temp file beside `dest` that no other writer, in this process or another, will pick.
 pub(crate) fn unique_temp(dest: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut name = dest.file_name().map(|n| n.to_owned()).unwrap_or_default();
@@ -119,7 +70,6 @@ fn write_with(dest: &Path, bytes: &[u8], kind: Kind) -> io::Result<()> {
 
 fn create_temp(tmp: &Path, private: bool) -> io::Result<File> {
     let mut opts = OpenOptions::new();
-    // `create_new`: a name nobody else can have picked, so finding one there is a bug to report.
     opts.write(true).create_new(true);
     #[cfg(unix)]
     if private {
@@ -131,7 +81,6 @@ fn create_temp(tmp: &Path, private: bool) -> io::Result<File> {
     opts.open(tmp)
 }
 
-/// Asks the disk to keep the directory entry that a rename just made. Best effort, see the module notes.
 #[cfg(unix)]
 fn sync_parent_dir(path: &Path) {
     let dir = match path.parent() {
@@ -179,8 +128,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn syncing_the_folder_of_a_bare_file_name_means_the_current_one_and_cannot_fail_the_caller() {
-        // `parent()` of "x.json" is "", which is not a folder that can be opened. Nothing to assert but
-        // that it neither panics nor reports anything: a directory sync is best effort.
         sync_parent_dir(Path::new("x.json"));
         sync_parent_dir(Path::new("/definitely/not/a/folder/x.json"));
     }
@@ -188,7 +135,6 @@ mod tests {
     #[test]
     fn a_failed_write_does_not_leave_its_temp_file_either() {
         let t = tempfile::tempdir().unwrap();
-        // The destination is a directory, so the rename fails after the temp file was written.
         let dest = t.path().join("a_dir");
         fs::create_dir(&dest).unwrap();
         assert!(write_atomic(&dest, b"x").is_err());
@@ -205,7 +151,6 @@ mod tests {
         write_atomic_private(&p, b"rmm_secret").unwrap();
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0, "no access for group or others");
         assert_eq!(fs::read(&p).unwrap(), b"rmm_secret");
-        // Replacing it keeps it private: the new file is made the same way, not copied from a default one.
         write_atomic_private(&p, b"rmm_other").unwrap();
         assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0);
         assert_eq!(names(t.path()), vec![OsString::from("token")]);
@@ -219,7 +164,6 @@ mod tests {
         write_atomic_cache(&p, b"two").unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"two");
         assert_eq!(names(p.parent().unwrap()), vec![OsString::from("7-abc.jpg")]);
-        // A failed write cleans up like the others.
         let dir = t.path().join("a_dir");
         fs::create_dir(&dir).unwrap();
         assert!(write_atomic_cache(&dir, b"x").is_err());

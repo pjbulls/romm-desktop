@@ -1,19 +1,3 @@
-//! RetroAchievements: merge a game's achievement set with what the user has earned.
-//!
-//! Pure functions over the two RomM responses (no I/O), so the matching rules can be tested
-//! without a server. Where the data comes from is documented in `api/types.rs`.
-//!
-//! ## How earned achievements are matched
-//!
-//! RomM stores an earned achievement as `{ id: <badge name>, date, date_hardcore }`. The `id` is
-//! RetroAchievements' *badge name* (e.g. `"250336"`), **not** the achievement's numeric id, so the
-//! match is against `RaAchievement::badge_id`. Matching on `ra_id` would show nothing as unlocked.
-//!
-//! Badge names are not guaranteed unique within a game: RomM itself notes that achievements can
-//! share a badge image. When several achievements share one, the earned list holds one entry per
-//! *earned* achievement with that badge, so we hand out the entries in display order. The count is
-//! always right; which of the look-alikes is marked is a best guess, because the data can't say.
-
 use std::collections::HashMap;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
@@ -25,13 +9,8 @@ use crate::saves;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RaState {
-    /// A set exists and the user has a RetroAchievements account linked in RomM.
     Ready,
-    /// RomM has no achievement set for this game (not matched to a RetroAchievements game, or
-    /// RetroAchievements has none). Nothing to show.
     NoSet,
-    /// The set exists, but the user hasn't entered a RetroAchievements username in RomM, so we
-    /// can list the achievements but not which are earned.
     NotLinked,
 }
 
@@ -41,14 +20,10 @@ pub struct AchievementView {
     pub title: String,
     pub description: String,
     pub points: i64,
-    /// `progression`, `win_condition`, `missable`, or empty.
     pub kind: String,
     pub earned: bool,
-    /// Earned in hardcore mode.
     pub hardcore: bool,
-    /// RFC 3339 (UTC) when the achievement was earned.
     pub earned_at: Option<String>,
-    /// Server path of the image to show: the coloured badge if earned, the greyed one if not.
     pub badge: Option<String>,
 }
 
@@ -61,25 +36,16 @@ pub struct AchievementsView {
     pub earned_hardcore: u32,
     pub points_total: u32,
     pub points_earned: u32,
-    /// `completed`, `mastered`, `beaten-softcore`, `beaten-hardcore`, or `None`.
     pub award: Option<String>,
-    /// When the most recent achievement was earned (RFC 3339).
     pub last_earned: Option<String>,
-    /// RomM holds no progression for this user at all, so "0 earned" may only mean "never
-    /// fetched". A user with progression who simply hasn't played this game gets `false`.
     pub progress_missing: bool,
     pub achievements: Vec<AchievementView>,
-    /// Set by the app when this came from the on-disk copy because the server was unreachable.
     #[serde(default)]
     pub stale: bool,
-    /// When the app last got this from the server (RFC 3339). Set by the app.
     #[serde(default)]
     pub fetched_at: Option<String>,
 }
 
-/// RetroAchievements timestamps come as `2026-01-02 03:04:05` (UTC), sometimes date-only, and
-/// RomM passes them through untouched. WebKit's `Date.parse` rejects the space-separated form, so
-/// the UI would show raw text. Normalise to RFC 3339; anything unrecognised is returned as-is.
 pub fn normalize_ts(s: &str) -> String {
     let s = s.trim();
     const OUT: &str = saves::ISO_FORMAT;
@@ -99,13 +65,10 @@ pub fn normalize_ts(s: &str) -> String {
     s.to_string()
 }
 
-/// The current time as RFC 3339 (UTC), for `AchievementsView::fetched_at`.
 pub fn now_rfc3339() -> String {
     saves::iso(std::time::SystemTime::now())
 }
 
-/// RomM already sorts by RetroAchievements' "Display Order", but don't depend on it.
-/// Missing values sort last; ties fall back to the achievement id.
 fn sorted_catalog(rom: &RomRa) -> Vec<&RaAchievement> {
     let mut list: Vec<&RaAchievement> = rom.merged_ra_metadata.iter().flat_map(|m| m.achievements.iter()).collect();
     list.sort_by_key(|a| (a.display_order.unwrap_or(i64::MAX), a.ra_id.unwrap_or(i64::MAX)));
@@ -119,7 +82,6 @@ pub fn build(rom: &RomRa, me: &Me) -> AchievementsView {
         me.ra_progression.as_ref()?.results.iter().find(|r| r.rom_ra_id == Some(ra_id))
     });
 
-    // badge name -> earned entries still unclaimed (see module docs on shared badges).
     let mut unclaimed: HashMap<&str, Vec<&RaEarned>> = HashMap::new();
     if let Some(p) = progress {
         for e in &p.earned_achievements {
@@ -204,8 +166,6 @@ mod tests {
 
     #[test]
     fn earned_matches_on_badge_name_not_achievement_id() {
-        // The regression this module exists to prevent: ids differ from badge names, so matching
-        // `earned.id` against `ra_id` would report nothing unlocked.
         let r = rom(json!({"ra_id": 10, "merged_ra_metadata": {"achievements": [ach(9001, "111", 1, 5), ach(9002, "222", 2, 10)]}}));
         let m = user(json!("pj"), json!([{"rom_ra_id": 10, "earned_achievements": [{"id": "222", "date": "2026-01-02 03:04:05"}]}]));
         let v = build(&r, &m);
@@ -228,7 +188,6 @@ mod tests {
 
     #[test]
     fn shared_badge_counts_are_right_even_if_attribution_is_a_guess() {
-        // Three achievements share badge "x"; the user earned two of them.
         let r = rom(json!({"ra_id": 10, "merged_ra_metadata": {"achievements": [ach(1, "x", 1, 1), ach(2, "x", 2, 1), ach(3, "x", 3, 1), ach(4, "y", 4, 1)]}}));
         let m = user(json!("pj"), json!([{"rom_ra_id": 10, "earned_achievements": [
             {"id": "x", "date": "2026-01-01"}, {"id": "x", "date": "2026-01-02"}, {"id": "y", "date": "2026-01-03"}]}]));
@@ -236,7 +195,6 @@ mod tests {
         assert_eq!(v.earned, 3);
         let flags: Vec<bool> = v.achievements.iter().map(|a| a.earned).collect();
         assert_eq!(flags, [true, true, false, true]);
-        // Each earned entry is used once, in order.
         assert_eq!(v.achievements[0].earned_at.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(v.achievements[1].earned_at.as_deref(), Some("2026-01-02T00:00:00Z"));
     }
@@ -277,7 +235,6 @@ mod tests {
         assert_eq!(build(&rom(json!({})), &m).state, RaState::NoSet);
         assert_eq!(build(&rom(json!({"ra_id": 5, "merged_ra_metadata": null})), &m).state, RaState::NoSet);
         assert_eq!(build(&rom(json!({"ra_id": 5, "merged_ra_metadata": {"achievements": []}})), &m).state, RaState::NoSet);
-        // `NoSet` wins over `NotLinked`: with no set there is nothing to link an account for.
         let unlinked = me(json!({"id": 1, "ra_username": null}));
         assert_eq!(build(&rom(json!({})), &unlinked).state, RaState::NoSet);
     }

@@ -27,8 +27,6 @@ export function useGamepad(): PadCtx {
   return c;
 }
 
-// ------------------------------------------------------------------------------- DOM helpers
-
 const FOCUSABLE = "a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex]";
 const TEXT_TYPES = new Set(["text", "search", "password", "url", "email", "tel", ""]);
 const boxOf = (el: Element): Box => {
@@ -38,7 +36,6 @@ const boxOf = (el: Element): Box => {
 const isTextInput = (el: Element | null): el is HTMLInputElement => el instanceof HTMLInputElement && TEXT_TYPES.has(el.type);
 const zoneOf = (el: Element | null) => (!el ? "none" : el.closest("[role=dialog]") ? "dialog" : el.closest(".sidebar") ? "sidebar" : "main");
 
-/** The topmost modal if there is one (drawer, keyboard), else the whole page. */
 function scopeRoot(): HTMLElement {
   const d = document.querySelectorAll<HTMLElement>("[role=dialog]");
   return d.length ? d[d.length - 1] : document.body;
@@ -78,7 +75,6 @@ function defaultFocus(): HTMLElement | null {
   const main = document.querySelector<HTMLElement>(".main");
   const card = main?.querySelector<HTMLElement>(".game-card");
   if (card) return card;
-  // Games are on their way (e.g. just switched platform): wait for them instead of parking focus on the search box.
   if (main?.querySelector(".loading-row")) return null;
   return (
     (main ? focusables(main)[0] : null) ??
@@ -115,7 +111,6 @@ function moveFocus(dir: Dir) {
     if (t) focusEl(t);
     return;
   }
-  // Up/Down never leave the region you're in (menu, page or panel); Left/Right may cross between them.
   const vertical = dir === "up" || dir === "down";
   const zone = zoneOf(ae);
   const cands = focusables(scope)
@@ -123,7 +118,6 @@ function moveFocus(dir: Dir) {
     .map((e) => ({ item: e, box: boxOf(e) }));
   const target = pickNext(boxOf(ae), cands, dir);
   if (target) return focusEl(target);
-  // Nothing further that way: reveal more of the page (this is also what triggers infinite scroll).
   if (dir === "up" || dir === "down") {
     const sp = scrollParent(ae);
     sp?.scrollBy({ top: (dir === "down" ? 1 : -1) * sp.clientHeight * 0.6 });
@@ -147,8 +141,6 @@ function readPads(): { id: string; snap: Snapshot }[] {
     .filter((p): p is Gamepad => !!p && p.connected)
     .map((p) => ({ id: p.id, snap: { buttons: p.buttons.map((b) => b.pressed || b.value > 0.5), axes: Array.from(p.axes) } }));
 }
-
-// ---------------------------------------------------------------------------------- hints
 
 function hintContext(osk: boolean): HintCtx {
   const toasts = document.querySelectorAll(".toast").length > 0;
@@ -196,8 +188,6 @@ function Hints({ ctx, labels }: { ctx: HintCtx; labels: Labels }) {
   );
 }
 
-// -------------------------------------------------------------------------------- provider
-
 export function GamepadProvider({ children }: { children: ReactNode }) {
   const store = useStore();
   const storeRef = useRef(store);
@@ -227,7 +217,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
     setActive(v);
   };
 
-  // Mouse or keyboard use hands control back to normal pointer behaviour.
   useEffect(() => {
     const sleep = () => setActiveBoth(false);
     const onMove = (e: MouseEvent) => { if (Math.abs(e.movementX) + Math.abs(e.movementY) > 0) sleep(); };
@@ -245,7 +234,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // ---- actions
   const closeOsk = () => setOsk(null);
 
   const back = () => {
@@ -325,7 +313,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
       case "back": return back();
       case "x": return storeRef.current.toasts.forEach((t) => storeRef.current.dismiss(t.id));
       case "y": return (document.querySelector<HTMLElement>("[data-testid=search]") ?? document.querySelector<HTMLElement>(".side-filter"))?.focus();
-      // On a page with tabs (Settings) the shoulder buttons move between them; elsewhere, between platforms.
       case "lb": return cycleTab(-1) || cyclePlatform(-1);
       case "rb": return cycleTab(1) || cyclePlatform(1);
       case "lt": return page(-1);
@@ -342,7 +329,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
   const handleRef = useRef(handle);
   handleRef.current = handle;
 
-  // Hints follow focus and DOM changes immediately (the polling loop also refreshes them periodically).
   useEffect(() => {
     if (!enabled) return;
     let t: number | undefined;
@@ -363,7 +349,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
     };
   }, [enabled]);
 
-  // ---- the polling loop
   useEffect(() => {
     if (!enabled) {
       setActiveBoth(false);
@@ -401,8 +386,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      // Never drive the app from a game: ignore the pad while the window is in the background or an
-      // emulator is running, and require a full release afterwards.
       const playing = Object.values(storeRef.current.jobs).some((j) => j.kind === "play" && j.phase === "running");
       const focused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
       if (!pads.length || !focused || playing || document.visibilityState === "hidden") {
@@ -429,7 +412,6 @@ export function GamepadProvider({ children }: { children: ReactNode }) {
       }
     };
 
-    // setInterval rather than requestAnimationFrame so polling isn't throttled when the page isn't composited.
     const id = setInterval(frame, 16);
     return () => clearInterval(id);
   }, [enabled]);

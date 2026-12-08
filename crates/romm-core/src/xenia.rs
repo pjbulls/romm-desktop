@@ -1,31 +1,3 @@
-//! Xenia (Canary) saves: a game's saved-game folder, zipped the way Argosy zips it.
-//!
-//! Sigil reads an Xbox 360 game's title id out of its ROM (`unit::identify`) but has no save layout
-//! for Xenia, so this is the Rust counterpart of Argosy's `Xbox360FolderHandler`. Xenia keeps every
-//! piece of guest content under one root, and a game's saves are a plain folder tree:
-//!
-//! ```text
-//! <content root>/<profile XUID>/<title id>/00000001/<package>/...   saved games
-//!                              <title id>/00000002/...                 DLC (never touched)
-//!                              <title id>/000B0000/...                 title updates (never touched)
-//!                              <title id>/Headers/00000001/<package>.header
-//! ```
-//!
-//! (`ContentManager::ResolvePackageRoot`, `ContentPackageDirectory`.) The upload is a zip of the
-//! `00000001` folder with `00000001/` as its root entry, exactly Argosy's archive, so the two clients
-//! read each other's saves and RomM's content hash of them agrees.
-//!
-//! # The header
-//!
-//! A saved game's *metadata* (title id, content type, display and file name) is not inside that
-//! folder: Xenia keeps it in the sibling `Headers/00000001/<package>.header`. It matters. Xenia's
-//! content enumeration (`ContentManager::ListContent`) skips any package whose header is missing or
-//! lacks a valid magic, so a game's "Load" list would not show a save restored without it. The
-//! archive cannot carry it (that would change its layout and its hash, and break Argosy's pairing),
-//! so on restore a package that has no header gets one in the legacy format Xenia still reads and
-//! then upgrades itself (`XCONTENT_DATA_AGGREGATE`, see [`legacy_header`]). An existing header is
-//! never touched.
-
 use std::fs;
 use std::io::{Cursor, Write};
 use std::path::{Component, Path, PathBuf};
@@ -38,30 +10,17 @@ use crate::error::{Error, Result};
 use crate::saves::{self, is_hex, is_title_id};
 use crate::unit::{self, Identity};
 
-/// The content type folder of saved games (`XContentType::kSavedGame`), and the archive's root.
 pub const SAVED_GAME: &str = "00000001";
 
-/// The config file Canary reads and rewrites in its storage root.
 const CONFIG_NAME: &str = "xenia-canary.config.toml";
-/// Where Xenia keeps a directory package's metadata, next to the content type folders.
 const HEADERS_DIR: &str = "Headers";
-/// Device-wide content (installed DLC, the dashboard) lives under this XUID, not under a profile.
 const MACHINE_XUID: &str = "0000000000000000";
-/// An archive that unpacks to more than this is not a save.
 const MAX_UNPACKED: u64 = 1 << 30;
 
-/// The title id of the game Sigil identified, as Xenia spells it in folder names (8 upper-case hex
-/// digits). Sigil's own save id for an Xbox 360 game is the title id.
 pub fn title_id_of(id: &Identity) -> Option<String> {
     [&id.save_id, &id.title_id].into_iter().find(|s| is_title_id(s)).map(|s| s.to_ascii_uppercase())
 }
 
-// ---------------------------------------------------------------------------------------------
-// Finding the save
-// ---------------------------------------------------------------------------------------------
-
-/// Where Xenia keeps guest content: `Storage.content_root` from its config when set (relative to the
-/// storage root, as Xenia reads it), else `<storage root>/content`.
 pub fn content_root(storage_root: &Path) -> PathBuf {
     configured_content_root(storage_root).unwrap_or_else(|| storage_root.join("content"))
 }
@@ -77,8 +36,6 @@ fn configured_content_root(storage_root: &Path) -> Option<PathBuf> {
     Some(if p.is_absolute() { p } else { storage_root.join(p) })
 }
 
-/// A directory entry of `dir` named `name`, matched exactly first and then without regard to case
-/// (Xenia writes upper-case hex, but a copied or hand-made tree may not).
 fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     let exact = dir.join(name);
     if exact.is_dir() {
@@ -87,7 +44,6 @@ fn child(dir: &Path, name: &str) -> Option<PathBuf> {
     fs::read_dir(dir).ok()?.flatten().find(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) && e.path().is_dir()).map(|e| e.path())
 }
 
-/// The profile folders: 16 hex digits, not the machine's. Argosy skips the machine XUID too.
 fn profile_dirs(content: &Path) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(content) else { return vec![] };
     let mut v: Vec<PathBuf> = rd
@@ -100,12 +56,10 @@ fn profile_dirs(content: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// The newest write among the files under `dir`; `None` when there are none.
 fn newest_file_mtime(dir: &Path) -> Option<SystemTime> {
     WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()).filter_map(|e| e.metadata().ok()?.modified().ok()).max()
 }
 
-/// How recently a profile was used: its newest saved game anywhere, else the folder's own time.
 fn profile_activity(profile: &Path) -> SystemTime {
     let saves = fs::read_dir(profile)
         .into_iter()
@@ -117,8 +71,6 @@ fn profile_activity(profile: &Path) -> SystemTime {
     saves.or_else(|| fs::metadata(profile).ok()?.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH)
 }
 
-/// The saved-game folder of `title_id` that already holds saves. With several profiles it is the one
-/// written most recently (Argosy picks by the newest file, too).
 pub fn find_save_dir(content: &Path, title_id: &str) -> Option<PathBuf> {
     let title = title_id.to_ascii_uppercase();
     profile_dirs(content)
@@ -130,9 +82,6 @@ pub fn find_save_dir(content: &Path, title_id: &str) -> Option<PathBuf> {
         .map(|(_, dir)| dir)
 }
 
-/// Where a downloaded save goes: over the existing saved-game folder, or, for a game never played
-/// here, in the most recently used profile. Never invents a profile: Xenia creates those, and a
-/// folder under an XUID it does not know would be a save nobody can load.
 fn restore_target(content: &Path, title_id: &str) -> Result<PathBuf> {
     let title = title_id.to_ascii_uppercase();
     if let Some(dir) = find_save_dir(content, &title) {
@@ -152,26 +101,14 @@ fn restore_target(content: &Path, title_id: &str) -> Result<PathBuf> {
     Ok(child(&title_dir, SAVED_GAME).unwrap_or_else(|| title_dir.join(SAVED_GAME)))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Collecting
-// ---------------------------------------------------------------------------------------------
-
-/// A saved-game folder, zipped.
 #[derive(Debug, Clone)]
 pub struct Collected {
-    /// The archive that is uploaded.
     pub data: Vec<u8>,
-    /// RomM's `content_hash` of `data`.
     pub content_hash: String,
-    /// Files (not folders) in it.
     pub files: usize,
-    /// When the newest of them was written.
     pub modified: SystemTime,
 }
 
-/// Zips the saved-game folder `dir`: every file as `00000001/<path>`, every folder as an entry of its
-/// own, in name order, exactly as Argosy lays it out. `None` when the folder holds no files (Argosy
-/// refuses to upload an empty archive, too).
 pub fn collect(dir: &Path) -> Result<Option<Collected>> {
     let opts = SimpleFileOptions::default();
     let mut zw = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -204,15 +141,10 @@ pub fn collect(dir: &Path) -> Result<Option<Collected>> {
     Ok(Some(Collected { data, content_hash, files, modified: modified.unwrap_or_else(SystemTime::now) }))
 }
 
-/// `a/b/c` for a relative path, or `None` if any part is not valid UTF-8.
 fn rel_name(rel: &Path) -> Option<String> {
     let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
     Some(parts?.join("/"))
 }
-
-// ---------------------------------------------------------------------------------------------
-// Restoring
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct Entry {
@@ -221,9 +153,6 @@ struct Entry {
     data: Vec<u8>,
 }
 
-/// Reads a saved-game archive fully into memory, refusing anything that is not one: a root other
-/// than `00000001` (a Sigil unit, an older romm-desktop bundle, another emulator's save), a path
-/// that escapes it, no files at all, or an absurd size.
 fn read_archive(bytes: &[u8]) -> Result<Vec<Entry>> {
     read_archive_within(bytes, saves::MAX_ARCHIVE_ENTRIES, MAX_UNPACKED)
 }
@@ -269,20 +198,13 @@ fn read_archive_within(bytes: &[u8], max_entries: usize, max_bytes: u64) -> Resu
     Ok(out)
 }
 
-/// What a restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
-    /// The saved-game folder that now holds the save.
     pub dir: PathBuf,
     pub files: usize,
-    /// Packages that had no metadata header and were given one (see the module docs).
     pub headers_written: usize,
 }
 
-/// Replaces `title_id`'s saved-game folder with the archive's contents. The whole folder is the save,
-/// so files the archive lacks are removed, as Argosy does. The new tree is built beside the old one
-/// and swapped in, so a failure part-way leaves the old save as it was. The caller keeps a copy of
-/// what was there (the sync engine backs it up first).
 pub fn restore(content: &Path, title_id: &str, bytes: &[u8]) -> Result<Restored> {
     if !is_title_id(title_id) {
         return Err(Error::msg(format!("\"{title_id}\" is not an Xbox 360 title id")));
@@ -334,8 +256,6 @@ pub fn restore(content: &Path, title_id: &str, bytes: &[u8]) -> Result<Restored>
     Ok(Restored { dir: target, files, headers_written })
 }
 
-/// Gives every directory package under `saved` that has no metadata header one. `saved` is
-/// `<title>/00000001`; the headers live in `<title>/Headers/00000001/<package>.header`.
 fn ensure_headers(saved: &Path, title_id: &str) -> Result<usize> {
     let Some(title_dir) = saved.parent() else { return Ok(0) };
     let Ok(tid) = u32::from_str_radix(title_id, 16) else { return Ok(0) };
@@ -358,29 +278,6 @@ fn ensure_headers(saved: &Path, title_id: &str) -> Result<usize> {
     Ok(written)
 }
 
-// ---------------------------------------------------------------------------------------------
-// The metadata header
-// ---------------------------------------------------------------------------------------------
-
-/// `XCONTENT_DATA_AGGREGATE` + the 4-byte licence mask that follows it: the header format older
-/// Xenia wrote and `ContentPackageDirectory::ReadContentHeaderFile` still reads (any file smaller
-/// than a full STFS header and at least this big). Xenia turns it into a full header itself the next
-/// time the package is mounted. Big-endian throughout, laid out as in `xcontent.h`:
-///
-/// | offset | size  | field                                                        |
-/// |--------|-------|--------------------------------------------------------------|
-/// | 0x000  | 4     | `device_id`                                                  |
-/// | 0x004  | 4     | `content_type` (1 = saved game)                              |
-/// | 0x008  | 0x100 | `display_name`, UTF-16BE, zero padded                        |
-/// | 0x108  | 42    | `file_name`, NUL padded: the package's folder name           |
-/// | 0x132  | 2     | padding                                                      |
-/// | 0x138  | 8     | `xuid` (left 0, as for a game's own request)                 |
-/// | 0x140  | 4     | `title_id`                                                   |
-/// | 0x148  | 4     | licence mask (0)                                             |
-///
-/// The game's own display name for the save is not known here, so the folder name stands in for it;
-/// it is what Xenia hands back to the game as the package's file name that matters for opening it.
-/// `None` when `package` does not fit the 42-byte file name field.
 pub fn legacy_header(title_id: u32, package: &str) -> Option<Vec<u8>> {
     const FILE_NAME_AT: usize = 0x108;
     const FILE_NAME_LEN: usize = 42;
@@ -390,14 +287,12 @@ pub fn legacy_header(title_id: u32, package: &str) -> Option<Vec<u8>> {
     const SIZE: usize = 0x148 + 4;
 
     let name = package.as_bytes();
-    // Keep a NUL after it: `file_name()` stops at one, and a full field would run into the padding.
     if name.is_empty() || name.len() >= FILE_NAME_LEN {
         return None;
     }
     let mut b = vec![0u8; SIZE];
     b[0..4].copy_from_slice(&1u32.to_be_bytes());
     b[4..8].copy_from_slice(&1u32.to_be_bytes());
-    // Leave the last code unit zero: some games read the display name until two NULs.
     for (i, unit) in package.encode_utf16().take(DISPLAY_CHARS - 1).enumerate() {
         let at = DISPLAY_AT + i * 2;
         b[at..at + 2].copy_from_slice(&unit.to_be_bytes());
@@ -447,8 +342,6 @@ mod tests {
         write(&c, &format!("{XUID}/{TITLE}/00000001/SAVE1/__thumbnail.png"), b"PNG");
         c
     }
-
-    // -------- finding --------
 
     #[test]
     fn content_lives_under_the_storage_root_unless_the_config_moves_it() {
@@ -510,8 +403,6 @@ mod tests {
         assert!(find_save_dir(&c, TITLE).unwrap().starts_with(c.join(b)));
     }
 
-    // -------- collecting --------
-
     #[test]
     fn the_archive_is_rooted_at_00000001_like_argosys() {
         let t = tempfile::tempdir().unwrap();
@@ -523,8 +414,6 @@ mod tests {
         assert!(saves::is_zip(&got.data));
     }
 
-    /// The hash RomM computes is over entry names and contents, so what Argosy would have produced
-    /// for the same folder hashes the same however it was compressed or ordered.
     #[test]
     fn it_hashes_like_an_archive_argosy_built_for_the_same_folder() {
         let t = tempfile::tempdir().unwrap();
@@ -557,15 +446,12 @@ mod tests {
         assert!(collect(&dir).unwrap().is_none());
     }
 
-    // -------- restoring --------
-
     #[test]
     fn a_save_round_trips_to_the_same_hash() {
         let t = tempfile::tempdir().unwrap();
         let c = content_with_save(t.path());
         let sent = collect(&find_save_dir(&c, TITLE).unwrap()).unwrap().unwrap();
 
-        // A second machine: it has a profile (Xenia made it) but no save yet.
         let u = tempfile::tempdir().unwrap();
         fs::create_dir_all(u.path().join(format!("content/{XUID}"))).unwrap();
         let r = restore(&u.path().join("content"), TITLE, &sent.data).unwrap();
@@ -589,7 +475,6 @@ mod tests {
         assert!(!r.dir.join("STALE").exists(), "the archive is the whole save");
         assert_eq!(fs::read(c.join(format!("{XUID}/{TITLE}/00000002/DLC/pack.bin"))).unwrap(), b"dlc");
         assert_eq!(fs::read(c.join(format!("{XUID}/{TITLE}/000B0000/TU/update"))).unwrap(), b"tu");
-        // No staging leftovers beside it.
         let left: Vec<_> = fs::read_dir(r.dir.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(left.iter().all(|n| !n.contains("romm-")), "{left:?}");
     }
@@ -640,8 +525,6 @@ mod tests {
         assert!(restore(&c, "NOTHEX!!", &zip_of(&[("00000001/S/f", Some(b"x"))])).is_err());
     }
 
-    // -------- headers --------
-
     fn header_path(c: &Path, pkg: &str) -> PathBuf {
         c.join(format!("{XUID}/{TITLE}/Headers/00000001/{pkg}.header"))
     }
@@ -678,8 +561,6 @@ mod tests {
         assert!(names(&got.data).iter().all(|n| n.starts_with("00000001/") && !n.contains("header")), "{:?}", names(&got.data));
     }
 
-    /// Byte-level check against `XCONTENT_DATA_AGGREGATE` in xcontent.h (offsets compiled and checked
-    /// against Xenia's own static_asserts: size 0x148, xuid 0x138, title_id 0x140).
     #[test]
     fn the_legacy_header_matches_xenias_struct_layout() {
         let h = legacy_header(0x4D5307E6, "SAVE1").unwrap();
@@ -700,8 +581,6 @@ mod tests {
         assert!(legacy_header(1, &"x".repeat(41)).is_some());
         assert!(legacy_header(1, &"x".repeat(42)).is_none());
         assert!(legacy_header(1, "").is_none());
-        // The field counts bytes, not characters: 20 two-byte letters fit, 21 do not. The display name
-        // is UTF-16BE, so each of them is one code unit there.
         let h = legacy_header(1, &"é".repeat(20)).unwrap();
         assert_eq!(&h[8..12], &[0x00, 0xE9, 0x00, 0xE9]);
         assert_eq!(&h[0x108..0x10A], "é".as_bytes());
@@ -720,7 +599,6 @@ mod tests {
     fn an_archive_that_unpacks_to_too_much_is_refused_across_its_files() {
         let big = vec![7u8; 600];
         let a = zip_of(&[("00000001/a", Some(&big)), ("00000001/b", Some(&big))]);
-        // 600 + 600 > 1000, though neither is alone.
         let err = read_archive_within(&a, 100, 1000).unwrap_err().to_string();
         assert!(err.contains("unpacks to more than"), "{err}");
         assert_eq!(read_archive_within(&a, 100, 1200).unwrap().len(), 2, "exactly the budget is allowed");

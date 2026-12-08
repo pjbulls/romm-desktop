@@ -1,8 +1,3 @@
-//! Emulator settings, all the way to a running process: a launch is prepared the way the app and the
-//! CLI prepare it, the chosen settings are applied, and a stand-in emulator (a shell script) is
-//! actually run. The script records the arguments it was started with and takes a copy of its
-//! settings file at the moment it starts, which is how these tests know that a setting reached the
-//! emulator, and that a file was changed *before* the emulator looked at it and not after.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -75,22 +70,18 @@ async fn pcsx2_sees_its_edited_settings_file_from_the_first_instant_and_the_orig
 
     let r = Resolver { cfg: &cfg, os: Os::Linux, pctx: PathCtx { home: Some(t.path().into()), xdg_config: Some(cfg_home), ..Default::default() } };
     let mut p = r.prepare(&rom("ps2", "game.iso")).unwrap();
-    // Preparing a launch must not have written anything yet.
     assert!(std::fs::read_to_string(&ini).unwrap().contains("upscale_multiplier = 1"));
 
     let backups = t.path().join("backups");
     assert!(p.tuning.apply(&backups).is_empty());
     assert!(p.command.status().await.unwrap().success());
 
-    // What the emulator saw at start-up: only the one value changed, everything else as it was.
     assert_eq!(
         std::fs::read_to_string(&seen).unwrap(),
         "[UI]\nSetupWizardIncomplete = false\n\n[EmuCore/GS]\nupscale_multiplier = 4\nVsync = 0\n"
     );
-    // The flag goes ahead of PCSX2's own `-- <game>`, so the game is still the one thing after it.
     let args: Vec<String> = std::fs::read_to_string(&args_out).unwrap().lines().map(String::from).collect();
     assert_eq!(args, ["-fullscreen", "-batch", "--", "/r/game.iso"]);
-    // And the file as PCSX2 itself wrote it is kept.
     let kept = std::fs::read_to_string(backups.join("pcsx2/PCSX2.ini.orig")).unwrap();
     assert!(kept.contains("upscale_multiplier = 1"), "{kept}");
 }
@@ -145,7 +136,6 @@ async fn a_retroarch_core_option_lands_in_the_per_core_file_retroarch_will_read(
     assert!(p.tuning.apply(&t.path().join("backups")).is_empty());
     assert!(p.command.status().await.unwrap().success());
 
-    // RetroArch gets its options file seeded from the global one, so the user's other option stays.
     assert_eq!(
         std::fs::read_to_string(&seen).unwrap(),
         "reicast_cable_type = \"VGA\"\nreicast_internal_resolution = \"1920x1440\"\n"

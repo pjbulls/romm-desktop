@@ -26,7 +26,6 @@ impl Error {
     pub fn msg(s: impl Into<String>) -> Self {
         Error::Msg(s.into())
     }
-    /// HTTP status if this error came from the server.
     pub fn status(&self) -> Option<u16> {
         match self {
             Error::Status { status, .. } => Some(*status),
@@ -34,16 +33,6 @@ impl Error {
         }
     }
 
-    /// What of this error may go in the diagnostics log (see `diagnostics`), which holds counts and
-    /// timings and "never names or addresses". Write an error there with this and never with `Display`:
-    /// that is for the person looking at the screen, and carries a good deal more. A `Status` has the
-    /// address that was asked and the first 500 bytes of what the server answered, an `Http` error has the
-    /// address as well, a `Json` one the value that was not what it should be (a game's name, say) and a
-    /// `Toml` one the line of the file.
-    ///
-    /// What is kept is which kind of failure it was, and the status when the server gave one. A `Msg` is
-    /// kept whole: it is this program's own wording, and the ones that a call to the server makes are fixed
-    /// text ("the server did not answer within 60 seconds"). Do not log one that has a name in it.
     pub fn for_log(&self) -> String {
         use serde_json::error::Category;
         match self {
@@ -67,7 +56,6 @@ impl Error {
     }
 }
 
-/// How a `reqwest` failure went, in words that have no address in them (`Display` for one names the URL).
 fn http_kind(e: &reqwest::Error) -> &'static str {
     if e.is_timeout() {
         "timed out"
@@ -92,7 +80,6 @@ fn http_kind(e: &reqwest::Error) -> &'static str {
 mod tests {
     use super::*;
 
-    // What each of these carries in its `Display`, and `for_log` must not.
     const HOST: &str = "romm.lan:8080";
     const NAME: &str = "Super Mario World";
 
@@ -113,7 +100,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_network_error_is_logged_without_the_address_it_was_made_to() {
-        // Nothing listens on port 1: the connection is refused at once.
         let e: Error = reqwest::Client::new().get("http://127.0.0.1:1/api/roms/Zelda").send().await.unwrap_err().into();
         assert_eq!(assert_clean(&e, &["127.0.0.1", "Zelda"]), "network error: could not connect");
     }
@@ -127,7 +113,6 @@ name", "x").build().unwrap_err().into();
 
     #[test]
     fn a_json_error_is_logged_without_the_value_the_server_sent() {
-        // The kind a game's name ends up in: a field of the wrong type quotes what it found.
         let e: Error = serde_json::from_str::<i64>(&format!("\"{NAME}\"")).unwrap_err().into();
         assert_eq!(assert_clean(&e, &[NAME]), "invalid JSON (unexpected value, line 1 column 19)");
         let e: Error = serde_json::from_str::<serde_json::Value>("{").unwrap_err().into();

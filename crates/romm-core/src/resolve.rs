@@ -1,6 +1,3 @@
-//! Turning config + a platform into "this emulator, installed here, data lives there, run this command".
-//! Shared by the CLI and the desktop app.
-
 use std::path::PathBuf;
 
 use tokio::process::Command;
@@ -17,15 +14,9 @@ use crate::state::LocalRom;
 use crate::sync::EmuEnv;
 use crate::platforms;
 
-/// Why a game can't be synced on this machine. The two are kept apart because a caller syncing
-/// everything has different things to say about them: with no emulator set for a platform there is
-/// nothing here to keep its saves, which is not worth a word; an emulator that is set but can't be
-/// used is a problem the user will want to hear about.
 #[derive(Debug)]
 pub enum Unsyncable {
-    /// No emulator is set for the game's platform.
     NoEmulator(String),
-    /// One is set, but it isn't installed or its data folder can't be worked out.
     Unavailable(String),
 }
 
@@ -46,8 +37,6 @@ pub struct Prepared {
     pub env: EmuEnv,
     pub installed: Installed,
     pub command: Command,
-    /// The emulator settings chosen for this launch. Its arguments are already on `command`; its
-    /// file edits are not made until `Tuning::apply` is called, just before the emulator starts.
     pub tuning: Tuning,
 }
 
@@ -66,13 +55,11 @@ impl<'a> Resolver<'a> {
         )
     }
 
-    /// Which emulator profile plays this RomM platform.
     pub fn emulator_for(&self, slug: &str) -> Result<String> {
         platforms::emulator_for(slug, &self.cfg.platform_emulators)
             .ok_or_else(|| Error::msg(format!("no emulator is configured for platform '{slug}'")))
     }
 
-    /// Profile + where it's installed + where its data lives.
     pub fn emu_env(&self, emu_id: &str) -> Result<(EmuEnv, Installed)> {
         let profile = profiles::get(emu_id).ok_or_else(|| Error::msg(format!("unknown emulator '{emu_id}'")))?;
         let installed = self.installed(&profile).ok_or_else(|| {
@@ -85,15 +72,11 @@ impl<'a> Resolver<'a> {
         Ok((EmuEnv { profile, data_root: root.path, retroarch: retro, core: None, xdg_config: pctx.xdg_config.clone() }, installed))
     }
 
-    /// The libretro core chosen for a platform: the user's override, else the default. Named the way
-    /// RomM and Argosy name it (`snes9x`, never `snes9x_libretro.so`).
     pub fn retroarch_core_name(&self, slug: &str) -> Option<String> {
         let name = self.cfg.retroarch_cores.get(slug).map(String::as_str).or_else(|| retroarch::default_core(slug))?;
         Some(retroarch::core_slug(name))
     }
 
-    /// `emu_env` for the emulator that plays `slug`, with the RetroArch core filled in, so what a
-    /// game's save is (and what RomM is told it came from) can be worked out.
     pub fn env_for_platform(&self, slug: &str) -> Result<(EmuEnv, Installed)> {
         let (mut env, installed) = self.emu_env(&self.emulator_for(slug)?)?;
         if env.retroarch.is_some() {
@@ -102,13 +85,11 @@ impl<'a> Resolver<'a> {
         Ok((env, installed))
     }
 
-    /// The emulator environment for syncing a game on `slug`, or why it can't be synced here.
     pub fn env_for_sync(&self, slug: &str) -> std::result::Result<EmuEnv, Unsyncable> {
         self.emulator_for(slug).map_err(|e| Unsyncable::NoEmulator(e.to_string()))?;
         self.env_for_platform(slug).map(|(env, _)| env).map_err(|e| Unsyncable::Unavailable(e.to_string()))
     }
 
-    /// Everything needed to launch an installed game.
     pub fn prepare(&self, rom: &LocalRom) -> Result<Prepared> {
         let emu_id = self.emulator_for(&rom.platform_slug)?;
         let (env, installed) = self.env_for_platform(&rom.platform_slug)?;
@@ -131,7 +112,6 @@ impl<'a> Resolver<'a> {
             &self.cfg.emulator_settings,
             &PlanCtx { data_root: &env.data_root, config_root: &config_root, retroarch: env.retroarch.as_ref(), core: env.core.as_deref() },
         );
-        // The app's settings go first, so an argument the user typed by hand still has the last word.
         let mut extra = tuning.args.clone();
         extra.extend(self.cfg.extra_args.get(&emu_id).cloned().unwrap_or_default());
         let command = launch::build_command(&env.profile, &installed, &rom.launch_path, core.as_deref(), &extra)?;
@@ -168,7 +148,6 @@ mod tests {
         assert!(matches!(none, Unsyncable::NoEmulator(_)), "{none:?}");
         assert!(none.to_string().contains("no-such-platform"), "{none}");
 
-        // Xenia has no fixed install place on Linux, so with no path chosen it isn't found.
         let missing = r.env_for_sync("xbox360").unwrap_err();
         assert!(matches!(missing, Unsyncable::Unavailable(_)), "{missing:?}");
         assert!(missing.to_string().contains("was not found"), "{missing}");
@@ -191,8 +170,6 @@ mod tests {
         assert!(p.env.data_root.ends_with("cfg/ppsspp/PSP"), "{:?}", p.env.data_root);
     }
 
-    /// Where Dolphin's config may be is part of what the resolver knows about the machine, and is
-    /// handed on with the rest of the environment; nothing after it asks the real one.
     #[test]
     fn an_emulator_environment_carries_the_xdg_config_folder_the_resolver_was_given() {
         let t = tempfile::tempdir().unwrap();
@@ -208,8 +185,6 @@ mod tests {
         assert_eq!(none.emu_env("dolphin").unwrap().0.xdg_config, None);
     }
 
-    /// The app's emulator settings reach the command line ahead of the user's own extra args (so a
-    /// hand-typed flag still wins), and nothing is written to disk by preparing a launch.
     #[test]
     fn chosen_emulator_settings_come_before_the_users_own_args_and_preparing_writes_nothing() {
         let t = tempfile::tempdir().unwrap();
@@ -252,8 +227,6 @@ mod tests {
         assert!(!args.iter().any(|a| a == "-C"), "{args:?}");
     }
 
-    /// The reported case, through the entry point the app and CLI use: a game installed before this
-    /// was handled has the playlist stored as its launch file, and Xenia must still get disc 1.
     #[test]
     fn a_multi_disc_xbox_360_game_installed_with_its_playlist_launches_on_disc_1() {
         let t = tempfile::tempdir().unwrap();

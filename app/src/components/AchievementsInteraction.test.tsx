@@ -22,7 +22,6 @@ const ach = (id: number, title: string, description: string, over: Partial<Achie
   id, title, description, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
 });
 
-/** Twelve, so the preview (8) matters. Missable: 3, 7, 10 (7 is earned). "boss" appears in 2, 3 and 11. */
 const SET: Achievement[] = [
   ach(1, "First Steps", "Leave the village"),
   ach(2, "Boss Rush", "Beat every boss in one run"),
@@ -162,7 +161,6 @@ describe("searching and filtering achievements in the panel", () => {
   });
 });
 
-/** Progression: 1 (earned), 2. Win condition: 3 (shown with the progression ones). Missable: 4, 5 (earned). Six in all, so the preview (8) never hides any. */
 const KIND_SET: Achievement[] = [
   ach(1, "Reach the Castle", "Get to the gates", { kind: "progression", earned: true }),
   ach(2, "Cross the Bridge", "Get over the river", { kind: "progression" }),
@@ -390,7 +388,6 @@ describe("Escape in the search box", () => {
       expect(input.value).toBe("");
       expect(rows()).toBe(8);
       expect(closes).not.toHaveBeenCalled();
-      // With nothing left to clear, Escape goes on to close the panel as usual.
       await escape(input);
       expect(closes).toHaveBeenCalledTimes(1);
     } finally {

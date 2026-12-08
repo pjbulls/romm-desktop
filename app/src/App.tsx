@@ -29,17 +29,12 @@ export default function App() {
   useEffect(() => {
     if (!status?.loggedIn) return;
     loadPlatforms();
-    // Load the whole library now, so the first list is ready, and count games in the sidebar once
-    // it is (until then the server's count of files is shown). A failure surfaces in the list.
     api.loadLibrary().then(loadPlatforms).catch(() => {});
   }, [status?.loggedIn, loadPlatforms]);
 
-  // Platforms the user hid from the game browser are left out of the sidebar (and its counts); the Emulators
-  // page gets the whole list so they can be shown again. A hidden platform that is open has nothing left to show.
   const shownPlatforms = useMemo(() => visiblePlatforms(platforms), [platforms]);
   const hiddenCount = useMemo(() => hiddenPlatformCount(platforms), [platforms]);
   useEffect(() => { setView((v) => viewAfterPlatformsChange(v, platforms)); }, [platforms]);
-  // Shown at once, as the sidebar can't wait for the RomM server to be asked for the platform list again.
   const setPlatformHidden = useCallback((slug: string, hidden: boolean) => setPlatforms((ps) => withHidden(ps, slug, hidden)), []);
 
   if (fatal) return <div className="center-screen"><div className="card"><h1>Something went wrong</h1><p className="error-text">{fatal}</p></div></div>;

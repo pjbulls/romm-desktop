@@ -1,5 +1,3 @@
-//! `romm`: command-line front end for romm-core. The future Tauri UI calls the same core functions.
-
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -162,7 +160,6 @@ impl App {
     }
 
     fn state(&self) -> Result<State> {
-        // A state from before servers were recorded is that of the one signed in to.
         Ok(State::load_for(&self.dirs.state_file(), self.cfg.server_url.as_deref())?)
     }
 
@@ -194,7 +191,6 @@ fn progress_printer(label: String) -> impl FnMut(u64, Option<u64>) {
     }
 }
 
-/// Which kind of sync a report is about; it decides the wording.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Saves,
@@ -308,10 +304,6 @@ async fn main() -> Result<()> {
             let credentials = Credentials::from_inputs(code.as_deref(), token.as_deref())?;
             let connected = login::connect(&server, credentials, insecure).await?;
             let client = &connected.client;
-            // The records are of one server: a different one than they are of starts them afresh. They are
-            // read before the configuration moves on, so that a state that records none is taken to be the
-            // server this was signed in to until now. Records that can't be read are their own problem, and
-            // no reason not to sign in.
             let mut state = match app.state() {
                 Ok(state) => Some(state),
                 Err(e) => {
@@ -331,9 +323,6 @@ async fn main() -> Result<()> {
         }
 
         Cmd::Logout => {
-            // Like the app: the connection is dropped whatever becomes of the token, but a token that
-            // could not be removed (a keychain that is locked or out of reach) is said so, since it is
-            // still a working credential on the server.
             match login::sign_out(&app.dirs, &mut app.cfg)? {
                 None => println!("Signed out: the saved token has been removed."),
                 Some(warning) => {
@@ -439,8 +428,6 @@ async fn main() -> Result<()> {
             let st_opts = app.state_opts(no_states);
             let backups = app.dirs.backups_dir();
             let cx = SyncCtx { client: &c, device_id: &device, backup_dir: &backups, policy: app.policy(on_conflict), states: st_opts.as_ref() };
-            // Settings chosen in the desktop app (Emulators & BIOS → Emulator settings) apply here
-            // too, written just before the emulator starts, as the app does.
             let out = session::play(&cx, &mut state, &app.dirs.state_file(), &rom, &env, cmd, || {
                 for note in tuning.apply(&app.dirs.emulator_config_backups()) {
                     println!("({note})");
@@ -486,11 +473,8 @@ async fn main() -> Result<()> {
             let ctx = SyncCtx { client: &c, device_id: &device, backup_dir: &backups, policy: app.policy(on_conflict), states: state_opts.as_ref() };
             let mut any_failed = false;
             for rom in roms {
-                // What the outcomes mean is decided in `session::sync_installed`, for the app as well.
                 let outcome = session::sync_installed(&ctx, &resolver, &mut state, &rom).await;
                 match &outcome {
-                    // Nothing here keeps this platform's saves, so in a sweep there is nothing to say; a game
-                    // that was asked for by name gets told why nothing happened.
                     GameOutcome::NothingToSync(why) if rom_id.is_some() => println!("{}: nothing to sync ({why})", rom.name),
                     GameOutcome::NothingToSync(_) => {}
                     GameOutcome::Skipped(why) => println!("{}: skipped ({why})", rom.name),
@@ -504,7 +488,6 @@ async fn main() -> Result<()> {
                     }
                 }
                 any_failed |= outcome.failed();
-                // Whatever was exchanged is recorded whether or not all of it worked, or the next sync would repeat it.
                 state.save(&app.dirs.state_file())?;
             }
             if any_failed {

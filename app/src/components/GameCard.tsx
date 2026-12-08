@@ -11,7 +11,6 @@ function hue(s: string): number {
   return h;
 }
 
-/** Cover art loads only once the card scrolls near the viewport. */
 export function Cover({ game, className = "" }: { game: Game; className?: string }) {
   const holder = useRef<HTMLDivElement | null>(null);
   const [src, setSrc] = useState<string | null>(null);
@@ -44,7 +43,6 @@ export function Cover({ game, className = "" }: { game: Game; className?: string
 
 export function GameCard({ game, platformName, onOpen }: { game: Game; platformName?: string; onOpen: (g: Game) => void }) {
   const { jobs, installed } = useStore();
-  // A game is installed when any of its versions is, and busy when any of them is.
   const job = copyIds(game).map((id) => jobs[id]).find(Boolean);
   const isInstalled = isGameInstalled(game, installed);
   const versions = versionCountText(game);

@@ -1,7 +1,3 @@
-//! Keeping xemu and this crate off the same disk image. The first group runs on every platform
-//! (Windows and Linux alike); the second needs a real QEMU process and runs on Linux, skipping where
-//! `qemu-io` is not installed.
-
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -29,8 +25,6 @@ fn tiny_save(id: &str) -> Vec<u8> {
     z.finish().unwrap().into_inner()
 }
 
-// ---- every platform ---------------------------------------------------------------------------
-
 #[test]
 fn a_held_image_is_seen_as_in_use_by_everyone_else_and_is_free_again_afterwards() {
     let t = tempfile::tempdir().unwrap();
@@ -43,7 +37,6 @@ fn a_held_image_is_seen_as_in_use_by_everyone_else_and_is_free_again_afterwards(
     let e = open_exclusive(&img).unwrap_err().to_string();
     assert!(e.contains("open in another program"), "a second writer is refused: {e}");
     assert!(check_writable(&img).is_err());
-    // Reading is still allowed (the sync engine decides for itself not to trust it).
     FileHdd::open(&img).expect("others can still read an image someone is writing");
 
     drop(held);
@@ -73,7 +66,6 @@ fn an_interrupted_write_is_not_undone_underneath_a_program_that_has_the_image_op
     let img = copy_fixture(t.path(), "hdd-v3.qcow2");
     let original = std::fs::read(&img).unwrap();
 
-    // A write that died half way (the process is gone; the journal is what is left).
     let mut disk = Qcow2::new(std::fs::OpenOptions::new().read(true).write(true).open(&img).unwrap()).unwrap();
     disk.begin(Some(&journal_path(&img))).unwrap();
     disk.write_at(E_START, &[9u8; 100_000]).unwrap();
@@ -81,7 +73,6 @@ fn an_interrupted_write_is_not_undone_underneath_a_program_that_has_the_image_op
     let damaged = std::fs::read(&img).unwrap();
     assert_ne!(damaged, original);
 
-    // Somebody has the image open now: putting the old bytes back under it would corrupt it.
     let held = open_exclusive(&img).unwrap();
     let e = recover_journal(&img).unwrap_err().to_string();
     assert!(e.contains("in use"), "{e}");
@@ -93,8 +84,6 @@ fn an_interrupted_write_is_not_undone_underneath_a_program_that_has_the_image_op
 }
 
 const E_START: u64 = romm_core::xbox::E_OFFSET;
-
-// ---- a real QEMU (Linux) ----------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 mod with_qemu {
@@ -111,7 +100,6 @@ mod with_qemu {
         }
         let qemu = QemuHolder::start(&img).expect("qemu-io is installed, so it starts");
 
-        // What xemu would be doing: the image is open read-write in QEMU.
         assert!(image_in_use(&img).is_some());
         assert!(check_writable(&img).is_err());
         let e = import_save(&img, "4D530004", &tiny_save("4D530004")).unwrap_err().to_string();

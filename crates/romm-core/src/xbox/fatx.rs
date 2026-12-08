@@ -1,27 +1,3 @@
-//! A FATX reader and writer (the original Xbox's FAT variant).
-//!
-//! Layout, as implemented by libfatx (the reference implementation) and documented by the
-//! Xbox homebrew community:
-//!
-//! ```text
-//! partition + 0x0000   superblock (4 KiB): "FATX", volume id, sectors/cluster, root cluster
-//! partition + 0x1000   the FAT: one 16-bit (FATX16) or 32-bit (FATX32) entry per cluster
-//! then                 the file area. Cluster 1 is its first cluster and the root directory
-//! ```
-//!
-//! FAT16 is used while the FAT has fewer than 0xFFF0 entries, FAT32 otherwise; the FAT is rounded
-//! up to 4 KiB. A directory is a chain of clusters of 64-byte entries; a first byte of `0x00` or
-//! `0xFF` ends the directory, `0xE5` marks a deleted entry that must be skipped, not stopped at.
-//!
-//! The partition *size* is not stored on disk but fixes where the file area starts, so callers
-//! must supply the right one (see `XboxHdd`).
-//!
-//! Writing mirrors libfatx: a new cluster is marked end-of-chain at once, new directory clusters are
-//! filled with `0xFF` (the console's end-of-directory marker), a new entry that takes the end marker's
-//! slot moves the marker one slot on (so stale entries after it stay hidden), and deleting marks the
-//! entry `0xE5` and frees its chain. The FAT is held in memory while writing and written back in
-//! 4 KiB pages by `flush_fat`. Timestamps use the console's 2000 epoch.
-
 use std::collections::{BTreeSet, HashSet};
 
 use chrono::{Datelike, Local, Timelike};
@@ -41,12 +17,10 @@ fn err(msg: impl Into<String>) -> XboxError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntry {
-    /// Raw bytes mapped one-to-one to chars (Latin-1), so nothing is lost or invented.
     pub name: String,
     pub attributes: u8,
     pub first_cluster: u32,
     pub size: u32,
-    /// When the console last wrote it (its own clock, local time).
     pub modified: FatxTime,
 }
 
@@ -62,10 +36,8 @@ pub struct Fatx<D> {
     bytes_per_cluster: u64,
     fat16: bool,
     fat_size: u64,
-    /// The whole FAT, while a write is in progress.
     fat: Option<FatCache>,
     area_offset: u64,
-    /// Highest valid data cluster number (clusters are numbered from 1).
     max_cluster: u32,
     root: u32,
 }
@@ -150,7 +122,6 @@ impl<D: BlockRead> Fatx<D> {
             let mut b = [0u8; 2];
             self.dev.read_at(at, &mut b)?;
             let v = u16::from_le_bytes(b) as u32;
-            // 0xFFF0.. is reserved / end-of-chain in FAT16; widen to the FAT32 values so one rule serves both.
             Ok(if v >= 0xFFF0 { 0xFFFF_0000 | v } else { v })
         } else {
             let mut b = [0u8; 4];
@@ -159,8 +130,6 @@ impl<D: BlockRead> Fatx<D> {
         }
     }
 
-    /// The clusters of the chain starting at `first`, validated: no loops, no free or reserved
-    /// links, nothing outside the volume.
     pub fn chain(&mut self, first: u32) -> XboxResult<Vec<u32>> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
@@ -182,7 +151,6 @@ impl<D: BlockRead> Fatx<D> {
         }
     }
 
-    /// How many clusters are free.
     pub fn free_clusters(&mut self) -> XboxResult<u64> {
         let mut n = 0;
         for c in 1..=self.max_cluster {
@@ -198,7 +166,6 @@ impl<D: BlockRead> Fatx<D> {
         self.dev.read_at(at, buf)
     }
 
-    /// All live entries of the directory whose first cluster is `first`, in on-disk order.
     pub fn read_dir(&mut self, first: u32) -> XboxResult<Vec<DirEntry>> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; self.bytes_per_cluster as usize];
@@ -225,7 +192,6 @@ impl<D: BlockRead> Fatx<D> {
         Ok(out)
     }
 
-    /// Case-insensitive lookup, as on the console.
     pub fn find(&mut self, dir_first: u32, name: &str) -> XboxResult<Option<DirEntry>> {
         Ok(self.read_dir(dir_first)?.into_iter().find(|e| e.name.eq_ignore_ascii_case(name)))
     }
@@ -254,7 +220,6 @@ impl<D: BlockRead> Fatx<D> {
     }
 }
 
-/// A date and time as the console stores them: 16-bit FAT-style words counted from the year 2000.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FatxTime {
     pub date: u16,
@@ -270,7 +235,6 @@ impl FatxTime {
         }
     }
 
-    /// The last-write time of a raw 64-byte directory entry (time at 56, date at 58).
     pub fn from_entry(raw: &[u8]) -> Self {
         FatxTime {
             time: u16::from_le_bytes([raw[56], raw[57]]),
@@ -278,8 +242,6 @@ impl FatxTime {
         }
     }
 
-    /// (year, month, day, hour, minute, second), if the words hold a real date and time. A disk
-    /// that was never given a clock, or a damaged entry, holds nonsense; that is not guessed at.
     pub fn parts(&self) -> Option<(i32, u32, u32, u32, u32, u32)> {
         let year = 2000 + (self.date >> 9) as i32;
         let month = ((self.date >> 5) & 0xF) as u32;
@@ -291,8 +253,6 @@ impl FatxTime {
         Some((year, month, day, hour, minute, second))
     }
 
-    /// As a point in time, reading the console's clock as this machine's local time (xemu keeps
-    /// the guest on the host's clock).
     pub fn to_system_time(&self) -> Option<std::time::SystemTime> {
         use chrono::TimeZone;
         let (y, mo, d, h, mi, s) = self.parts()?;
@@ -300,7 +260,6 @@ impl FatxTime {
         Some(Local.from_local_datetime(&naive).earliest()?.into())
     }
 
-    /// Local time, as the console's clock is.
     pub fn now() -> Self {
         let n = Local::now();
         FatxTime::new(n.year(), n.month(), n.day(), n.hour(), n.minute(), n.second())
@@ -310,13 +269,11 @@ impl FatxTime {
 struct FatCache {
     raw: Vec<u8>,
     dirty: BTreeSet<usize>,
-    /// Where the next search for a free cluster starts.
     rotor: u32,
 }
 
 const FAT_PAGE: usize = 4096;
 
-/// A name the console will accept: 1 to 42 printable ASCII characters, none of `\ / : * ? " < > |`.
 pub fn check_name(name: &str) -> XboxResult<()> {
     let bad = name.is_empty()
         || name.len() > MAX_NAME
@@ -329,7 +286,6 @@ pub fn check_name(name: &str) -> XboxResult<()> {
     Ok(())
 }
 
-/// A directory entry together with where it sits, so it can be changed or deleted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Located {
     pub cluster: u32,
@@ -342,7 +298,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         if self.fat16 { 0xFFFF } else { 0xFFFF_FFFF }
     }
 
-    /// Loads the FAT; every change until `flush_fat` is made to this copy.
     pub fn begin_write(&mut self) -> XboxResult<()> {
         if self.fat.is_some() {
             return Ok(());
@@ -353,7 +308,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         Ok(())
     }
 
-    /// Writes back the FAT pages that changed.
     pub fn flush_fat(&mut self) -> XboxResult<()> {
         let Some(c) = self.fat.as_mut() else { return Ok(()) };
         let pages: Vec<usize> = std::mem::take(&mut c.dirty).into_iter().collect();
@@ -382,7 +336,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         Ok(())
     }
 
-    /// Takes a free cluster and marks it end-of-chain.
     fn alloc_cluster(&mut self) -> XboxResult<u32> {
         let start = self.fat.as_ref().ok_or_else(|| err("the FAT is not loaded for writing"))?.rotor.clamp(1, self.max_cluster);
         let mut c = start;
@@ -405,7 +358,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         self.dev.write_at(at, buf)
     }
 
-    /// Frees a whole chain. The chain is validated first, so a damaged one frees nothing.
     fn free_chain(&mut self, first: u32) -> XboxResult<()> {
         for c in self.chain(first)? {
             self.set_fat(c, 0)?;
@@ -413,7 +365,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         Ok(())
     }
 
-    /// Every entry of a directory, with its position.
     pub fn read_dir_located(&mut self, first: u32) -> XboxResult<Vec<Located>> {
         let mut out = Vec::new();
         let mut buf = vec![0u8; self.bytes_per_cluster as usize];
@@ -448,8 +399,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         self.area_offset + (cluster as u64 - 1) * self.bytes_per_cluster + (index * ENTRY_LEN) as u64
     }
 
-    /// A slot for a new entry: the first deleted one, else the end-of-directory slot (moving the
-    /// marker on), else a new cluster at the end of the directory.
     fn free_slot(&mut self, dir_first: u32) -> XboxResult<(u32, usize)> {
         let per = self.bytes_per_cluster as usize / ENTRY_LEN;
         let chain = self.chain(dir_first)?;
@@ -471,7 +420,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
                 }
             }
         }
-        // Every slot is in use and nothing ends the directory: it grows by a cluster of end markers.
         let new = self.alloc_cluster()?;
         let ff = vec![0xFFu8; self.bytes_per_cluster as usize];
         self.write_cluster(new, &ff)?;
@@ -499,7 +447,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         self.dev.write_at(self.entry_addr(cluster, index), &raw)
     }
 
-    /// Makes a folder (one cluster of end markers) in `parent_first`; returns its first cluster.
     pub fn create_dir(&mut self, parent_first: u32, name: &str, ts: FatxTime) -> XboxResult<u32> {
         check_name(name)?;
         let c = self.alloc_cluster()?;
@@ -509,7 +456,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         Ok(c)
     }
 
-    /// Makes a file in `parent_first`. An empty file still gets one cluster, as libfatx gives it.
     pub fn create_file(&mut self, parent_first: u32, name: &str, data: &[u8], ts: FatxTime) -> XboxResult<()> {
         check_name(name)?;
         let size = u32::try_from(data.len()).map_err(|_| err("file is larger than 4 GiB"))?;
@@ -534,7 +480,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         self.add_entry(parent_first, name, 0, first, size, ts)
     }
 
-    /// How many clusters an entry and everything under it occupies.
     pub fn clusters_used(&mut self, e: &DirEntry) -> XboxResult<u64> {
         self.clusters_used_at(e, 0)
     }
@@ -555,7 +500,6 @@ impl<D: BlockRead + BlockWrite> Fatx<D> {
         Ok(n)
     }
 
-    /// Deletes the entry called `name` in `dir_first`, and a folder's contents with it.
     pub fn remove(&mut self, dir_first: u32, name: &str) -> XboxResult<()> {
         self.remove_at(dir_first, name, 0)
     }

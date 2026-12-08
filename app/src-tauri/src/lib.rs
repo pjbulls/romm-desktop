@@ -1,11 +1,3 @@
-//! Tauri backend. Every command is a thin wrapper over `romm-core`; the long-running ones
-//! (install, play, sync) run as background jobs and report through `romm://…` events.
-//!
-//! What a sign-in changes, and what a sync of an installed game makes of its outcome, is decided in
-//! the core (`login::Connected::commit`, `session::sync_installed`), so the CLI, which does the same
-//! things, cannot do them differently. What is left here is what only the app has: its locks and busy
-//! claims, the copy of the records a sync works on, and the events.
-
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,33 +35,19 @@ fn s<E: std::fmt::Display>(e: E) -> String {
 pub struct AppState {
     dirs: AppDirs,
     cfg: Arc<RwLock<Config>>,
-    /// What is installed and what each save looked like at its last sync. Held only briefly: never
-    /// across the network and never while an emulator runs. Slow work (a sync) is done on a copy of it
-    /// (`State::fork`) and merged back (`State::join`), under `sync_turn`.
     db: Arc<Mutex<State>>,
-    /// One sync at a time, as the `db` lock used to make it, but without keeping everything that
-    /// only reads `db` (the game list, a details panel) waiting for the network. Syncs share state
-    /// that is not per game (a memory card holds several games' saves), so they must not overlap.
     sync_turn: Arc<Mutex<()>>,
     client: Arc<RwLock<Option<RommClient>>>,
     busy: Arc<StdMutex<HashSet<i64>>>,
-    /// `GET /api/users/me`, kept briefly: it carries the user's whole RetroAchievements progression
-    /// (megabytes for a heavy RA user) and every game panel needs it.
     ra_me: Arc<Mutex<Option<(Instant, Me)>>>,
-    /// RomM answered a refresh with 403: this token lacks `me.write`. Remembered so that a game
-    /// closing doesn't fetch the profile just to be refused again. Cleared on sign-in and sign-out.
     ra_refresh_refused: Arc<AtomicBool>,
-    /// The whole library, one entry per game, fetched once (see `AppState::library`). The lock is
-    /// held while it loads, so everyone who needs the library waits for that one fetch.
     library: Arc<Mutex<Option<LibraryCache>>>,
     diag: Arc<Diag>,
 }
 
-/// The diagnostics log (see `romm_core::diagnostics`) and what the watchdog needs to know about the page.
 struct Diag {
     log: LogFile,
     started: Instant,
-    /// Milliseconds since start of the page's last report, plus one; 0 = none yet.
     last_report: AtomicU64,
     page_visible: AtomicBool,
 }
@@ -87,12 +65,10 @@ impl Diag {
         self.last_report.load(Ordering::Relaxed).checked_sub(1)
     }
 
-    /// A note from the backend.
     fn app(&self, msg: &str) {
         self.log.append(&format!("{} app  {msg}", diagnostics::timestamp()));
     }
 
-    /// A line from the page. `report`: this is one of its periodic reports, which the watchdog listens for.
     fn page(&self, line: &str, report: bool, visible: bool) {
         if report {
             self.last_report.store(self.elapsed_ms() + 1, Ordering::Relaxed);
@@ -107,15 +83,11 @@ struct LibraryCache {
     roms: Arc<Vec<Rom>>,
 }
 
-/// What `AppState::library` hands back.
 struct Loaded {
     roms: Arc<Vec<Rom>>,
-    /// Set when a refresh failed and `roms` is the previous copy: better than nothing, but the
-    /// caller may want to say so.
     refresh_error: Option<String>,
 }
 
-/// Marks a game as "something is happening to it" so the UI can't start two jobs at once.
 struct Busy {
     set: Arc<StdMutex<HashSet<i64>>>,
     id: i64,
@@ -127,17 +99,11 @@ impl Drop for Busy {
     }
 }
 
-/// Job key for "sync everything".
 const SYNC_ALL: i64 = -1;
-/// Job key for "refresh RetroAchievements" (per user, not per game).
 const RA_REFRESH: i64 = -2;
-/// How long a fetched profile is reused when opening game panels.
 const RA_ME_TTL: Duration = Duration::from_secs(5 * 60);
-/// How old the library may be when a list is opened from the top (switching platform, searching,
-/// going back to it). Scrolling further down a list never refetches: the order must not move.
 const LIBRARY_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Claims `id` in `set` until the returned guard is dropped.
 fn claim(set: &Arc<StdMutex<HashSet<i64>>>, id: i64) -> CmdResult<Busy> {
     let mut claimed = set.lock().unwrap();
     if !claimed.insert(id) {
@@ -146,7 +112,6 @@ fn claim(set: &Arc<StdMutex<HashSet<i64>>>, id: i64) -> CmdResult<Busy> {
     Ok(Busy { set: set.clone(), id })
 }
 
-/// Whether any job holds a claim in `set`.
 fn any_busy(set: &StdMutex<HashSet<i64>>) -> bool {
     !set.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty()
 }
@@ -156,8 +121,6 @@ impl AppState {
         claim(&self.busy, id)
     }
 
-    /// Whether anything is installing, syncing or being played. Each job that writes `db` holds a claim
-    /// on `busy` for as long as it lasts, and "sync all" holds one for the whole sweep.
     fn anything_running(&self) -> bool {
         any_busy(&self.busy)
     }
@@ -166,13 +129,10 @@ impl AppState {
         self.client.read().await.clone().ok_or_else(|| "not connected to a RomM server".to_string())
     }
 
-    /// The signed-in user, from the short-lived cache unless `force`.
     async fn me(&self, client: &RommClient, force: bool) -> CmdResult<Me> {
         self.me_or_error(client, force).await.map_err(s)
     }
 
-    /// `me` with the error itself, for a caller that writes what went wrong to the diagnostics log: that
-    /// is done with `Error::for_log`, and `me` has already turned the error into the text for the screen.
     async fn me_or_error(&self, client: &RommClient, force: bool) -> Result<Me, romm_core::Error> {
         if !force {
             if let Some((at, me)) = &*self.ra_me.lock().await {
@@ -186,24 +146,16 @@ impl AppState {
         Ok(me)
     }
 
-    /// Drop everything RetroAchievements-related that belongs to the current account
-    /// (on login and logout, so one user's progress is never shown to the next).
     async fn forget_ra(&self) {
         *self.ra_me.lock().await = None;
         self.ra_refresh_refused.store(false, Ordering::Relaxed);
         let _ = std::fs::remove_dir_all(self.dirs.data_dir.join("achievements"));
     }
 
-    /// Forget the library (on login and logout: it belongs to one account's server).
     async fn forget_library(&self) {
         *self.library.lock().await = None;
     }
 
-    /// The whole library, grouped one entry per game, fetched on first use and then reused for
-    /// `max_age` (always, when None; never, when zero, which is how a manual refresh forces it).
-    /// Concurrent callers share one fetch. Progress goes out as `romm://library` events.
-    ///
-    /// If a refresh fails while an older copy exists, the older copy is returned with the error.
     async fn library(&self, app: &AppHandle, max_age: Option<Duration>) -> CmdResult<Loaded> {
         let mut slot = self.library.lock().await;
         if let Some(c) = &*slot {
@@ -229,7 +181,6 @@ impl AppState {
                 Ok(Loaded { roms, refresh_error: None })
             }
             Err(e) => {
-                // The screen gets the whole error; the log only what `for_log` keeps of it (no address, no body).
                 self.diag.app(&format!("library failed after {} ms: {}", began.elapsed().as_millis(), e.for_log()));
                 let e = s(e);
                 let _ = app.emit("romm://library", LibraryEvent { phase: "failed", loaded: 0, total: None, error: Some(e.clone()) });
@@ -241,8 +192,6 @@ impl AppState {
         }
     }
 
-    /// Changes the configuration and saves it, under one write lock. Every change to it goes through here
-    /// or `try_update_cfg`, so they all lock, change and save the same way.
     async fn update_cfg(&self, f: impl FnOnce(&mut Config)) -> CmdResult<()> {
         self.try_update_cfg(|c| {
             f(c);
@@ -251,8 +200,6 @@ impl AppState {
         .await
     }
 
-    /// `update_cfg` for a change that can be refused: a change that fails is not saved (the closure
-    /// refuses before it changes anything, as `Config::set_emulator_path` and `plat::set_choice` do).
     async fn try_update_cfg(&self, f: impl FnOnce(&mut Config) -> CmdResult<()>) -> CmdResult<()> {
         let mut cfg = self.cfg.write().await;
         f(&mut cfg)?;
@@ -260,11 +207,9 @@ impl AppState {
     }
 
     async fn device_id(&self, client: &RommClient) -> CmdResult<String> {
-        // The usual case, answered without making anyone wait.
         if let Some(id) = self.cfg.read().await.device_id.clone() {
             return Ok(id);
         }
-        // Not registered yet: one caller at a time, so that it happens once and the others find the id.
         self.cfg.write().await.ensure_device_id(&self.dirs, client).await.map_err(s)
     }
 
@@ -272,8 +217,6 @@ impl AppState {
         self.cfg.read().await.state_options()
     }
 }
-
-// ----------------------------------------------------------------------------- DTOs
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -317,15 +260,10 @@ struct PlatformDto {
     emulator: Option<String>,
     emulator_name: Option<String>,
     emulator_installed: bool,
-    /// Everything that can play this platform (standalone emulators, RetroArch cores).
     choices: Vec<EmulatorChoiceDto>,
-    /// The saved choice's `value`, or "" for Automatic.
     selected: String,
-    /// What Automatic resolves to; None when nothing can play the platform.
     automatic_label: Option<String>,
-    /// A saved emulator that can't play this platform and is being ignored.
     ignored_override: Option<String>,
-    /// The user hid this platform from the game browser. It is still listed here so it can be shown again.
     hidden: bool,
 }
 
@@ -348,25 +286,19 @@ struct GameDto {
     size_bytes: u64,
     multi_file: bool,
     cover_path: Option<String>,
-    /// Every copy of this game (regions, revisions...) when there is more than one, the primary
-    /// one first. `id` above is the primary. Empty when there is nothing to choose.
     versions: Vec<VersionDto>,
-    /// Set on the Installed list when two installed entries are the same game, to tell them apart.
     version_label: Option<String>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct VersionDto {
-    /// The ROM id of this copy: install, play and sync it like any other game.
     id: i64,
     label: String,
-    /// The copy RomM chose to represent the game.
     is_default: bool,
     installed: bool,
 }
 
-/// How big one version of a game is (see `version_sizes`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct VersionSizeDto {
@@ -375,11 +307,9 @@ struct VersionSizeDto {
     multi_file: bool,
 }
 
-/// Progress of loading the whole library (`romm://library`).
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct LibraryEvent {
-    /// "loading" | "finished" | "failed"
     phase: &'static str,
     loaded: usize,
     total: Option<i64>,
@@ -402,8 +332,6 @@ struct GamesArgs {
     limit: i64,
     #[serde(default)]
     installed_only: bool,
-    /// The "Hidden platforms" view: only the games of platforms the user has hidden, which are
-    /// listed nowhere else.
     #[serde(default)]
     hidden_only: bool,
 }
@@ -413,7 +341,6 @@ fn game_dto(r: &Rom, db: &State) -> GameDto {
         .into_iter()
         .map(|v| VersionDto { installed: db.roms.contains_key(&v.id), id: v.id, label: v.label, is_default: v.is_default })
         .collect();
-    // A game counts as installed when any of its copies is.
     let installed = if versions.is_empty() { db.roms.contains_key(&r.id) } else { versions.iter().any(|v| v.installed) };
     GameDto {
         id: r.id,
@@ -429,7 +356,6 @@ fn game_dto(r: &Rom, db: &State) -> GameDto {
     }
 }
 
-/// What one kind of sync did, by file name: what the frontend lists.
 #[derive(Serialize, Default, Clone)]
 struct TransferDto {
     uploaded: Vec<String>,
@@ -443,8 +369,6 @@ struct TransferDto {
 
 impl TransferDto {
     fn add(&mut self, r: &TransferReport) {
-        // Every field is named so that one added to the report has to be decided about here; a
-        // hand-copied list once left out what was archived.
         let TransferReport { uploaded, downloaded, archived, conflicts, skipped, managed, failed, unchanged: _ } = r;
         self.uploaded.extend(uploaded.iter().cloned());
         self.downloaded.extend(downloaded.iter().cloned());
@@ -483,7 +407,6 @@ impl SyncSummary {
 struct PlaySummary {
     played_secs: u64,
     exit_code: Option<i32>,
-    /// Plain-language notes: offline, couldn't sync, etc.
     notes: Vec<String>,
     sync: SyncSummary,
 }
@@ -500,7 +423,6 @@ struct ProgressEvent {
 #[serde(rename_all = "camelCase")]
 struct JobEvent<T: Serialize + Clone> {
     rom_id: i64,
-    /// "started" | "syncing" | "running" | "saving" | "finished" | "failed"
     phase: &'static str,
     error: Option<String>,
     result: Option<T>,
@@ -516,7 +438,6 @@ struct EmulatorRef {
     id: String,
     name: String,
     installed: bool,
-    /// Why it can't be used right now, in plain words.
     problem: Option<String>,
 }
 
@@ -528,7 +449,6 @@ struct DetailsDto {
     emulator: Option<EmulatorRef>,
     saves: Vec<SaveView>,
     states: Vec<StateView>,
-    /// Set when the server couldn't be reached and `states` shows local files only.
     states_error: Option<String>,
     states_enabled: bool,
 }
@@ -565,8 +485,6 @@ struct SettingsDto {
     accept_invalid_certs: bool,
 }
 
-/// What the Emulator settings tab needs to know about one emulator (or one RetroArch core): what can be
-/// controlled, and whether it's here.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct EmulationScopeDto {
@@ -576,8 +494,6 @@ struct EmulationScopeDto {
     core: Option<String>,
     installed: bool,
     platforms: Vec<String>,
-    /// True when these settings edit one of the emulator's own files; false when everything is
-    /// passed on the command line and its files are never touched.
     changes_files: bool,
     settings: Vec<SettingDto>,
 }
@@ -597,8 +513,6 @@ struct SettingChoiceDto {
     label: String,
 }
 
-// -------------------------------------------------------------------------- commands
-
 #[tauri::command]
 async fn status(st: TauriState<'_, AppState>) -> CmdResult<StatusDto> {
     Ok(status_of(&st, vec![]).await)
@@ -606,11 +520,6 @@ async fn status(st: TauriState<'_, AppState>) -> CmdResult<StatusDto> {
 
 #[tauri::command]
 async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<StatusDto> {
-    // Connecting to a different server starts the records afresh (`State::bind_server`), and a job that
-    // is still running would write the old server's records into the new one's when it ended. So not
-    // while there is one. Asked first, before `connect`: that spends a pairing code, which would be lost
-    // to a refusal. (The address is normalised as `connect` will normalise it; one that can't be gets
-    // `connect`'s own complaint.)
     if let Ok(wanted) = normalize_base_url(&args.server) {
         if st.anything_running() && st.db.lock().await.is_of_another_server(&wanted) {
             return Err("Can't connect to a different server while a game is installing, syncing or running. Wait for it to finish, then try again.".into());
@@ -620,10 +529,6 @@ async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<Statu
     let connected = login::connect(&args.server, credentials, args.insecure).await.map_err(s)?;
     let client = connected.client.clone();
 
-    // Keeping the token, moving the records over and pointing the configuration at the server are one step
-    // in the core, in the order it fixes (the CLI takes the same step). The configuration is locked first:
-    // waiting for it can mean waiting out a device registration, which is on the network, and nothing
-    // that reads the records should be held up behind that. Nothing here takes the two the other way round.
     let done = {
         let mut cfg = st.cfg.write().await;
         let mut db = st.db.lock().await;
@@ -634,16 +539,12 @@ async fn login(st: TauriState<'_, AppState>, args: LoginArgs) -> CmdResult<Statu
     st.forget_library().await;
     st.device_id(&client).await?;
 
-    // The warnings and the notes about the records are shown alike.
     let warnings = done.warnings.into_iter().chain(done.notes).collect();
     Ok(status_of(&st, warnings).await)
 }
 
 #[tauri::command]
 async fn logout(st: TauriState<'_, AppState>) -> CmdResult<StatusDto> {
-    // The connection is dropped whatever becomes of the token, since this app stops using it either way.
-    // But a token that could not be removed (a locked keychain) is still a working credential for the
-    // user's server, so that is reported rather than swallowed; the page shows it.
     *st.client.write().await = None;
     st.forget_ra().await;
     st.forget_library().await;
@@ -657,18 +558,13 @@ async fn platforms(st: TauriState<'_, AppState>) -> CmdResult<Vec<PlatformDto>> 
     let list: Vec<Platform> = client.platforms().await.map_err(s)?;
     let cfg = st.cfg.read().await.clone();
     let resolver = Resolver::new(&cfg);
-    // Detect each emulator once, not once per platform: everything below reads this, and none of it asks again.
     let installed: std::collections::HashMap<String, bool> =
         profiles::builtin().into_iter().map(|p| { let ok = resolver.installed(&p).is_some(); (p.id, ok) }).collect();
-    // RetroArch cores count as installed only if the core file is actually present.
     let retro = resolver.emu_env(profiles::RETROARCH).ok().and_then(|(env, _)| env.retroarch);
     let choice_installed = |c: &plat::Choice| match &c.core {
         Some(core) => retro.as_ref().is_some_and(|l| retroarch::find_core(l, core, resolver.os).is_some()),
         None => installed.get(&c.emulator).copied().unwrap_or(false),
     };
-    // The server counts files; the list shows games (copies of one game are a single entry), so
-    // once the library is in memory its counts are used. `try_lock`: while it is still loading,
-    // the sidebar shouldn't wait for it, and the server's counts will do until it's done.
     let games_per_platform = st.library.try_lock().ok().and_then(|g| g.as_ref().map(|c| browse::count_by_platform(&c.roms)));
     Ok(list
         .into_iter()
@@ -701,14 +597,10 @@ async fn platforms(st: TauriState<'_, AppState>) -> CmdResult<Vec<PlatformDto>> 
 
 #[tauri::command]
 async fn games(app: AppHandle, st: TauriState<'_, AppState>, args: GamesArgs) -> CmdResult<GamesPage> {
-    // Platforms the user has hidden from the game browser: none of their games are listed, installed or not,
-    // except in the "Hidden platforms" view (`hidden_only`).
     let hidden = st.cfg.read().await.hidden_platforms.clone();
     if args.installed_only {
-        // Served from the local database so it works offline and needs no paging.
         let db = st.db.lock().await;
         let roms: Vec<&LocalRom> = browse::filter_installed(db.roms.values(), args.search.as_deref().unwrap_or(""), &hidden);
-        // Two installed copies of one game (USA and Japan) would otherwise be identical cards.
         let file_names: Vec<String> = roms.iter().map(|r| r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
         let entries: Vec<(&str, &str, &str)> = roms.iter().zip(&file_names).map(|(r, f)| (r.platform_slug.as_str(), r.name.as_str(), f.as_str())).collect();
         let labels = versions::installed_labels(&entries);
@@ -731,8 +623,6 @@ async fn games(app: AppHandle, st: TauriState<'_, AppState>, args: GamesArgs) ->
         let total = Some(items.len() as i64);
         return Ok(GamesPage { items, total });
     }
-    // The whole library is held in memory and sliced here. A list opened from the top may refresh
-    // it if it has gone stale; a request for further down must see the same list as the first.
     let loaded = st.library(&app, (args.offset == 0).then_some(LIBRARY_TTL)).await?;
     let search = args.search.as_deref().unwrap_or("");
     let hits = if args.hidden_only {
@@ -746,24 +636,17 @@ async fn games(app: AppHandle, st: TauriState<'_, AppState>, args: GamesArgs) ->
     Ok(GamesPage { items, total })
 }
 
-/// The size of each of the given versions of a game. The library list only knows the primary
-/// version's, because RomM's `sibling_roms` carries none; the panel asks for the others when it
-/// opens. A version the server can't be asked about is simply absent from the answer.
 #[tauri::command]
 async fn version_sizes(st: TauriState<'_, AppState>, ids: Vec<i64>) -> CmdResult<Vec<VersionSizeDto>> {
     let client = st.client().await?;
     Ok(client.rom_sizes(&ids).await.into_iter().map(|r| VersionSizeDto { id: r.id, size_bytes: r.bytes, multi_file: r.multi_file }).collect())
 }
 
-/// The page reporting on itself (see `romm_core::diagnostics`). Fire and forget: nothing here may fail.
 #[tauri::command]
 fn diag_page(st: TauriState<'_, AppState>, line: String, report: bool, visible: bool) {
     st.diag.page(&line, report, visible);
 }
 
-/// Loads the library (if it isn't already) so the first list opens instantly, and so the
-/// sidebar can count games rather than files. `force` refetches; a failed refresh is reported
-/// and leaves the previous copy in use. Returns the number of games.
 #[tauri::command]
 async fn load_library(app: AppHandle, st: TauriState<'_, AppState>, force: Option<bool>) -> CmdResult<usize> {
     let max_age = if force.unwrap_or(false) { Duration::ZERO } else { LIBRARY_TTL };
@@ -778,20 +661,13 @@ fn data_url(bytes: &[u8], mime: &str) -> String {
     format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
-/// Cover art as a data URL (cached on disk). `None` means "show a placeholder".
-///
-/// What is shown, and what is kept, is only what turns out to be an image (see `covers::image_mime`): a
-/// server can answer a path it has no cover for with a page and a 200, and that is not cached as a cover.
-/// The cache is per server (`covers::cache_file`), and a signed-out app has none.
 #[tauri::command]
 async fn cover(st: TauriState<'_, AppState>, rom_id: i64, path: String) -> CmdResult<Option<String>> {
-    // From the settings, not the client: what was cached is shown when the server can't be reached too.
     let Some(server) = st.cfg.read().await.server_url.clone() else { return Ok(None) };
     let file = covers::cache_file(&st.dirs.data_dir.join("covers"), &server, rom_id, &path);
     if let Ok(bytes) = std::fs::read(&file) {
         match covers::image_mime(&bytes) {
             Some(mime) => return Ok(Some(data_url(&bytes, mime))),
-            // Not what it should be (damaged, or kept by something else): not shown, and not kept.
             None => {
                 let _ = std::fs::remove_file(&file);
             }
@@ -801,7 +677,6 @@ async fn cover(st: TauriState<'_, AppState>, rom_id: i64, path: String) -> CmdRe
     match client.fetch_asset(&path).await {
         Ok((bytes, _)) => match covers::image_mime(&bytes) {
             Some(mime) => {
-                // Only under the server it came from: the client can be one signed in to another while this ran.
                 if client.base_url() == server {
                     let _ = romm_core::fsio::write_atomic_cache(&file, &bytes);
                 }
@@ -813,17 +688,10 @@ async fn cover(st: TauriState<'_, AppState>, rom_id: i64, path: String) -> CmdRe
     }
 }
 
-// ------------------------------------------------------------------ RetroAchievements
-//
-// Badge images need no command of their own: they are ordinary server assets, so the UI loads
-// them through `cover` (authenticated fetch + on-disk cache keyed by server and path).
-
 fn ra_cache_file(dirs: &AppDirs, rom_id: i64) -> PathBuf {
     dirs.data_dir.join("achievements").join(format!("{rom_id}.json"))
 }
 
-/// Live data when the server answers; otherwise the copy from the last successful fetch, marked
-/// `stale` (the same promise the Installed view makes: it still works offline).
 async fn fetch_achievements(st: &AppState, rom_id: i64, force: bool) -> CmdResult<AchievementsView> {
     let live: CmdResult<AchievementsView> = async {
         let client = st.client().await?;
@@ -855,25 +723,15 @@ async fn fetch_achievements(st: &AppState, rom_id: i64, force: bool) -> CmdResul
     }
 }
 
-/// A game's achievements merged with what the user has earned.
 #[tauri::command]
 async fn achievements(st: TauriState<'_, AppState>, rom_id: i64, force: Option<bool>) -> CmdResult<AchievementsView> {
     fetch_achievements(&st, rom_id, force.unwrap_or(false)).await
 }
 
-/// After a game closes, ask RomM to re-pull the user's progress from retroachievements.org, so what
-/// was just earned shows up without a trip to the Refresh button. RomM re-pulls the whole profile
-/// (every game), and an open Achievements panel is told to reload once it has.
-///
-/// Never speaks to the user, and nothing waits for it. A failure is only logged, because most tokens
-/// lack `me.write` and would otherwise hear about it after every game. The first 403 stops further
-/// attempts until the next sign-in.
 async fn refresh_ra_after_play(app: &AppHandle, st: &AppState) {
     if st.ra_refresh_refused.load(Ordering::Relaxed) {
         return;
     }
-    // One refresh at a time. The Refresh button holds the same key; if it is running, it will show
-    // its own result.
     let Ok(_busy) = st.busy(RA_REFRESH) else { return };
     let Ok(client) = st.client().await else { return }; // not signed in
     let me = match st.me_or_error(&client, false).await {
@@ -883,7 +741,6 @@ async fn refresh_ra_after_play(app: &AppHandle, st: &AppState) {
             return;
         }
     };
-    // Without a username RomM answers 404; there is nothing to pull, so don't ask.
     if me.ra_username.as_deref().is_none_or(|u| u.trim().is_empty()) {
         return;
     }
@@ -901,19 +758,12 @@ async fn refresh_ra_after_play(app: &AppHandle, st: &AppState) {
     }
 }
 
-/// Ask RomM to re-pull the user's progress from retroachievements.org, then reload this game.
-/// Before 5.5.0-alpha.3 RomM only does that on a schedule (daily, and only if the admin enabled it) or on
-/// request, so without this the panel shows whatever RomM last fetched; later ones also queue it themselves
-/// when a play session for a RetroAchievements game is reported. Needs the `me.write` scope, which
-/// the app deliberately doesn't ask for by default (it also allows editing the profile).
 #[tauri::command]
 async fn refresh_achievements(st: TauriState<'_, AppState>, rom_id: i64) -> CmdResult<AchievementsView> {
     let _busy = st.busy(RA_REFRESH)?;
     let client = st.client().await?;
     let me = st.me(&client, false).await?;
     let result = client.refresh_ra(me.id, true).await;
-    // What the button learns, the refresh after a game should know too: a 403 means it would only be
-    // refused as well, and a success proves the token can refresh after all.
     match &result {
         Ok(()) => st.ra_refresh_refused.store(false, Ordering::Relaxed),
         Err(e) if e.status() == Some(403) => st.ra_refresh_refused.store(true, Ordering::Relaxed),
@@ -965,11 +815,6 @@ async fn install_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64)
     Ok(())
 }
 
-/// Remove the downloaded game. Saves and states on disk and on the server are never touched.
-///
-/// Nothing is deleted unless `path` is what an install put under the ROM folder (`ensure_removable`):
-/// `remove_dir_all` of a path that `state.json` got wrong would delete whatever it named. The game
-/// stays listed if its files could not be removed, so it can be tried again.
 #[tauri::command]
 async fn uninstall_game(st: TauriState<'_, AppState>, rom_id: i64) -> CmdResult<()> {
     let _busy = st.busy(rom_id)?;
@@ -999,7 +844,6 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
     let device = st.device_id(&client).await?;
     let rom = local_rom(&*st.db.lock().await, rom_id)?;
     let cfg = st.cfg.read().await.clone();
-    // Fail fast, before any "syncing" UI, if the emulator can't be launched.
     let prepared = Resolver::new(&cfg).prepare(&rom).map_err(s)?;
     let policy = cfg.conflict_policy;
     let opts = st.state_opts().await;
@@ -1020,12 +864,8 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
                 pre
             };
             emit_job::<()>(&app, "romm://play", rom_id, "running", None, None);
-            // The emulator settings chosen under Emulators & BIOS → Emulator settings, written just before it starts.
-            // A problem here is a note for the player, never a reason not to play.
             let tuning_notes = tuning.apply(&st.dirs.emulator_config_backups());
             let run = session::run_emulator(cmd, &env.profile.name).await.map_err(s)?;
-            // The emulator has exited, so whatever was earned is on retroachievements.org by now. Ask
-            // RomM to pull it while the saves upload; this neither delays the upload nor can fail it.
             {
                 let (app, st) = (app.clone(), st.clone());
                 tauri::async_runtime::spawn(async move { refresh_ra_after_play(&app, &st).await });
@@ -1052,21 +892,12 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
     Ok(())
 }
 
-/// Syncs one installed game and records what was exchanged. What the outcome is made of, and what counts as
-/// one, is `session::sync_installed`'s (the CLI uses it too); what is the app's own is that the sync works on
-/// a copy of the records, under the one-sync-at-a-time lock. An `Err` is only for the records not being
-/// saved afterwards.
 async fn sync_one(st: &AppState, client: &RommClient, device: &str, rom: &LocalRom, cfg: &Config, opts: Option<&StateOptions>) -> CmdResult<GameOutcome> {
     let backups = st.dirs.backups_dir();
-    // The sync waits on the network, so it runs on a copy of the state: the `db` lock is held only to
-    // take the copy and to hand back what the sync changed. One request that stalls then delays this
-    // sync, not the game list and every panel that reads `db`.
     let _turn = st.sync_turn.lock().await;
     let mut work = st.db.lock().await.fork();
     let cx = SyncCtx { client, device_id: device, backup_dir: &backups, policy: cfg.conflict_policy, states: opts };
     let outcome = session::sync_installed(&cx, &Resolver::new(cfg), &mut work.state, rom).await;
-    // What was exchanged is recorded whether or not all of it worked, or the next sync would repeat it. A
-    // game that was not synced exchanged nothing: its copy is dropped, and the records are not rewritten.
     if matches!(outcome, GameOutcome::Synced { .. }) {
         let mut db = st.db.lock().await;
         db.join(work);
@@ -1075,7 +906,6 @@ async fn sync_one(st: &AppState, client: &RommClient, device: &str, rom: &LocalR
     Ok(outcome)
 }
 
-/// What a sync that was asked for by name made of its outcome: the user wants to be told why, whatever it was.
 fn single_sync_result(outcome: GameOutcome) -> CmdResult<(SyncReport, StateReport)> {
     match outcome {
         GameOutcome::NothingToSync(why) | GameOutcome::Skipped(why) => Err(why),
@@ -1123,18 +953,12 @@ async fn sync_all(app: AppHandle, st: TauriState<'_, AppState>) -> CmdResult<()>
     tauri::async_runtime::spawn(async move {
         let _busy = busy;
         emit_job::<()>(&app, "romm://sync-all", SYNC_ALL, "syncing", None, None);
-        // Totalled as reports and turned into a summary once, so nothing a game's sync reports can
-        // be left out of the total (a hand-copied list of fields once left out what was archived).
         let mut totals = SyncTotals::default();
         for listed in &roms {
-            // The same claim a play, install or uninstall makes on a game: a game that is being played
-            // must not have its save replaced under the emulator, and one being uninstalled has
-            // nothing to sync. Skipped games are reported, and the next sync picks them up.
             let Ok(_busy) = st.busy(listed.rom_id) else {
                 totals.skipped.push(format!("{}: in use right now, skipped", listed.name));
                 continue;
             };
-            // As it is now, not as it was when the list was taken: it may have been uninstalled since.
             let Some(rom) = st.db.lock().await.roms.get(&listed.rom_id).cloned() else { continue };
             match sync_one(&st, &client, &device, &rom, &cfg, opts.as_ref()).await {
                 Ok(outcome) => totals.add(&rom.name, outcome),
@@ -1151,7 +975,6 @@ async fn sync_all(app: AppHandle, st: TauriState<'_, AppState>) -> CmdResult<()>
 async fn game_details(st: TauriState<'_, AppState>, rom_id: i64, platform_slug: String) -> CmdResult<DetailsDto> {
     let cfg = st.cfg.read().await.clone();
     let resolver = Resolver::new(&cfg);
-    // A copy, so the lock is not held while the server is asked for this game's states below.
     let db = st.db.lock().await.clone();
     let local = db.roms.get(&rom_id).cloned();
     let states_enabled = cfg.sync_states;
@@ -1211,8 +1034,6 @@ async fn emulators(st: TauriState<'_, AppState>) -> CmdResult<Vec<EmulatorDto>> 
         .collect())
 }
 
-/// What the Emulator settings tab can offer: every emulator (and RetroArch core) with settings the app can
-/// control, and whether it's installed. Static apart from the installed flag; the values are in `settings`.
 #[tauri::command]
 async fn emulation_schema(st: TauriState<'_, AppState>) -> CmdResult<Vec<EmulationScopeDto>> {
     let cfg = st.cfg.read().await.clone();
@@ -1259,14 +1080,11 @@ async fn set_emulator_path(st: TauriState<'_, AppState>, id: String, path: Optio
     st.try_update_cfg(|c| c.set_emulator_path(&id, path.map(PathBuf::from)).map_err(s)).await
 }
 
-/// `choice` is a `Choice::value()`: `dolphin`, `retroarch:gambatte`, or None/"" for Automatic.
 #[tauri::command]
 async fn set_platform_choice(st: TauriState<'_, AppState>, slug: String, choice: Option<String>) -> CmdResult<()> {
     st.try_update_cfg(|c| plat::set_choice(&mut c.platform_emulators, &mut c.retroarch_cores, &slug, choice.as_deref()).map_err(s)).await
 }
 
-/// Hides a platform, and all its games, from the game browser (or shows it again). Only what is
-/// listed changes: installed games stay installed and their saves still sync.
 #[tauri::command]
 async fn set_platform_hidden(st: TauriState<'_, AppState>, slug: String, hidden: bool) -> CmdResult<()> {
     st.update_cfg(|c| {
@@ -1297,15 +1115,11 @@ async fn install_bios(st: TauriState<'_, AppState>, platform_slug: String) -> Cm
         .collect())
 }
 
-/// What's been chosen under Emulators & BIOS → Emulator settings: scope → setting → value (see
-/// `emu_settings`). Kept apart from `settings`, since it is edited on a different page and the two
-/// must not overwrite each other with a stale copy.
 #[tauri::command]
 async fn emulator_settings(st: TauriState<'_, AppState>) -> CmdResult<emu_settings::Values> {
     Ok(st.cfg.read().await.emulator_settings.clone())
 }
 
-/// Saves the emulator settings, forgetting anything the catalogue no longer has.
 #[tauri::command]
 async fn save_emulator_settings(st: TauriState<'_, AppState>, values: emu_settings::Values) -> CmdResult<()> {
     st.update_cfg(|c| c.emulator_settings = emu_settings::sanitize(values)).await?;
@@ -1341,12 +1155,9 @@ async fn save_settings(st: TauriState<'_, AppState>, settings: SettingsDto) -> C
         c.accept_invalid_certs = settings.accept_invalid_certs;
     })
     .await?;
-    // A changed certificate policy needs a fresh HTTP client.
     let cfg = st.cfg.read().await.clone();
     match cfg.client(&st.dirs) {
         Ok(client) => *st.client.write().await = Some(client),
-        // A connection that is up keeps working; the token being briefly out of reach (a locked
-        // keychain) must not look like a sign-out, but the new setting did not reach it.
         Err(why) if st.client.read().await.is_some() => {
             return Err(format!("Saved, but the connection could not be rebuilt to apply it: {why}"))
         }
@@ -1362,10 +1173,8 @@ pub fn run() {
             use tauri::Manager;
             let dirs = AppDirs::discover()?;
             let cfg = Config::load(&dirs)?;
-            // A state from before servers were recorded is that of the one signed in to.
             let db = State::load_for(&dirs.state_file(), cfg.server_url.as_deref())?;
             let client = cfg.client(&dirs);
-            // Covers kept before the cache was per server belong to no server and are never read again.
             covers::remove_unkeyed_entries(&dirs.data_dir.join("covers"));
             let diag = Arc::new(Diag::new(&dirs));
             if let Err(why) = &client {
@@ -1379,7 +1188,6 @@ pub fn run() {
                 std::env::consts::ARCH,
                 tauri::webview_version().unwrap_or_else(|e| format!("unknown ({e})")),
             ));
-            // If the page stops reporting while it is on screen, say so in the log.
             let watched = diag.clone();
             tauri::async_runtime::spawn(async move {
                 let mut watchdog = Watchdog::new(Duration::from_secs(10));
@@ -1448,7 +1256,6 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// One game's sync, as `session::sync_installed` hands it to `sync_game` and `sync_all`.
     fn game(n: &str) -> (SyncReport, StateReport) {
         let tag = |what: &str| format!("{n}.{what}");
         let conflict = |what: &str| PendingConflict { rom_id: 1, file_name: tag(what), server_updated_at: None, reason: None };
@@ -1476,9 +1283,6 @@ mod tests {
         )
     }
 
-    /// "Sync all" used to copy eight of the summary's eleven fields by hand and so never said that a
-    /// local copy had been archived on the server, or a state skipped for its size, however many
-    /// games it happened to. The total is now made the way `sync_all` makes it.
     #[test]
     fn a_total_over_several_games_reports_everything_each_game_reported() {
         let (mut saves, mut states) = (SyncReport::default(), StateReport::default());
@@ -1503,13 +1307,6 @@ mod tests {
         assert_eq!(sum.states.failed, names(&["A.sfailed", "B.sfailed"]));
     }
 
-    /// What a login to another server waits for: every job that writes the state holds a claim for as
-    /// long as it lasts, whichever kind it is, and the sweep of "sync all" holds one for all of it, not
-    /// just for the game it is on.
-    /// The settings screen reads these names and writes the whole record back to `save_settings`. A name
-    /// in it that `save_settings` doesn't apply is one the player can edit and lose, which
-    /// `platformEmulators` once was: the per-platform choices are read and written through `platforms`
-    /// and `set_platform_choice`, not here.
     #[test]
     fn the_settings_are_sent_under_exactly_the_names_the_settings_screen_uses() {
         let dto = SettingsDto {
@@ -1564,8 +1361,6 @@ mod tests {
         assert_eq!(alone, serde_json::to_value(SyncSummary::of(&total_saves, &total_states)).unwrap());
     }
 
-    /// The names the frontend's `SyncSummary` type (app/src/types.ts) reads. Renaming one here
-    /// without there would make it silently `undefined` in the UI.
     #[test]
     fn the_summary_is_sent_under_the_names_the_frontend_reads() {
         fn keys(v: &serde_json::Value) -> Vec<&str> {

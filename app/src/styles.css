@@ -29,7 +29,6 @@ button { cursor: pointer; }
 .error-text { color: var(--bad); }
 code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
 
-/* layout */
 .shell { display: grid; grid-template-columns: 260px 1fr; height: 100%; }
 .sidebar { background: var(--bg-2); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px 10px; gap: 6px; min-height: 0; }
 .brand { font-weight: 700; font-size: 16px; padding: 4px 10px 12px; display: flex; gap: 8px; align-items: center; }
@@ -53,7 +52,6 @@ code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
 section { margin-bottom: 26px; }
 .stack { display: flex; flex-direction: column; gap: 12px; }
 
-/* inputs */
 input:not([type=checkbox]):not([type=radio]), select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 9px 11px; width: 100%; }
 input:focus, select:focus { border-color: var(--accent); outline: none; box-shadow: 0 0 0 3px #7c6cff33; }
 label { display: flex; flex-direction: column; gap: 6px; font-weight: 500; font-size: 14px; }
@@ -64,7 +62,6 @@ fieldset { border: 1px solid var(--line); border-radius: 10px; margin: 10px 0 0;
 legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .advanced { border: 1px dashed var(--line); border-radius: 10px; padding: 8px 12px; } .advanced summary { cursor: pointer; color: var(--muted); } .advanced label { margin-top: 10px; }
 
-/* buttons */
 .btn { background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 9px 16px; font-weight: 550; transition: background .12s, transform .05s; display: inline-flex; gap: 8px; align-items: center; justify-content: center; }
 .btn:hover:not(:disabled) { background: #2c3060; } .btn:active:not(:disabled) { transform: translateY(1px); }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
@@ -78,7 +75,6 @@ legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .confirm { display: inline-flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; color: var(--muted); }
 .savebar { position: sticky; bottom: -40px; margin: 0 -28px -40px; padding: 14px 28px; background: var(--bg); border-top: 1px solid var(--line); display: flex; gap: 10px; z-index: 5; }
 
-/* cards & lists */
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 16px 18px; }
 .form { display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px; } .form h3 { margin-bottom: 0; }
 .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 14px; margin: 8px 0; } .kv dt { color: var(--muted); } .kv dd { margin: 0; min-width: 0; }
@@ -93,9 +89,6 @@ legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .rows select { width: 230px; flex: none; }
 .rows select.choice-select { width: 280px; }
 .bios-files { list-style: none; margin: 0; padding: 0 0 0 4px; display: flex; flex-direction: column; gap: 3px; font-size: 13px; }
-/* tabs (Settings) */
-/* The baseline is an inset shadow, not a border the tabs overlap by a pixel: a negative margin there made the bar
-   overflow by 1px, and overflow-x: auto turns that into a scrollbar. Nothing here may overflow; in a very narrow window the tabs wrap. */
 .tabs { display: flex; flex-wrap: wrap; gap: 0 4px; margin: -4px 0 18px; box-shadow: inset 0 -1px 0 var(--line); }
 .tab { position: relative; background: none; border: 0; border-bottom: 2px solid transparent; padding: 10px 16px; font-weight: 550; color: var(--muted); white-space: nowrap; border-radius: 8px 8px 0 0; display: inline-flex; align-items: center; gap: 8px; }
 .tab:hover { color: var(--text); background: var(--panel); }
@@ -117,7 +110,6 @@ legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .spinner { width: 28px; height: 28px; border-radius: 50%; border: 3px solid var(--line); border-top-color: var(--accent); animation: spin .8s linear infinite; } .spinner.sm { width: 14px; height: 14px; border-width: 2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
-/* grid */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 18px; }
 .game-card { position: relative; background: none; border: 0; padding: 0; text-align: left; border-radius: var(--radius); transition: transform .12s; display: flex; flex-direction: column; gap: 8px; }
 .game-card:hover { transform: translateY(-3px); } .game-card:hover .cover { box-shadow: 0 8px 24px #0008; border-color: var(--accent); }
@@ -132,7 +124,6 @@ legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .game-sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .progress { width: 70%; height: 6px; background: #ffffff25; border-radius: 4px; overflow: hidden; } .progress.wide { width: 100%; margin: 6px 0 4px; } .progress > div { height: 100%; background: var(--accent-2); transition: width .15s; }
 
-/* drawer */
 .drawer-backdrop { position: fixed; inset: 0; background: #0008; display: flex; justify-content: flex-end; z-index: 20; animation: fade .12s; }
 .drawer { width: min(520px, 100%); height: 100%; background: var(--bg-2); border-left: 1px solid var(--line); padding: 22px 24px 40px; overflow-y: auto; position: relative; animation: slide .16s ease-out; }
 @keyframes slide { from { transform: translateX(30px); opacity: .4; } } @keyframes fade { from { opacity: 0; } }
@@ -141,18 +132,15 @@ legend { padding: 0 6px; font-size: 13px; color: var(--muted); }
 .emu-line { display: flex; gap: 8px; align-items: center; margin-top: 12px; font-size: 13.5px; flex-wrap: wrap; } .emu-line.warn { color: var(--warn); }
 .drawer section { margin-top: 22px; margin-bottom: 0; } .path { margin-top: 24px; word-break: break-all; }
 
-/* login */
 .center-screen { height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; overflow-y: auto; }
 .login { width: 460px; max-width: 100%; display: flex; flex-direction: column; gap: 16px; padding: 28px; }
 .brand-lg { display: flex; align-items: center; gap: 12px; } .brand-lg .logo { font-size: 32px; }
 
-/* toasts */
 .toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 10px; z-index: 50; width: 360px; max-width: calc(100vw - 36px); }
 .toast { background: var(--panel-2); border: 1px solid var(--line); border-left-width: 4px; border-radius: 10px; padding: 12px 8px 12px 14px; display: flex; gap: 8px; align-items: flex-start; box-shadow: 0 10px 30px #0009; animation: slide .16s ease-out; }
 .toast-success { border-left-color: var(--ok); } .toast-error { border-left-color: var(--bad); } .toast-info { border-left-color: var(--accent); }
 .toast-body { flex: 1; min-width: 0; font-size: 13.5px; } .toast-line { color: var(--muted); margin-top: 3px; line-height: 1.4; word-break: break-word; }
 
-/* header search: must beat the generic full-width input rule */
 .topbar h1 { white-space: nowrap; }
 .topbar input.search { width: 280px; flex: none; }
 .topbar-tools { display: flex; gap: 8px; align-items: center; }
@@ -163,7 +151,6 @@ input[type=checkbox], input[type=radio] { accent-color: var(--accent); }
 input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
 .page { padding-bottom: 24px; }
 
-/* ---- game controller mode ---- */
 .game-card { scroll-margin: 28px 0 96px; }
 .gamepad-active, .gamepad-active * { cursor: none !important; }
 .gamepad-active :focus { outline: 3px solid var(--accent-2); outline-offset: 3px; }
@@ -193,7 +180,6 @@ input:disabled, select:disabled { opacity: .45; cursor: not-allowed; }
 .osk-key.on { background: var(--accent); border-color: var(--accent); }
 .osk-key.done { background: #1f6f55; border-color: #2c9b78; }
 
-/* ---- RetroAchievements ---- */
 .ach-head { margin-bottom: 4px; } .ach-head h3 { margin: 0; }
 .ach-summary { margin: 10px 0 14px; }
 .ach-summary .progress.wide { height: 8px; margin: 8px 0; }

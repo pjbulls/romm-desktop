@@ -1,11 +1,4 @@
 #!/bin/sh
-# Re-vendors argosy-sigil (and the libraries it bundles) into vendor/argosy-sigil.
-#
-#   scripts/update-vendor.sh <commit> [<git url or local path>]
-#
-# Use the commit Argosy pins (its `sigil` submodule), so saves match what Argosy writes. Only the
-# files build.rs compiles are copied, unmodified. Afterwards run scripts/check-sigil-layout.sh and
-# paste any changed numbers into src/lib.rs's layout tests (a change means sigil.h changed shape).
 set -eu
 
 commit=${1:?usage: update-vendor.sh <commit> [<git url or path>]}
