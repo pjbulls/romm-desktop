@@ -902,8 +902,9 @@ async fn refresh_ra_after_play(app: &AppHandle, st: &AppState) {
 }
 
 /// Ask RomM to re-pull the user's progress from retroachievements.org, then reload this game.
-/// RomM only does that on a schedule (daily, and only if the admin enabled it) or on request, so
-/// without this the panel shows whatever RomM last fetched. Needs the `me.write` scope, which
+/// Before 5.5.0-alpha.3 RomM only does that on a schedule (daily, and only if the admin enabled it) or on
+/// request, so without this the panel shows whatever RomM last fetched; later ones also queue it themselves
+/// when a play session for a RetroAchievements game is reported. Needs the `me.write` scope, which
 /// the app deliberately doesn't ask for by default (it also allows editing the profile).
 #[tauri::command]
 async fn refresh_achievements(st: TauriState<'_, AppState>, rom_id: i64) -> CmdResult<AchievementsView> {

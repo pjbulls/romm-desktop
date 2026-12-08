@@ -276,7 +276,7 @@ pub struct UploadParams {
 /// RomM 5.5 gives a state a `content_hash` (the MD5 of its file, or of a zip's entries) when it is uploaded;
 /// states from before it have none until RomM reads them. `updated_at` and the size are what is left to go by
 /// then, and `updated_at` is not proof of a change: a RomM up to 5.5.0-beta.1 moves it for every state a
-/// snapshot prune keeps (fixed after beta.1, rommapp/romm#5718).
+/// snapshot prune keeps (fixed in beta.2, rommapp/romm#5718).
 #[derive(Debug, Clone, Deserialize)]
 pub struct StateInfo {
     pub id: i64,

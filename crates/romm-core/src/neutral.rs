@@ -5,10 +5,11 @@
 //! `tests/neutral_names_tests.rs` replays the cases that `tests/tools/romm_neutral_oracle.py` got from RomM's own
 //! code, and the same script regenerates them.
 //!
-//! There are two sets of rules, because RomM changed them after its last release (PR #5643, `0b1e449b0`: a
-//! cartridge's single-file unit may be named `<stem>.srm` on the Sega cartridge platforms, the Game Boy family
-//! and the DS). [`Rules::Beta1`] are those of 5.5.0-beta.1 (`ca8efb7a1`), which alpha.3 has too, and so of every
-//! released 5.5; [`Rules::Current`] are RomM's master since (`5f3b983b7`). Each has its own recorded cases.
+//! There are two sets of rules, because RomM relaxed them in 5.5.0-beta.2 (PR #5643: a cartridge's single-file
+//! unit may be named `<stem>.srm` on the Sega cartridge platforms, the Game Boy family and the DS).
+//! [`Rules::Beta1`] are those of every 5.5 from alpha.2 to beta.1; [`Rules::Current`] are those of beta.2 and
+//! later. The later rules only add to the earlier, so a name that passes under `Beta1` passes under both. Each
+//! has its own recorded cases.
 //!
 //! RomM looks at a neutral unit's *names* when a push carries it: a zip by its entries, a single file by the file
 //! name of the upload, each against the platform's neutral form, with `fullmatch`. That is why `upload_name`
@@ -93,7 +94,8 @@ fn is_stem_srm(name: &str) -> bool {
 pub enum Rules {
     /// RomM 5.5.0-beta.1 and every 5.5 before it: a single-file unit has the form's own names and no other.
     Beta1,
-    /// RomM since PR #5643: also `<stem>.srm` as a single-file unit, on the platforms whose form has that pattern.
+    /// RomM 5.5.0-beta.2 and later (PR #5643): also `<stem>.srm` as a single-file unit, on the platforms whose
+    /// form has that pattern.
     Current,
 }
 /// RomM's platform slugs that have a neutral form.
@@ -178,10 +180,9 @@ pub fn check_under(rules: Rules, platform_slug: &str, shape: Shape, members: &[&
 /// A platform RomM has no neutral form for is not checked there, and keeps `game_named`.
 ///
 /// The names are chosen under [`Rules::Beta1`], not the newest: `<stem>.srm` as a single file (what Sigil calls a
-/// cart's) is taken by RomM's master but by no release yet, and a name only master takes would be refused by a
-/// 5.5.0-beta.1 server. The canonical names (`save.sram`, `save.raw`) are taken by both, so a Game Boy cart's
-/// save still goes up as `save.sram`. This can move to [`Rules::Current`] once no server older than 5.5.0 final
-/// needs serving; nothing needs it to.
+/// cart's) is only taken from 5.5.0-beta.2 on, and would be refused by an earlier 5.5. The canonical names
+/// (`save.sram`, `save.raw`) are taken by every 5.5, so a Game Boy cart's save still goes up as `save.sram`,
+/// which is also what Argosy pushes.
 pub fn upload_name(platform_slug: &str, shape: Shape, artifact: &str, game_named: &str) -> String {
     if shape != Shape::Single {
         return game_named.to_string();

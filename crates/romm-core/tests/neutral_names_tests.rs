@@ -2,12 +2,13 @@
 //!
 //! RomM looks at the names in a neutral unit when a push carries one (see `romm_core::neutral`), and until this
 //! was checked a Game Boy cart without a clock (`Game.srm`) and a Dreamcast VMU (`Some Game.bin`) were both
-//! refused by every RomM 5.5, which has had that rule since save channels.
+//! refused by every RomM 5.5 up to beta.1, which has had that rule since save channels.
 //!
 //! RomM's rules have two versions (see `romm_core::neutral::Rules`), each with cases recorded from RomM's own
 //! code by `tools/romm_neutral_oracle.py --generate` (the commands are in its docstring):
-//! `romm_neutral_cases.json` from RomM's master, `romm_neutral_cases_beta1.json` from the 5.5.0-beta.1 tag. When
-//! RomM changes the rules again, regenerate both: a test here fails where the port no longer agrees.
+//! `romm_neutral_cases_beta1.json` from the 5.5.0-beta.1 tag, `romm_neutral_cases_beta2.json` from 5.5.0-beta.2.
+//! When RomM changes the rules again, regenerate against the newest tag: a test here fails where the port no
+//! longer agrees.
 
 mod common;
 
@@ -53,14 +54,14 @@ fn assert_replays(rules: Rules, json: &str) {
 }
 
 #[test]
-fn the_port_answers_as_romms_own_code_does_for_every_recorded_case() {
-    // RomM's master, as it is now.
-    assert_replays(Rules::Current, include_str!("fixtures/romm_neutral_cases.json"));
+fn the_port_answers_as_romm_5_5_0_beta_2_does_for_every_recorded_case() {
+    // The rules of beta.2 and later: beta.3 and master record the same cases.
+    assert_replays(Rules::Current, include_str!("fixtures/romm_neutral_cases_beta2.json"));
 }
 
 #[test]
 fn the_port_answers_as_romm_5_5_0_beta_1_did_for_every_recorded_case() {
-    // The rules of every released 5.5 (alpha.3 and beta.1 are the same).
+    // The rules of alpha.2 to beta.1, which are all the same.
     assert_replays(Rules::Beta1, include_str!("fixtures/romm_neutral_cases_beta1.json"));
 }
 
@@ -113,8 +114,8 @@ fn a_single_file_unit_is_pushed_under_a_name_romm_takes() {
     // A cart's raw save is called after the game by Sigil; RomM wants the member.
     assert_eq!(up("gb", Shape::Single, "Game.srm", "Game.srm"), "save.sram");
     assert_eq!(up("gbc", Shape::Single, "Pokemon Crystal.srm", "Pokemon Crystal.srm"), "save.sram");
-    // RomM's master would take `<stem>.srm` for these too, but no release does yet: the member name goes up on
-    // every platform that has the pattern, because it is taken by both.
+    // 5.5.0-beta.2 and later take `<stem>.srm` for these too, but earlier 5.5s don't: the member name goes up on
+    // every platform that has the pattern, because every 5.5 takes it.
     for (p, member) in [("gba", "save.sram"), ("genesis", "save.sram"), ("sms", "save.sram"), ("gamegear", "save.sram"), ("sega32", "save.sram"), ("nds", "save.raw")] {
         assert_eq!(up(p, Shape::Single, "Game.srm", "Game.srm"), member, "{p}");
     }
@@ -138,7 +139,7 @@ fn every_name_chosen_for_a_single_file_unit_passes_romms_check_where_one_can_be(
     for (platform, artifact) in [("gb", "Game.srm"), ("gbc", "Game.srm"), ("gba", "Game.srm"), ("nes", "Game.srm"), ("nds", "Game.sav"), ("dc", "vmu_A1.bin"), ("saturn", "backup.ram")] {
         let name = upload_name(platform, Shape::Single, artifact, "Game.xyz");
         assert_eq!(check(platform, Shape::Single, &[&name]), Ok(()), "{platform}: {name}");
-        // And by the rules of a release, which is what a server that is not master has.
+        // And under the earlier rules, which a server up to beta.1 still has.
         assert_eq!(check_under(Rules::Beta1, platform, Shape::Single, &[&name]), Ok(()), "{platform}: {name} (5.5.0-beta.1)");
     }
 }
@@ -187,7 +188,7 @@ fn a_game_boy_cart_with_and_without_a_clock_is_taken_by_romm() {
         let members = members_romm_sees(slug, &u, &format!("Game.{}", u.extension()));
         let refs: Vec<&str> = members.iter().map(String::as_str).collect();
         assert_eq!(check(slug, u.shape, &refs), Ok(()), "{label}: RomM would be shown {members:?}");
-        // And the name it was sent under before is what every released RomM refuses (RomM's master takes a
+        // And the name it was sent under before is what a RomM up to beta.1 refuses (beta.2 and later take a
         // `<stem>.srm` since #5643, which is why `upload_name` goes on sending the member's name).
         if !clock {
             let before = [format!("Game.{}", u.extension())];

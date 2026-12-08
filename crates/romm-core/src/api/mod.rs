@@ -225,7 +225,10 @@ const ROM_PAGE: i64 = 500;
 
 /// The query a `GET /api/roms` listing starts from. By name, which RomM breaks ties in by id: stable,
 /// so paging can't skip or repeat rows. The filter and character indexes are never wanted, and
-/// skipping them keeps big libraries fast.
+/// skipping them keeps big libraries fast, and so does leaving out each provider's raw metadata, which nothing
+/// here reads. (`with_filter_values` only matters before 5.5.0-beta.2, which serves the filter values from an
+/// endpoint of their own and ignores the parameter; `with_provider_metadata` is only taken from 5.5.0-alpha.1, and
+/// an earlier RomM ignores it.)
 fn listing_query(limit: i64, offset: i64, with_files: bool) -> Vec<(&'static str, String)> {
     vec![
         ("limit", limit.to_string()),
@@ -235,6 +238,7 @@ fn listing_query(limit: i64, offset: i64, with_files: bool) -> Vec<(&'static str
         ("with_char_index", "false".into()),
         ("with_filter_values", "false".into()),
         ("with_rom_id_index", "false".into()),
+        ("with_provider_metadata", "false".into()),
     ]
 }
 
@@ -571,8 +575,8 @@ impl RommClient {
     }
 
     /// The size of each of `ids`, in the order given, each once. For the versions of a game:
-    /// RomM's `sibling_roms` names them but says nothing about their size, and the server can't
-    /// be asked for several ROMs at once, so this is one request each. A ROM that can't be read
+    /// RomM's `sibling_roms` names them but says nothing about their size, so this is one request
+    /// each (5.5.0-beta.1 and later can list several by `rom_ids`; this doesn't use that). A ROM that can't be read
     /// (removed meanwhile, a server hiccup) is left out rather than failing the others.
     pub async fn rom_sizes(&self, ids: &[i64]) -> Vec<RomSize> {
         /// More than any game has versions; a bound on what one call can cost.
@@ -839,6 +843,10 @@ impl RommClient {
     /// Create or replace a state. Without `existing_id` this is `POST /api/states`, which RomM
     /// treats as an upsert on (user, ROM, file name). With it, `PUT /api/states/{id}`.
     /// The file is streamed from disk rather than read into memory (states can be 100+ MB).
+    ///
+    /// `device_id` is the device that wrote the state. RomM 5.5 records it as the state's origin and its
+    /// web player passes over a state from another device, but counts one with no origin as its own, so a
+    /// state from a RetroArch core would otherwise be offered to EmulatorJS. Earlier RomMs ignore it.
     pub async fn upload_state(
         &self,
         rom_id: i64,
@@ -847,6 +855,7 @@ impl RommClient {
         name: &str,
         path: &Path,
         screenshot: Option<&Path>,
+        device_id: Option<&str>,
     ) -> Result<StateInfo> {
         async fn file_part(path: &Path, name: &str) -> Result<multipart::Part> {
             let file = tokio::fs::File::open(path).await?;
@@ -867,6 +876,10 @@ impl RommClient {
                 .upload_http
                 .post(self.url(&["states"])?)
                 .query(&[("rom_id", rom_id.to_string()), ("emulator", emulator.to_string())]),
+        };
+        let rb = match device_id {
+            Some(d) => rb.query(&[("device_id", d)]),
+            None => rb,
         };
         let answer = self.send_upload(self.authed(rb.multipart(form)), size).await?;
         answer.check()?.json()

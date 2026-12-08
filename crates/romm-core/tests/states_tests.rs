@@ -10,7 +10,7 @@ use romm_core::retroarch;
 use romm_core::saves::md5_bytes;
 use romm_core::state::{state_key, LocalRom, State, StateRecord};
 use romm_core::session::SyncCtx;
-use romm_core::states::{overview, overview_or_local, sync_states, StateOptions, StateStatus};
+use romm_core::states::{overview, overview_or_local, sync_states, sync_states_for_device, StateOptions, StateStatus};
 use romm_core::sync::{ConflictPolicy, EmuEnv};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, path_regex, query_param};
@@ -165,6 +165,57 @@ async fn only_local_changed_replaces_the_server_copy_in_place() {
     assert!(reqs(&server, "POST", "/api/states").await.is_empty(), "must update, not create a duplicate");
     let rec = &db.states[&state_key(7, "retroarch", "Zelda.state1")];
     assert_eq!((rec.server_updated_at.as_str(), rec.local_hash.as_str()), ("T2", md5_bytes(b"v2").as_str()));
+}
+
+// RomM 5.5 records the device that wrote a state, and its web player counts a state with no origin as its
+// own, so a RetroArch state uploaded without one could be offered to EmulatorJS. An earlier RomM ignores it.
+#[tokio::test]
+async fn a_new_state_names_the_device_that_wrote_it() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![]).await;
+    Mock::given(method("POST")).and(path("/api/states"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(st(5, "Zelda.state1", 2, "T1", "retroarch"))).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"v1");
+    let mut db = State::default();
+    let rep = sync_states_for_device(&client(&server), Some("dev-1"), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    assert_eq!(rep.uploaded, ["Zelda.state1"]);
+    let up = &reqs(&server, "POST", "/api/states").await[0];
+    assert_eq!((q(up)["rom_id"].as_str(), q(up)["emulator"].as_str(), q(up)["device_id"].as_str()), ("7", "retroarch", "dev-1"));
+}
+
+#[tokio::test]
+async fn a_replaced_state_names_the_device_too() {
+    // RomM takes the origin from the PUT, and a PUT that names none leaves the state's origin unknown.
+    let server = MockServer::start().await;
+    mock_list(&server, vec![st(5, "Zelda.state1", 2, "T1", "retroarch")]).await;
+    Mock::given(method("PUT")).and(path("/api/states/5"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(st(5, "Zelda.state1", 2, "T2", "retroarch"))).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"v2");
+    let mut db = State::default();
+    baseline(&mut db, "Zelda.state1", b"v1", "T1", 2, 5);
+    let rep = sync_states_for_device(&client(&server), Some("dev-1"), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    assert_eq!(rep.uploaded, ["Zelda.state1"]);
+    let up = &reqs(&server, "PUT", "/api/states/5").await[0];
+    assert_eq!(q(up).get("device_id").map(String::as_str), Some("dev-1"));
+}
+
+#[tokio::test]
+async fn without_a_device_no_device_is_named() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![]).await;
+    Mock::given(method("POST")).and(path("/api/states"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(st(5, "Zelda.state1", 2, "T1", "retroarch"))).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = ra_env(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Zelda.state1"), b"v1");
+    let mut db = State::default();
+    sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    let up = &reqs(&server, "POST", "/api/states").await[0];
+    assert!(!q(up).contains_key("device_id"), "{:?}", q(up));
 }
 
 #[tokio::test]
@@ -428,6 +479,8 @@ async fn a_round_syncs_the_saves_and_then_the_states() {
     round.saves.expect("the saves half ran");
     assert_eq!(round.states.expect("states were on").expect("the states half ran").uploaded, ["Zelda.state1"]);
     assert_eq!(reqs(&server, "POST", "/api/sync/negotiate").await.len(), 1);
+    // The round's own device is the one named on the state it uploads.
+    assert_eq!(q(&reqs(&server, "POST", "/api/states").await[0]).get("device_id").map(String::as_str), Some("dev"));
 }
 
 #[tokio::test]

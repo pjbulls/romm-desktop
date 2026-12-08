@@ -228,6 +228,7 @@ struct Ctx<'a> {
     policy: ConflictPolicy,
     opts: &'a StateOptions,
     emu: String,
+    device_id: Option<&'a str>,
 }
 
 /// A game's states as the server lists them, by file name: `emu`'s to sync, and apart from them whatever
@@ -277,8 +278,24 @@ async fn server_states(client: &RommClient, rom: &LocalRom, emu: &str) -> Result
     Ok(out)
 }
 
+/// [`sync_states_for_device`] for a caller with no device of its own: what it uploads has no origin.
 pub async fn sync_states(
     client: &RommClient,
+    db: &mut State,
+    backup_dir: &Path,
+    rom: &LocalRom,
+    env: &EmuEnv,
+    policy: ConflictPolicy,
+    opts: &StateOptions,
+) -> Result<StateReport> {
+    sync_states_for_device(client, None, db, backup_dir, rom, env, policy, opts).await
+}
+
+/// Syncs `rom`'s states for `emu`. `device_id` is named on every upload, so RomM 5.5 records which device a
+/// state came from (see [`RommClient::upload_state`]).
+pub async fn sync_states_for_device(
+    client: &RommClient,
+    device_id: Option<&str>,
     db: &mut State,
     backup_dir: &Path,
     rom: &LocalRom,
@@ -295,7 +312,7 @@ pub async fn sync_states(
     let locals = local_states(env, rom, db);
     let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).cloned().collect();
 
-    let ctx = Ctx { client, backup_dir, rom, env, policy, opts, emu };
+    let ctx = Ctx { client, backup_dir, rom, env, policy, opts, emu, device_id };
     for name in names {
         if let (true, Some(other)) = (locals.contains_key(&name), server.collision(&name)) {
             report.conflicts.push(collision_conflict(rom, &name, other));
@@ -411,7 +428,7 @@ async fn upload(
     };
     let png = png_path.exists().then_some(png_path);
     let upload_name = as_name.unwrap_or(name);
-    let info = match ctx.client.upload_state(ctx.rom.rom_id, &ctx.emu, existing_id, upload_name, path, png.as_deref()).await {
+    let info = match ctx.client.upload_state(ctx.rom.rom_id, &ctx.emu, existing_id, upload_name, path, png.as_deref(), ctx.device_id).await {
         Ok(info) => info,
         // An archive has a name of its own, which no channel can hold; anything else is a state that one does.
         Err(e) if as_name.is_none() && refused_by_channel(&e) => {

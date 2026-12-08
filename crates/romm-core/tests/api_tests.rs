@@ -124,6 +124,7 @@ async fn roms_sends_the_platform_and_the_page_it_is_asked_for() {
         .and(query_param("limit", "500"))
         .and(query_param("platform_ids", "3"))
         .and(query_param("with_char_index", "false"))
+        .and(query_param("with_provider_metadata", "false"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": first, "total": 503, "limit": 500, "offset": 0})))
         .expect(1)
         .mount(&server)
@@ -769,7 +770,7 @@ async fn an_upload_may_outlast_the_read_timeout_that_ordinary_calls_have() {
     let state = dir.path().join("a.state");
     std::fs::write(&state, b"state").unwrap();
     Mock::given(method("POST")).and(path("/api/states")).respond_with(ResponseTemplate::new(200).set_body_json(state_stored()).set_delay(slow)).mount(&server).await;
-    c.upload_state(1, "retroarch", None, "a.state", &state, None).await.expect("a state may take longer than the read timeout");
+    c.upload_state(1, "retroarch", None, "a.state", &state, None, None).await.expect("a state may take longer than the read timeout");
     let manifest = romm_core::api::types::Manifest {
         rom_file_id: 70,
         channel_id: "chan-1".into(),
@@ -992,7 +993,7 @@ async fn every_upload(c: &RommClient) -> Vec<Option<romm_core::Result<()>>> {
     vec![
         tokio::time::timeout(within(5), c.upload_save(&p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
         tokio::time::timeout(within(5), c.replace_save(9, &p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
-        tokio::time::timeout(within(5), c.upload_state(1, "retroarch", None, "a.state", &state, None)).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.upload_state(1, "retroarch", None, "a.state", &state, None, None)).await.ok().map(|r| r.map(drop)),
         tokio::time::timeout(within(5), c.push_snapshot("dev-1", &manifest(), Some(("a.srm".into(), vec![1, 2, 3])))).await.ok().map(|r| r.map(drop)),
     ]
 }
