@@ -52,11 +52,6 @@ fn is_stem_srm(name: &str) -> bool {
     name.strip_suffix(".srm").is_some_and(|stem| !stem.is_empty() && !stem.contains('/'))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rules {
-    Beta1,
-    Current,
-}
 fn form_of(platform_slug: &str) -> Option<Form> {
     Some(match platform_slug {
         "nes" | "famicom" | "snes" | "sfam" => Form::Battery,
@@ -95,15 +90,11 @@ impl fmt::Display for Refusal {
 }
 
 pub fn check(platform_slug: &str, shape: Shape, members: &[&str]) -> Result<(), Refusal> {
-    check_under(Rules::Current, platform_slug, shape, members)
-}
-
-pub fn check_under(rules: Rules, platform_slug: &str, shape: Shape, members: &[&str]) -> Result<(), Refusal> {
     if has_no_neutral_form(platform_slug) {
         return Err(Refusal::NoForm(platform_slug.into()));
     }
     let Some(form) = form_of(platform_slug) else { return Ok(()) };
-    let stem_srm = |n: &str| rules == Rules::Current && shape == Shape::Single && form.takes_stem_srm() && is_stem_srm(n);
+    let stem_srm = |n: &str| shape == Shape::Single && form.takes_stem_srm() && is_stem_srm(n);
     let mut strays: Vec<String> = members.iter().filter(|n| !form.allows(n) && !stem_srm(n)).map(|n| n.to_string()).collect();
     if !strays.is_empty() {
         strays.sort();
@@ -123,7 +114,7 @@ pub fn upload_name(platform_slug: &str, shape: Shape, artifact: &str, game_named
         return game_named.to_string();
     }
     let Some(form) = form_of(platform_slug) else { return game_named.to_string() };
-    if check_under(Rules::Beta1, platform_slug, shape, &[artifact]).is_ok() {
+    if form.is_save(artifact) {
         return artifact.to_string();
     }
     form.only_member().unwrap_or(game_named).to_string()

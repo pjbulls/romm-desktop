@@ -1815,7 +1815,7 @@ async fn snapshot_server() -> MockServer {
     Mock::given(method("GET"))
         .and(path("/api/heartbeat"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "SYSTEM": {"VERSION": "5.5.0-beta.1"},
+            "SYSTEM": {"VERSION": "5.5.1"},
             "SAVE_SYNC": {"SNAPSHOT_RETENTION": 10, "SNAPSHOT_BRANCH_LIFETIME_DAYS": 30}
         })))
         .mount(&server)

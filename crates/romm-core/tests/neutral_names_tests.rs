@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use romm_core::neutral::{check, check_under, upload_name, Refusal, Rules};
+use romm_core::neutral::{check, upload_name, Refusal};
 use romm_core::unit::{self, Identity, Route, Shape};
 
 fn kind(r: &Result<(), Refusal>) -> &'static str {
@@ -14,7 +14,7 @@ fn kind(r: &Result<(), Refusal>) -> &'static str {
     }
 }
 
-fn replay(rules: Rules, json: &str) -> (usize, Vec<String>) {
+fn replay(json: &str) -> (usize, Vec<String>) {
     let cases: Vec<(String, String, Vec<String>, String)> = serde_json::from_str(json).unwrap();
     let mut wrong = vec![];
     for (platform, shape, members, expected) in &cases {
@@ -24,7 +24,7 @@ fn replay(rules: Rules, json: &str) -> (usize, Vec<String>) {
             other => panic!("{other}"),
         };
         let members: Vec<&str> = members.iter().map(String::as_str).collect();
-        let got = check_under(rules, platform, shape, &members);
+        let got = check(platform, shape, &members);
         if kind(&got) != expected {
             wrong.push(format!("{platform} {shape:?} {members:?}: RomM says {expected}, the port {got:?}"));
         }
@@ -32,37 +32,22 @@ fn replay(rules: Rules, json: &str) -> (usize, Vec<String>) {
     (cases.len(), wrong)
 }
 
-fn assert_replays(rules: Rules, json: &str) {
-    let (total, wrong) = replay(rules, json);
+fn assert_replays(json: &str) {
+    let (total, wrong) = replay(json);
     assert!(total > 1000, "{total}");
     assert!(wrong.is_empty(), "{} of {} cases differ:\n{}", wrong.len(), total, wrong.iter().take(15).cloned().collect::<Vec<_>>().join("\n"));
 }
 
 #[test]
 fn the_port_answers_as_romm_5_5_0_beta_2_does_for_every_recorded_case() {
-    assert_replays(Rules::Current, include_str!("fixtures/romm_neutral_cases_beta2.json"));
+    assert_replays(include_str!("fixtures/romm_neutral_cases_beta2.json"));
 }
 
 #[test]
-fn the_port_answers_as_romm_5_5_0_beta_1_did_for_every_recorded_case() {
-    assert_replays(Rules::Beta1, include_str!("fixtures/romm_neutral_cases_beta1.json"));
-}
-
-#[test]
-fn the_two_sets_of_rules_differ_only_where_romm_changed_them() {
-    let (_, current_vs_beta1) = replay(Rules::Current, include_str!("fixtures/romm_neutral_cases_beta1.json"));
-    let platforms: std::collections::BTreeSet<&str> = current_vs_beta1.iter().map(|l| l.split(' ').next().unwrap()).collect();
-    assert_eq!(platforms.into_iter().collect::<Vec<_>>(), ["gamegear", "gb", "gba", "gbc", "genesis", "nds", "sega32", "sms"]);
-    assert_eq!(current_vs_beta1.len(), 16, "two names on each: {current_vs_beta1:?}");
-    assert!(current_vs_beta1.iter().all(|l| l.contains("Single") && l.contains("says stray")), "{current_vs_beta1:?}");
-}
-
-#[test]
-fn a_stem_srm_is_a_single_unit_where_the_form_has_the_pattern_under_current_rules_only() {
+fn a_stem_srm_is_a_single_unit_where_the_form_has_the_pattern() {
     for p in ["gb", "gbc", "gba", "genesis", "sms", "gamegear", "sega32", "nds"] {
         for name in ["Game.srm", "My Game.srm"] {
             assert_eq!(check(p, Shape::Single, &[name]), Ok(()), "{p}: {name}");
-            assert!(check_under(Rules::Beta1, p, Shape::Single, &[name]).is_err(), "{p}: {name} was refused before");
         }
         for name in [".srm", "dir/Game.srm", "Game.SRM", "Game.sav", "Game.srm.bak"] {
             assert!(check(p, Shape::Single, &[name]).is_err(), "{p}: {name}");
@@ -77,8 +62,8 @@ fn a_stem_srm_is_a_single_unit_where_the_form_has_the_pattern_under_current_rule
 
 #[test]
 fn a_refusal_reads_as_romms_does() {
-    let e = check_under(Rules::Beta1, "gb", Shape::Single, &["Game.srm"]).unwrap_err();
-    assert_eq!(e.to_string(), "Game.srm isn't a neutral member name for gb");
+    let e = check("nes", Shape::Single, &["Game.srm"]).unwrap_err();
+    assert_eq!(e.to_string(), "Game.srm isn't a neutral member name for nes");
     assert_eq!(check("gb", Shape::Single, &["Game.sav"]).unwrap_err().to_string(), "Game.sav isn't a neutral member name for gb");
     assert_eq!(check("gb", Shape::Multi, &["clock.rtc"]).unwrap_err().to_string(), "the unit holds no save for gb");
     assert_eq!(check("fds", Shape::Single, &["save.sram"]).unwrap_err().to_string(), "fds has no neutral form yet; push it as native");
@@ -108,7 +93,6 @@ fn every_name_chosen_for_a_single_file_unit_passes_romms_check_where_one_can_be(
     for (platform, artifact) in [("gb", "Game.srm"), ("gbc", "Game.srm"), ("gba", "Game.srm"), ("nes", "Game.srm"), ("nds", "Game.sav"), ("dc", "vmu_A1.bin"), ("saturn", "backup.ram")] {
         let name = upload_name(platform, Shape::Single, artifact, "Game.xyz");
         assert_eq!(check(platform, Shape::Single, &[&name]), Ok(()), "{platform}: {name}");
-        assert_eq!(check_under(Rules::Beta1, platform, Shape::Single, &[&name]), Ok(()), "{platform}: {name} (5.5.0-beta.1)");
     }
 }
 
@@ -154,8 +138,7 @@ fn a_game_boy_cart_with_and_without_a_clock_is_taken_by_romm() {
         let refs: Vec<&str> = members.iter().map(String::as_str).collect();
         assert_eq!(check(slug, u.shape, &refs), Ok(()), "{label}: RomM would be shown {members:?}");
         if !clock {
-            let before = [format!("Game.{}", u.extension())];
-            assert!(check_under(Rules::Beta1, slug, u.shape, &[before[0].as_str()]).is_err(), "{label}: {before:?}");
+            assert_eq!(members, ["save.sram"], "{label}");
         }
     }
 }
