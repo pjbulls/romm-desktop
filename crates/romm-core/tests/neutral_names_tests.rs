@@ -39,8 +39,8 @@ fn assert_replays(json: &str) {
 }
 
 #[test]
-fn the_port_answers_as_romm_5_5_0_beta_2_does_for_every_recorded_case() {
-    assert_replays(include_str!("fixtures/romm_neutral_cases_beta2.json"));
+fn the_port_answers_as_romm_5_5_0_does_for_every_recorded_case() {
+    assert_replays(include_str!("fixtures/romm_neutral_cases_5_5_0.json"));
 }
 
 #[test]

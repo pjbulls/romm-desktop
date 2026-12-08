@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Runs RomM's real `check_neutral_unit` (backend/handler/snapshots/neutral.py), for tests/neutral_names_tests.rs.
 
-    romm_neutral_oracle.py <romm>/backend --generate > ../fixtures/romm_neutral_cases_beta2.json
+    romm_neutral_oracle.py <romm>/backend --generate > ../fixtures/romm_neutral_cases_5_5_0.json
         every platform RomM knows a neutral form for (and two it doesn't), against a spread of member names.
-        Run it on the 5.5.0-beta.2 tag for `romm_neutral_cases_beta2.json` (beta.3 and master give the same file).
+        Run it on the 5.5.0 tag for `romm_neutral_cases_5_5_0.json` (5.5.1 gives the same file).
         When the rules change again, add a file for the first release that has them.
     romm_neutral_oracle.py <romm>/backend < cases.jsonl
         one JSON object per line, {"platform": "dc", "shape": "SINGLE", "members": ["x.bin"]}, answered in kind
