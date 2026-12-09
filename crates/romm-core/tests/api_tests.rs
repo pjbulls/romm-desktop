@@ -1027,7 +1027,7 @@ async fn a_sweep_reads_the_files_of_its_games_in_one_request_and_each_is_handed_
     let server = MockServer::start().await;
     heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
     Mock::given(method("GET")).and(path("/api/roms"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1), rom_with_a_file(2)], "total": null, "limit": 2, "offset": 0})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1), rom_with_a_file(2)], "total": null, "limit": 2, "offset": 0, "char_index": {}, "rom_id_index": []})))
         .mount(&server).await;
     serve_rom(&server, 1).await;
     let c = authed(&server);
@@ -1060,19 +1060,24 @@ async fn nothing_is_read_ahead_from_a_server_without_snapshot_sync() {
 }
 
 #[tokio::test]
-async fn a_snapshot_server_that_ignores_rom_ids_is_left_to_the_read_of_each_rom() {
+async fn a_game_in_the_answer_that_was_not_asked_for_is_not_kept() {
     let server = MockServer::start().await;
     heartbeat(&server, json!({"SAVE_SYNC": {}})).await;
     Mock::given(method("GET")).and(path("/api/roms"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1), rom_with_a_file(9)], "total": 120, "limit": 2, "offset": 0})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items": [rom_with_a_file(1), rom_with_a_file(9)], "total": null, "limit": 2, "offset": 0})))
         .mount(&server).await;
-    serve_rom(&server, 1).await;
+    serve_rom(&server, 2).await;
+    serve_rom(&server, 9).await;
     let c = authed(&server);
 
     c.prefetch_rom_files(&[1, 2]).await;
 
     assert_eq!(c.rom_files(1).await.unwrap()[0].id, 10);
-    assert_eq!(count(&server, "GET", "/api/roms/1").await, 1);
+    assert_eq!(count(&server, "GET", "/api/roms/1").await, 0);
+    assert_eq!(c.rom_files(9).await.unwrap()[0].id, 90);
+    assert_eq!(count(&server, "GET", "/api/roms/9").await, 1, "9 was not asked for, so it was never held");
+    assert_eq!(c.rom_files(2).await.unwrap()[0].id, 20);
+    assert_eq!(count(&server, "GET", "/api/roms/2").await, 1);
 }
 
 #[tokio::test]

@@ -443,9 +443,6 @@ impl RommClient {
             let mut q = listing_query(chunk.len() as i64, 0, true);
             q.extend(chunk.iter().map(|id| ("rom_ids", id.to_string())));
             let Ok(page) = self.get_json::<Page<Rom>>(&["roms"], &q).await else { return };
-            if page.total.is_some() {
-                return;
-            }
             let wanted: std::collections::HashSet<i64> = chunk.iter().copied().collect();
             if let Ok(mut held) = self.prefetched_files.lock() {
                 held.retain(|_, (at, _)| at.elapsed() < PREFETCHED_FILES_TTL);
