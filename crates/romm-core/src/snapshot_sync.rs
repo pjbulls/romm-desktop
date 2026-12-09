@@ -205,15 +205,9 @@ enum Pushed {
 
 impl<'a> Syncer<'a> {
     pub(super) async fn sync_rom_snapshots(&mut self, rom: &LocalRom, env: &EmuEnv, play: Option<PlaySession>) -> Result<SyncReport> {
-        let id = identity_for(self.state, rom);
-        let plan = route::plan(env, rom, &id);
+        let (id, plan) = self.plan_and_claim(rom, env, play.is_some());
         let mut report = SyncReport::default();
 
-        if let Some(p @ Plan { kind: Kind::Unit(route), .. }) = &plan {
-            if unit::has_unowned_saves(&route.platform) {
-                self.claim_unowned(rom, &id, p, route, play.is_some());
-            }
-        }
         if let Some(p) = &plan {
             match gather_from_state(self.state, rom, &id, p) {
                 Err(e) => report.failed.push(format!("{}: {e}", name_base(rom, plan.as_ref()))),
@@ -334,10 +328,6 @@ impl<'a> Syncer<'a> {
         Ok(())
     }
 
-    fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, env: &EmuEnv, dirty: bool, in_session: bool) -> bool {
-        self.state.push_is_hardcore(rom_id, emulator, dirty, in_session, || hardcore::session_is_hardcore(env))
-    }
-
     async fn push_local(&mut self, cx: &Cx<'_>, plan: &Plan, view: &View, local: &LocalUnit, push: Push) -> Result<Pushed> {
         let Push { expected, parent, hardcore, approve_downgrade } = push;
         let bytes = local.bytes()?;
@@ -438,8 +428,7 @@ impl<'a> Syncer<'a> {
                         Pushed::Downgrade => return Err(Error::msg("the server refused to keep this device's save as a branch")),
                     }
                 }
-                let ext = Path::new(&local.file_name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                report.archived.push(upload_name(&saves::conflict_name(&name_base(cx.rom, cx.plan)), &ext));
+                report.archived.push(conflict_archive_name(cx, local));
                 self.apply_snapshot(cx, plan, view, cur, report).await
             }
             ConflictPolicy::DeviceWins => {

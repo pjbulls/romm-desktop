@@ -32,6 +32,14 @@ fn upload_limit(bytes: u64) -> Duration {
 
 const RETRY_WAITS_MS: [u64; 2] = [150, 450];
 
+/// How a request reaches the server: `Queued` takes its turn behind the other calls this client
+/// (and other programs sharing the lock file) make; `Direct` goes out at once.
+#[derive(Clone, Copy)]
+enum Lane {
+    Queued,
+    Direct,
+}
+
 const PROCESS_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -308,6 +316,13 @@ impl RommClient {
         }
     }
 
+    async fn dispatch(&self, rb: reqwest::RequestBuilder, lane: Lane) -> Result<Response> {
+        match lane {
+            Lane::Queued => self.send(rb).await,
+            Lane::Direct => self.headers(rb).await,
+        }
+    }
+
     async fn headers(&self, rb: reqwest::RequestBuilder) -> Result<Response> {
         match tokio::time::timeout(self.header_wait, rb.send()).await {
             Ok(r) => Ok(r?),
@@ -320,10 +335,16 @@ impl RommClient {
     }
 
     async fn send_retrying(&self, rb: reqwest::RequestBuilder) -> Result<Response> {
+        self.retrying(rb, Lane::Queued).await
+    }
+
+    /// Sends `rb`, trying again after a short wait when the server answers with a glitch (500,
+    /// 502, 503, 504). A request whose body can't be copied (an upload) is sent once.
+    async fn retrying(&self, rb: reqwest::RequestBuilder, lane: Lane) -> Result<Response> {
         let mut waits = RETRY_WAITS_MS.iter();
         loop {
-            let Some(attempt) = rb.try_clone() else { return self.send(rb).await };
-            let resp = self.send(attempt).await?;
+            let Some(attempt) = rb.try_clone() else { return self.dispatch(rb, lane).await };
+            let resp = self.dispatch(attempt, lane).await?;
             if !matches!(resp.status().as_u16(), 500 | 502 | 503 | 504) {
                 return Ok(resp);
             }
@@ -341,6 +362,13 @@ impl RommClient {
         let status = resp.status().as_u16();
         let url = resp.url().to_string();
         Err(status_error(status, url, resp.text().await.unwrap_or_default()))
+    }
+
+    /// GETs `rb` with the usual retries and reads the whole body, with its content type.
+    async fn get_bytes(&self, rb: reqwest::RequestBuilder, lane: Lane) -> Result<(Vec<u8>, Option<String>)> {
+        let resp = Self::check(self.retrying(rb, lane).await?).await?;
+        let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
+        Ok((resp.bytes().await?.to_vec(), ctype))
     }
 
     async fn get_json<T: DeserializeOwned>(&self, segments: &[&str], query: &[(&str, String)]) -> Result<T> {
@@ -575,30 +603,24 @@ impl RommClient {
         q
     }
 
-    pub async fn upload_save(&self, p: &UploadParams, bytes: Vec<u8>) -> Result<Save> {
+    /// Stores `bytes` as a save: a new one, or with an `existing` id the replacement of that one.
+    /// Never retried: sending a save twice could leave two behind, and the body can't be copied.
+    pub async fn store_save(&self, existing: Option<i64>, p: &UploadParams, bytes: Vec<u8>) -> Result<Save> {
         let mut q = Self::upload_query(p);
-        q.push(("rom_id", p.rom_id.to_string()));
-        q.push(("overwrite", "false".into()));
-        q.push(("autocleanup", "true".into()));
-        q.push(("autocleanup_limit", "10".into()));
+        let rb = match existing {
+            Some(id) => self.upload_http.put(self.url(&["saves", &id.to_string()])?),
+            None => {
+                q.push(("rom_id", p.rom_id.to_string()));
+                q.push(("overwrite", "false".into()));
+                q.push(("autocleanup", "true".into()));
+                q.push(("autocleanup_limit", "10".into()));
+                self.upload_http.post(self.url(&["saves"])?)
+            }
+        };
         let size = bytes.len() as u64;
         let part = multipart::Part::bytes(bytes).file_name(p.file_name.clone());
         let form = multipart::Form::new().part("saveFile", part);
-        let answer = self
-            .send_upload(self.authed(self.upload_http.post(self.url(&["saves"])?).query(&q).multipart(form)), size)
-            .await?;
-        answer.check()?.json()
-    }
-
-    pub async fn replace_save(&self, save_id: i64, p: &UploadParams, bytes: Vec<u8>) -> Result<Save> {
-        let q = Self::upload_query(p);
-        let size = bytes.len() as u64;
-        let part = multipart::Part::bytes(bytes).file_name(p.file_name.clone());
-        let form = multipart::Form::new().part("saveFile", part);
-        let answer = self
-            .send_upload(self.authed(self.upload_http.put(self.url(&["saves", &save_id.to_string()])?).query(&q).multipart(form)), size)
-            .await?;
-        answer.check()?.json()
+        self.send_upload(self.authed(rb.query(&q).multipart(form)), size).await?.check()?.json()
     }
 
     fn server_relative(&self, path: &str) -> Result<Url> {
@@ -606,11 +628,10 @@ impl RommClient {
         Url::parse(&format!("{}{}", self.base, rel)).map_err(|e| Error::msg(e.to_string()))
     }
 
+    /// A cover, badge or other file the server hosts. These are fetched many at a time, so they
+    /// go straight out rather than taking a turn in the queue the sync calls share.
     pub async fn fetch_asset(&self, path: &str) -> Result<(Vec<u8>, Option<String>)> {
-        let url = self.server_relative(path)?;
-        let resp = Self::check(self.headers(self.authed(self.http.get(url))).await?).await?;
-        let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_string);
-        Ok((resp.bytes().await?.to_vec(), ctype))
+        self.get_bytes(self.authed(self.http.get(self.server_relative(path)?)), Lane::Direct).await
     }
 
     pub async fn channels(&self, rom_file_ids: &[i64]) -> Result<Vec<Channel>> {
@@ -665,9 +686,8 @@ impl RommClient {
     }
 
     pub async fn download_snapshot_save(&self, download_path: &str) -> Result<Vec<u8>> {
-        let url = self.server_relative(download_path)?;
-        let resp = Self::check(self.send_retrying(self.authed(self.http.get(url))).await?).await?;
-        Ok(resp.bytes().await?.to_vec())
+        let rb = self.authed(self.http.get(self.server_relative(download_path)?));
+        Ok(self.get_bytes(rb, Lane::Queued).await?.0)
     }
 
     pub async fn ingest_play_sessions(&self, device_id: &str, sessions: &[PlaySession]) -> Result<()> {
@@ -743,8 +763,7 @@ impl RommClient {
             ("optimistic", "true".to_string()),
         ];
         let url = self.url(&["saves", &save_id.to_string(), "content"])?;
-        let resp = self.send_retrying(self.authed(self.http.get(url).query(&q))).await?;
-        Ok(Self::check(resp).await?.bytes().await?.to_vec())
+        Ok(self.get_bytes(self.authed(self.http.get(url).query(&q)), Lane::Queued).await?.0)
     }
 }
 

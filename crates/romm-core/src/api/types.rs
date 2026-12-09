@@ -364,16 +364,14 @@ pub struct Me {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Capabilities {
-    pub version: String,
+    /// Whether the server speaks snapshot sync (RomM 5.5+), which a heartbeat announces with a
+    /// `SAVE_SYNC` section. Anything else is synced the older save-slot way.
     pub snapshots: bool,
 }
 
 impl Capabilities {
     pub fn from_heartbeat(v: &serde_json::Value) -> Self {
-        Self {
-            version: v.pointer("/SYSTEM/VERSION").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
-            snapshots: v.get("SAVE_SYNC").is_some_and(serde_json::Value::is_object),
-        }
+        Self { snapshots: v.get("SAVE_SYNC").is_some_and(serde_json::Value::is_object) }
     }
 }
 

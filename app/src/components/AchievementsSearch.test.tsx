@@ -8,6 +8,9 @@ const ach = (id: number, over: Partial<Achievement> = {}): Achievement => ({
   id, title: `Achievement ${id}`, description: `Do thing ${id}`, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
 });
 
+// Presentation only: what each control and message looks like for the props the panel is given.
+// Which achievements a combination of controls leaves in the list is pinned down, once, in
+// ../achievementSearch.test.ts.
 const SET = [ach(1, { earned: true }), ach(2), ach(3, { kind: "missable" }), ach(4, { kind: "missable", earned: true })];
 
 const view = (over: Partial<AchievementsView> = {}): AchievementsView => {
@@ -28,6 +31,8 @@ const rows = (html: string) => (html.match(/data-testid="achievement"/g) ?? []).
 const chip = (html: string, id: string) => html.match(new RegExp(`<button[^>]*data-testid="${id}"[^>]*>.*?</button>`))?.[0] ?? "";
 const number = (html: string, id: string) => chip(html, id).match(/<span class="muted">(\d+)<\/span>/)?.[1];
 
+const KIND_SET = [ach(1, { kind: "progression", earned: true }), ach(2, { kind: "progression" }), ach(3, { kind: "missable" }), ach(4)];
+
 describe("search box and missable filter", () => {
   it("offers both next to the earned/locked filters", () => {
     const html = render(view());
@@ -39,12 +44,14 @@ describe("search box and missable filter", () => {
     expect(html).toContain('data-testid="ach-filter-locked"');
   });
 
-  it("shows the search text it was given", () => {
-    expect(render(view(), { query: "boss" })).toMatch(/<input[^>]*value="boss"/);
+  it("shows a count on every toggle", () => {
+    const html = render(view({ achievements: KIND_SET }));
+    const counts = ["ach-filter-earned", "ach-filter-locked", "ach-filter-missable", "ach-filter-progression"].map((id) => number(html, id));
+    expect(counts).toEqual(["1", "3", "1", "2"]);
   });
 
-  it("counts the missable achievements on the toggle", () => {
-    expect(number(render(view()), "ach-filter-missable")).toBe("2");
+  it("shows the search text it was given", () => {
+    expect(render(view(), { query: "boss" })).toMatch(/<input[^>]*value="boss"/);
   });
 
   it("shows only the missable ones when asked, and says how many of how many", () => {
@@ -57,28 +64,10 @@ describe("search box and missable filter", () => {
     expect(html).toContain("Showing 2 of 4");
   });
 
-  it("combines missable with locked: what you can still miss", () => {
-    const html = render(view(), { missableOnly: true, filter: "locked" });
-    expect(rows(html)).toBe(1);
-    expect(html).toContain("Achievement 3");
-    expect(html).toContain("Showing 1 of 4");
-  });
-
   it("searches names and descriptions", () => {
     expect(rows(render(view(), { query: "achievement 2" }))).toBe(1);
     expect(rows(render(view(), { query: "thing 3" }))).toBe(1);
     expect(rows(render(view(), { query: "achievement" }))).toBe(4);
-  });
-
-  it("makes the earned/locked counts follow the search and the missable filter", () => {
-    const searched = render(view(), { query: "achievement 3" });
-    expect([number(searched, "ach-filter-earned"), number(searched, "ach-filter-locked")]).toEqual(["0", "1"]);
-    const missable = render(view(), { missableOnly: true });
-    expect([number(missable, "ach-filter-earned"), number(missable, "ach-filter-locked")]).toEqual(["1", "1"]);
-  });
-
-  it("makes the missable count follow the earned/locked choice", () => {
-    expect(number(render(view(), { filter: "locked" }), "ach-filter-missable")).toBe("1");
   });
 
   it("disables the toggle, and says why, when RetroAchievements marks none", () => {
@@ -95,11 +84,6 @@ describe("search box and missable filter", () => {
     expect(html).toContain("No achievements match.");
     expect(html).toContain('data-testid="ach-clear"');
     expect(html).not.toContain("Everything is earned.");
-  });
-
-  it("says the same for missable-only when nothing is left", () => {
-    const html = render(view(), { missableOnly: true, filter: "locked", query: "achievement 4" });
-    expect(html).toContain("No achievements match.");
   });
 
   it("keeps the old messages when only earned/locked is chosen", () => {
@@ -123,8 +107,6 @@ describe("search box and missable filter", () => {
   });
 });
 
-const KIND_SET = [ach(1, { kind: "progression", earned: true }), ach(2, { kind: "progression" }), ach(3, { kind: "missable" }), ach(4)];
-
 describe("progression filter", () => {
   it("is offered next to Missable and the earned/locked filters", () => {
     const html = render(view({ achievements: KIND_SET }));
@@ -132,12 +114,6 @@ describe("progression filter", () => {
     expect(chip(html, "ach-filter-progression")).toContain('aria-pressed="false"');
     expect(html).toContain('data-testid="ach-filter-missable"');
     expect(html).toContain('data-testid="ach-filter-locked"');
-  });
-
-  it("counts the progression achievements on the toggle", () => {
-    const html = render(view({ achievements: KIND_SET }));
-    expect(number(html, "ach-filter-progression")).toBe("2");
-    expect(number(html, "ach-filter-missable")).toBe("1");
   });
 
   it("shows only the progression ones when asked, and says how many of how many", () => {
@@ -149,35 +125,6 @@ describe("progression filter", () => {
     expect(chip(html, "ach-filter-progression")).toContain('aria-pressed="true"');
     expect(chip(html, "ach-filter-missable")).toContain('aria-pressed="false"');
     expect(html).toContain("Showing 2 of 4");
-  });
-
-  it("combines with locked and with earned", () => {
-    const locked = render(view({ achievements: KIND_SET }), { progressionOnly: true, filter: "locked" });
-    expect(rows(locked)).toBe(1);
-    expect(locked).toContain("Achievement 2");
-    expect(locked).toContain("Showing 1 of 4");
-    const earned = render(view({ achievements: KIND_SET }), { progressionOnly: true, filter: "earned" });
-    expect(rows(earned)).toBe(1);
-    expect(earned).toContain("Achievement 1");
-  });
-
-  it("shows either kind when Missable is chosen too", () => {
-    const html = render(view({ achievements: KIND_SET }), { progressionOnly: true, missableOnly: true });
-    expect(rows(html)).toBe(3);
-    expect(html).not.toContain("Achievement 4");
-    expect(chip(html, "ach-filter-progression")).toContain('aria-pressed="true"');
-    expect(chip(html, "ach-filter-missable")).toContain('aria-pressed="true"');
-    expect(html).toContain("Showing 3 of 4");
-  });
-
-  it("makes the earned/locked counts follow the progression filter", () => {
-    const html = render(view({ achievements: KIND_SET }), { progressionOnly: true });
-    expect([number(html, "ach-filter-earned"), number(html, "ach-filter-locked")]).toEqual(["1", "1"]);
-  });
-
-  it("makes the progression count follow the earned/locked choice, and counts it whether or not Missable is chosen", () => {
-    expect(number(render(view({ achievements: KIND_SET }), { filter: "locked" }), "ach-filter-progression")).toBe("1");
-    expect(number(render(view({ achievements: KIND_SET }), { missableOnly: true }), "ach-filter-progression")).toBe("2");
   });
 
   it("disables the toggle, and says why, when RetroAchievements marks none", () => {
@@ -198,22 +145,12 @@ describe("progression filter", () => {
     expect(html).not.toContain("Achievement 3");
     expect(html).toContain("Win condition");
     expect(html).toContain("Showing 2 of 4");
-    const locked = render(view({ achievements: set }), { progressionOnly: true, filter: "locked" });
-    expect(rows(locked)).toBe(1);
-    expect(locked).toContain("Achievement 2");
   });
 
   it("is available for a game whose only story achievement is a win condition", () => {
     const html = render(view({ achievements: [ach(1, { kind: "win_condition" }), ach(2)] }));
     expect(chip(html, "ach-filter-progression")).not.toContain("disabled");
     expect(number(html, "ach-filter-progression")).toBe("1");
-  });
-
-  it("says nothing matches, with a way back, when nothing is left", () => {
-    const html = render(view({ achievements: KIND_SET }), { progressionOnly: true, filter: "earned", query: "achievement 2" });
-    expect(rows(html)).toBe(0);
-    expect(html).toContain("No achievements match.");
-    expect(html).toContain('data-testid="ach-clear"');
   });
 
   it("is there for a set the user hasn't linked, like Missable", () => {

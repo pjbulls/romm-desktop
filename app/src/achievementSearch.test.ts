@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { achievementFacets, foldText, isMissable, isNarrowed, isProgression, queryAchievements, searchAchievements, type AchQuery } from "./format";
+import { achievementFacets, foldText, isNarrowed, isMissable, isProgression, queryAchievements, searchAchievements, type AchQuery } from "./format";
 import type { Achievement } from "./types";
+
+// This file is where every combination of search, Earned/Locked, Missable and Progression is pinned
+// down. The panel's own tests (components/Achievements*.test.tsx) only check that the controls are
+// wired to these functions and how the result looks; they don't repeat the combinations.
 
 const ach = (id: number, title: string, description: string, over: Partial<Achievement> = {}): Achievement => ({
   id, title, description, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
@@ -26,151 +30,156 @@ const KINDS: Achievement[] = [
 ];
 
 describe("foldText", () => {
-  it("lower-cases and takes accents off", () => {
-    expect(foldText("Pokémon")).toBe("pokemon");
-    expect(foldText("ÀÉÎõü")).toBe("aeiou");
-    expect(foldText("Plain TEXT 42")).toBe("plain text 42");
+  it.each<[string, string]>([
+    ["Pokémon", "pokemon"],
+    ["ÀÉÎõü", "aeiou"],
+    ["Plain TEXT 42", "plain text 42"],
+  ])("lower-cases and takes accents off: %s → %s", (text, folded) => {
+    expect(foldText(text)).toBe(folded);
   });
 });
 
-describe("isMissable", () => {
-  it("is true only for RetroAchievements' missable type", () => {
-    expect(ids(LIST.filter(isMissable))).toEqual([3, 4]);
-    expect(isMissable(ach(9, "x", "y", { kind: "win_condition" }))).toBe(false);
-    expect(isMissable(ach(9, "x", "y", { kind: "" }))).toBe(false);
-  });
-});
-
-describe("isProgression", () => {
-  it("is true for RetroAchievements' progression and win-condition types", () => {
-    expect(ids(KINDS.filter(isProgression))).toEqual([1, 2, 5]);
-    expect(isProgression(ach(9, "x", "y", { kind: "progression" }))).toBe(true);
-    expect(isProgression(ach(9, "x", "y", { kind: "win_condition" }))).toBe(true);
-    expect(isProgression(ach(9, "x", "y", { kind: "missable" }))).toBe(false);
-    expect(isProgression(ach(9, "x", "y", { kind: "" }))).toBe(false);
+describe("the kind of an achievement", () => {
+  // RetroAchievements' types: Missable stands alone; Progression and win conditions are both "the story".
+  it.each<[string, boolean, boolean]>([
+    ["missable", true, false],
+    ["progression", false, true],
+    ["win_condition", false, true],
+    ["", false, false],
+  ])("kind %j: missable %s, progression %s", (kind, missable, progression) => {
+    const a = ach(9, "x", "y", { kind });
+    expect([isMissable(a), isProgression(a)]).toEqual([missable, progression]);
   });
 });
 
 describe("searchAchievements", () => {
-  it("returns everything for no words", () => {
-    expect(searchAchievements(LIST, "")).toBe(LIST);
-    expect(searchAchievements(LIST, "   ")).toBe(LIST);
+  it.each<[string, string, number[]]>([
+    ["the title", "slayer", [1]],
+    ["the description", "sword", [4]],
+    ["any case", "POKEMON", [2]],
+    ["accents, typed", "pokémon", [2]],
+    ["part of a word", "bos", [1]],
+    ["every word, in any order, across title and description", "room hidden", [3]], // "room" in the title, "hidden" in the description
+    ["every word, or nothing", "boss sword", []],
+    ["a word that isn't there", "zelda", []],
+  ])("matches %s: %j", (_what, text, expected) => {
+    expect(ids(searchAchievements(LIST, text))).toEqual(expected);
   });
-  it("matches the title or the description", () => {
-    expect(ids(searchAchievements(LIST, "slayer"))).toEqual([1]); // title
-    expect(ids(searchAchievements(LIST, "sword"))).toEqual([4]); // description
+
+  it.each(["", "   "])("returns the very same list for no words: %j", (text) => {
+    expect(searchAchievements(LIST, text)).toBe(LIST);
   });
-  it("ignores case and accents, either way round", () => {
-    expect(ids(searchAchievements(LIST, "POKEMON"))).toEqual([2]);
-    expect(ids(searchAchievements(LIST, "pokémon"))).toEqual([2]);
-  });
-  it("matches part of a word", () => {
-    expect(ids(searchAchievements(LIST, "bos"))).toEqual([1]);
-  });
-  it("needs every word, in any order, across title and description together", () => {
-    expect(ids(searchAchievements(LIST, "room hidden"))).toEqual([3]); // "room" in the title, "hidden" in the description
-    expect(ids(searchAchievements(LIST, "boss sword"))).toEqual([]);
-  });
-  it("finds nothing for a word that isn't there", () => {
-    expect(searchAchievements(LIST, "zelda")).toEqual([]);
-  });
+
   it("copes with an achievement that has no description", () => {
     expect(ids(searchAchievements([ach(8, "Untitled", "")], "untitled"))).toEqual([8]);
   });
 });
 
 describe("queryAchievements", () => {
-  it("changes nothing when nothing is chosen", () => {
-    expect(ids(queryAchievements(LIST, q()))).toEqual([1, 2, 3, 4, 5]);
-  });
-  it("shows only the missable ones", () => {
-    expect(ids(queryAchievements(LIST, q({ missable: true })))).toEqual([3, 4]);
-  });
-  it("combines missable with earned or locked: the ones you can still miss", () => {
-    expect(ids(queryAchievements(LIST, q({ missable: true, status: "locked" })))).toEqual([3]);
-    expect(ids(queryAchievements(LIST, q({ missable: true, status: "earned" })))).toEqual([4]);
-  });
-  it("shows the progression and win-condition ones", () => {
-    expect(ids(queryAchievements(KINDS, q({ progression: true })))).toEqual([1, 2, 5]);
-  });
-  it("combines progression with earned or locked", () => {
-    expect(ids(queryAchievements(KINDS, q({ progression: true, status: "locked" })))).toEqual([2, 5]);
-    expect(ids(queryAchievements(KINDS, q({ progression: true, status: "earned" })))).toEqual([1]);
-  });
-  it("shows either kind when both are chosen, never nothing (an achievement has one kind)", () => {
-    expect(ids(queryAchievements(KINDS, q({ missable: true, progression: true })))).toEqual([1, 2, 3, 4, 5]);
-    expect(ids(queryAchievements(KINDS, q({ missable: true, progression: true, status: "locked" })))).toEqual([2, 4, 5]);
-    expect(ids(queryAchievements(KINDS, q({ missable: true, progression: true, status: "earned" })))).toEqual([1, 3]);
-  });
-  it("leaves out untyped achievements whenever a kind is chosen, and win conditions unless Progression is", () => {
-    expect(ids(queryAchievements(KINDS, q()))).toEqual([1, 2, 3, 4, 5, 6]);
-    for (const kinds of [{ missable: true }, { progression: true }, { missable: true, progression: true }]) {
-      expect(ids(queryAchievements(KINDS, q(kinds)))).not.toContain(6);
-    }
-    expect(ids(queryAchievements(KINDS, q({ missable: true })))).toEqual([3, 4]);
-    expect(ids(queryAchievements(KINDS, q({ progression: true })))).toContain(5);
-  });
-  it("combines search with the others", () => {
-    expect(ids(queryAchievements(LIST, q({ text: "before" })))).toEqual([3, 4]);
-    expect(ids(queryAchievements(LIST, q({ text: "before", status: "locked" })))).toEqual([3]);
-    expect(ids(queryAchievements(LIST, q({ text: "boss", missable: true })))).toEqual([]);
-    expect(ids(queryAchievements(KINDS, q({ text: "bridge", progression: true })))).toEqual([2]);
-    expect(ids(queryAchievements(KINDS, q({ text: "ferry", progression: true })))).toEqual([]);
-    expect(ids(queryAchievements(KINDS, q({ text: "ferry", progression: true, missable: true })))).toEqual([4]);
-    expect(ids(queryAchievements(KINDS, q({ text: "boss", progression: true })))).toEqual([5]); // a win condition
-    expect(ids(queryAchievements(KINDS, q({ text: "boss", missable: true })))).toEqual([]);
+  const cases: [name: string, list: Achievement[], query: Partial<AchQuery>, shown: number[]][] = [
+    // nothing, or one thing
+    ["nothing chosen changes nothing", LIST, {}, [1, 2, 3, 4, 5]],
+    ["nothing chosen keeps the untyped ones", KINDS, {}, [1, 2, 3, 4, 5, 6]],
+    ["Earned alone", LIST, { status: "earned" }, [1, 4]],
+    ["Locked alone", LIST, { status: "locked" }, [2, 3, 5]],
+    ["Missable alone", LIST, { missable: true }, [3, 4]],
+    ["Missable leaves out the untyped ones and the win condition", KINDS, { missable: true }, [3, 4]],
+    ["Progression alone includes the win condition", KINDS, { progression: true }, [1, 2, 5]],
+
+    // a kind with Earned/Locked
+    ["Missable + Locked: what you can still miss", LIST, { missable: true, status: "locked" }, [3]],
+    ["Missable + Earned", LIST, { missable: true, status: "earned" }, [4]],
+    ["Progression + Locked", KINDS, { progression: true, status: "locked" }, [2, 5]],
+    ["Progression + Earned", KINDS, { progression: true, status: "earned" }, [1]],
+
+    // both kinds: either one, never nothing (an achievement has one kind)
+    ["both kinds show either", KINDS, { missable: true, progression: true }, [1, 2, 3, 4, 5]],
+    ["both kinds + Locked", KINDS, { missable: true, progression: true, status: "locked" }, [2, 4, 5]],
+    ["both kinds + Earned", KINDS, { missable: true, progression: true, status: "earned" }, [1, 3]],
+
+    // search with the others
+    ["a search alone", LIST, { text: "before" }, [3, 4]],
+    ["a search + Locked", LIST, { text: "before", status: "locked" }, [3]],
+    ["a search + Missable, nothing left", LIST, { text: "boss", missable: true }, []],
+    ["a search + Progression", KINDS, { text: "bridge", progression: true }, [2]],
+    ["a search + Progression, for a missable one", KINDS, { text: "ferry", progression: true }, []],
+    ["a search + both kinds", KINDS, { text: "ferry", progression: true, missable: true }, [4]],
+    ["a search + Progression finds a win condition", KINDS, { text: "boss", progression: true }, [5]],
+    ["a search + Missable doesn't find a win condition", KINDS, { text: "boss", missable: true }, []],
+    ["a search + a kind + the right status", KINDS, { text: "bridge", progression: true, status: "locked" }, [2]],
+    ["a search + a kind + the wrong status", KINDS, { text: "bridge", progression: true, status: "earned" }, []],
+  ];
+
+  it.each(cases)("%s", (_name, list, query, shown) => {
+    expect(ids(queryAchievements(list, q(query)))).toEqual(shown);
   });
 });
 
 describe("achievementFacets", () => {
-  it("counts every status and the missable ones when nothing is narrowing", () => {
-    expect(achievementFacets(LIST, q())).toEqual({ status: { all: 5, earned: 2, locked: 3 }, missable: 2, progression: 1 });
+  type Facets = ReturnType<typeof achievementFacets>;
+  const cases: [name: string, list: Achievement[], query: Partial<AchQuery>, counts: Partial<Facets>][] = [
+    ["nothing narrowing: every status, and both kinds", LIST, {}, { status: { all: 5, earned: 2, locked: 3 }, missable: 2, progression: 1 }],
+
+    // the Earned/Locked counts don't change with the Earned/Locked choice itself
+    ["status counts ignore Earned being chosen", KINDS, { status: "earned" }, { status: { all: 6, earned: 3, locked: 3 } }],
+    ["status counts ignore Locked being chosen", KINDS, { status: "locked" }, { status: { all: 6, earned: 3, locked: 3 } }],
+
+    // ... but follow the kinds and the search
+    ["status counts within Missable only", LIST, { missable: true }, { status: { all: 2, earned: 1, locked: 1 } }],
+    ["status counts within Progression only", KINDS, { progression: true }, { status: { all: 3, earned: 1, locked: 2 } }],
+    ["status counts within either kind", KINDS, { missable: true, progression: true }, { status: { all: 5, earned: 2, locked: 3 } }],
+    ["everything within a search", LIST, { text: "before" }, { status: { all: 2, earned: 1, locked: 1 }, missable: 2, progression: 0 }],
+    ["everything within another search", LIST, { text: "boss" }, { status: { all: 1, earned: 1, locked: 0 }, missable: 0, progression: 1 }],
+
+    // each kind's count follows Earned/Locked
+    ["Missable count within Locked", LIST, { status: "locked" }, { missable: 1 }],
+    ["Missable count within Earned", LIST, { status: "earned" }, { missable: 1 }],
+    ["Progression count with nothing chosen", KINDS, {}, { progression: 3 }],
+    ["Progression count within Locked", KINDS, { status: "locked" }, { progression: 2 }],
+    ["Progression count within Earned", KINDS, { status: "earned" }, { progression: 1 }],
+
+    // ... and each counts on its own, whichever other kind is chosen
+    ["Progression counted while Missable is chosen", KINDS, { missable: true }, { progression: 3 }],
+    ["Missable counted while Progression is chosen", KINDS, { progression: true }, { missable: 2 }],
+    ["both counted while both are chosen", KINDS, { missable: true, progression: true }, { missable: 2, progression: 3 }],
+
+    // ... and follow a search
+    ["kinds within a search for the ferry", KINDS, { text: "ferry" }, { missable: 1, progression: 0 }],
+    ["kinds within a broad search", KINDS, { text: "the" }, { missable: 2, progression: 3 }],
+  ];
+
+  it.each(cases)("%s", (_name, list, query, counts) => {
+    expect(achievementFacets(list, q(query))).toMatchObject(counts);
   });
-  it("counts missable within the chosen status", () => {
-    expect(achievementFacets(LIST, q({ status: "locked" })).missable).toBe(1);
-    expect(achievementFacets(LIST, q({ status: "earned" })).missable).toBe(1);
-  });
-  it("counts the statuses within missable-only", () => {
-    expect(achievementFacets(LIST, q({ missable: true })).status).toEqual({ all: 2, earned: 1, locked: 1 });
-  });
-  it("counts within a search", () => {
-    expect(achievementFacets(LIST, q({ text: "before" }))).toEqual({ status: { all: 2, earned: 1, locked: 1 }, missable: 2, progression: 0 });
-    expect(achievementFacets(LIST, q({ text: "boss" }))).toEqual({ status: { all: 1, earned: 1, locked: 0 }, missable: 0, progression: 1 });
-  });
-  it("counts progression within the chosen status", () => {
-    expect(achievementFacets(KINDS, q()).progression).toBe(3);
-    expect(achievementFacets(KINDS, q({ status: "locked" })).progression).toBe(2);
-    expect(achievementFacets(KINDS, q({ status: "earned" })).progression).toBe(1);
-  });
-  it("counts the statuses within progression-only, and within either kind", () => {
-    expect(achievementFacets(KINDS, q({ progression: true })).status).toEqual({ all: 3, earned: 1, locked: 2 });
-    expect(achievementFacets(KINDS, q({ missable: true, progression: true })).status).toEqual({ all: 5, earned: 2, locked: 3 });
-  });
-  it("counts each kind on its own, whichever other kind is chosen", () => {
-    expect(achievementFacets(KINDS, q({ missable: true })).progression).toBe(3);
-    expect(achievementFacets(KINDS, q({ progression: true })).missable).toBe(2);
-    expect(achievementFacets(KINDS, q({ missable: true, progression: true }))).toMatchObject({ missable: 2, progression: 3 });
-  });
-  it("counts the kinds within a search", () => {
-    expect(achievementFacets(KINDS, q({ text: "ferry" }))).toMatchObject({ missable: 1, progression: 0 });
-    expect(achievementFacets(KINDS, q({ text: "the" }))).toMatchObject({ missable: 2, progression: 3 });
-  });
-  it("is what choosing the control would show", () => {
-    const query = q({ text: "before", status: "locked" });
-    expect(achievementFacets(LIST, query).missable).toBe(queryAchievements(LIST, { ...query, missable: true }).length);
-    expect(achievementFacets(LIST, query).status.earned).toBe(queryAchievements(LIST, { ...query, status: "earned" }).length);
-    const kinds = q({ text: "the", status: "locked" });
-    expect(achievementFacets(KINDS, kinds).progression).toBe(queryAchievements(KINDS, { ...kinds, progression: true }).length);
+
+  // The number on each control is what clicking that control would leave on screen.
+  const previews: [name: string, list: Achievement[], query: Partial<AchQuery>][] = [
+    ["a search and Locked", LIST, { text: "before", status: "locked" }],
+    ["a broad search and Locked, on typed achievements", KINDS, { text: "the", status: "locked" }],
+    ["Earned", KINDS, { status: "earned" }],
+    ["nothing chosen", KINDS, {}],
+  ];
+
+  it.each(previews)("each count is what choosing its control would show: %s", (_name, list, base) => {
+    const query = q(base);
+    const facets = achievementFacets(list, query);
+    expect(facets.missable).toBe(queryAchievements(list, { ...query, missable: true }).length);
+    expect(facets.progression).toBe(queryAchievements(list, { ...query, progression: true }).length);
+    for (const status of ["all", "earned", "locked"] as const) {
+      expect(facets.status[status]).toBe(queryAchievements(list, { ...query, status }).length);
+    }
   });
 });
 
 describe("isNarrowed", () => {
-  it("is about search and the kinds, not the earned/locked choice", () => {
-    expect(isNarrowed(q())).toBe(false);
-    expect(isNarrowed(q({ status: "locked" }))).toBe(false);
-    expect(isNarrowed(q({ missable: true }))).toBe(true);
-    expect(isNarrowed(q({ progression: true }))).toBe(true);
-    expect(isNarrowed(q({ text: "x" }))).toBe(true);
-    expect(isNarrowed(q({ text: "   " }))).toBe(false);
+  it.each([
+    ["nothing chosen", {}, false],
+    ["only Earned/Locked", { status: "locked" }, false],
+    ["Missable", { missable: true }, true],
+    ["Progression", { progression: true }, true],
+    ["a search", { text: "x" }, true],
+    ["a blank search", { text: "   " }, false],
+  ] as [string, Partial<AchQuery>, boolean][])("%s", (_what, query, narrowed) => {
+    expect(isNarrowed(q(query))).toBe(narrowed);
   });
 });

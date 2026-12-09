@@ -70,6 +70,7 @@ async function type(value: string) {
   });
 }
 const click = (css: string) => act(async () => { q<HTMLElement>(css)!.click(); });
+const pressed = (id: string) => q(`[data-testid=${id}]`)!.getAttribute("aria-pressed");
 const escape = (el: Element) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
 
 beforeEach(() => {
@@ -82,6 +83,9 @@ afterEach(async () => {
   root = null;
 });
 
+// Wiring only: each control does its job in the panel, and the panel resets when it should. Which
+// achievements a combination of controls leaves in the list is pinned down, once, in
+// ../achievementSearch.test.ts; how it looks for given props is in AchievementsSearch.test.tsx.
 describe("searching and filtering achievements in the panel", () => {
   it("starts with the preview and no narrowing", async () => {
     await mount();
@@ -99,12 +103,6 @@ describe("searching and filtering achievements in the panel", () => {
     expect(titles()).toEqual(["Fisher"]);
   });
 
-  it("finds accented names without the accent", async () => {
-    await mount();
-    await type("pokemon");
-    expect(titles()).toEqual(["Pokémon Fan"]);
-  });
-
   it("shows only the missable ones from the toggle, and un-toggles", async () => {
     await mount();
     await click("[data-testid=ach-filter-missable]");
@@ -114,41 +112,17 @@ describe("searching and filtering achievements in the panel", () => {
     expect(rows()).toBe(8);
   });
 
-  it("finds the missable ones you haven't earned: the point of the filter", async () => {
-    await mount();
-    await click("[data-testid=ach-filter-missable]");
-    await click("[data-testid=ach-filter-locked]");
-    expect(titles()).toEqual(["Secret Room", "Ferry Pass"]);
-    expect(text()).toContain("Showing 2 of 12");
-  });
-
-  it("combines the search with the toggle", async () => {
-    await mount();
-    await click("[data-testid=ach-filter-missable]");
-    await type("boss");
-    expect(titles()).toEqual(["Secret Room"]);
-  });
-
-  it("updates the counts as the others change", async () => {
-    await mount();
-    const num = (id: string) => q(`[data-testid=${id}] .muted`)!.textContent;
-    expect([num("ach-filter-earned"), num("ach-filter-locked"), num("ach-filter-missable")]).toEqual(["1", "11", "3"]);
-    await type("boss");
-    expect([num("ach-filter-locked"), num("ach-filter-missable")]).toEqual(["3", "1"]);
-  });
-
   it("says nothing matches, and Clear brings everything back", async () => {
     await mount();
     await click("[data-testid=ach-filter-missable]");
+    await click("[data-testid=ach-filter-progression]");
     await click("[data-testid=ach-filter-earned]");
     await type("ferry"); // missable, but locked
     expect(rows()).toBe(0);
     expect(text()).toContain("No achievements match.");
     await click("[data-testid=ach-clear]");
     expect(q<HTMLInputElement>("[data-testid=ach-search]")!.value).toBe("");
-    expect(q("[data-testid=ach-filter-missable]")!.getAttribute("aria-pressed")).toBe("false");
-    expect(q("[data-testid=ach-filter-earned]")!.getAttribute("aria-pressed")).toBe("false");
-    expect(q("[data-testid=ach-filter-locked]")!.getAttribute("aria-pressed")).toBe("false");
+    expect(["ach-filter-missable", "ach-filter-progression", "ach-filter-earned", "ach-filter-locked"].map(pressed)).toEqual(["false", "false", "false", "false"]);
     expect(rows()).toBe(8);
   });
 
@@ -169,8 +143,6 @@ const KIND_SET: Achievement[] = [
   ach(5, "Last Chance", "Buy the sword", { kind: "missable", earned: true }),
   ach(6, "Collector", "Gather coins"),
 ];
-const pressed = (id: string) => q(`[data-testid=${id}]`)!.getAttribute("aria-pressed");
-const num = (id: string) => q(`[data-testid=${id}] .muted`)!.textContent;
 
 describe("the progression toggle in the panel", () => {
   beforeEach(() => { h.view = view(KIND_SET); });
@@ -186,96 +158,14 @@ describe("the progression toggle in the panel", () => {
     expect(pressed("ach-filter-progression")).toBe("false");
   });
 
-  it("finds the progression ones you haven't earned yet", async () => {
-    await mount();
-    await click("[data-testid=ach-filter-progression]");
-    await click("[data-testid=ach-filter-locked]");
-    expect(titles()).toEqual(["Cross the Bridge", "Defeat the Warden"]);
-    expect(text()).toContain("Showing 2 of 6");
-    await click("[data-testid=ach-filter-earned]");
-    expect(titles()).toEqual(["Reach the Castle"]);
-  });
-
-  it("shows either kind with Missable, and each toggle still works on its own", async () => {
+  it("works on its own when Missable is on too, and the other way round", async () => {
     await mount();
     await click("[data-testid=ach-filter-progression]");
     await click("[data-testid=ach-filter-missable]");
-    expect(titles()).toEqual(["Reach the Castle", "Cross the Bridge", "Defeat the Warden", "Secret Room", "Last Chance"]);
     expect([pressed("ach-filter-progression"), pressed("ach-filter-missable")]).toEqual(["true", "true"]);
     await click("[data-testid=ach-filter-progression]");
     expect(titles()).toEqual(["Secret Room", "Last Chance"]);
     expect([pressed("ach-filter-progression"), pressed("ach-filter-missable")]).toEqual(["false", "true"]);
-  });
-
-  it("combines the search with the toggle", async () => {
-    await mount();
-    await click("[data-testid=ach-filter-progression]");
-    await type("bridge");
-    expect(titles()).toEqual(["Cross the Bridge"]);
-    await type("secret"); // missable, so not shown under progression
-    expect(rows()).toBe(0);
-    expect(text()).toContain("No achievements match.");
-  });
-
-  it("updates the counts as the others change", async () => {
-    await mount();
-    expect([num("ach-filter-earned"), num("ach-filter-locked"), num("ach-filter-missable"), num("ach-filter-progression")])
-      .toEqual(["2", "4", "2", "3"]);
-    await click("[data-testid=ach-filter-progression]");
-    expect([num("ach-filter-earned"), num("ach-filter-locked")]).toEqual(["1", "2"]);
-    expect(num("ach-filter-missable")).toBe("2"); // its own count, not affected by the other kind being chosen
-    await click("[data-testid=ach-filter-locked]");
-    expect([num("ach-filter-progression"), num("ach-filter-missable")]).toEqual(["2", "1"]);
-  });
-
-  it("is cleared by Clear along with everything else", async () => {
-    await mount();
-    await click("[data-testid=ach-filter-progression]");
-    await click("[data-testid=ach-filter-missable]");
-    await click("[data-testid=ach-filter-earned]");
-    await type("bridge"); // progression, but locked
-    expect(rows()).toBe(0);
-    await click("[data-testid=ach-clear]");
-    expect(q<HTMLInputElement>("[data-testid=ach-search]")!.value).toBe("");
-    expect([pressed("ach-filter-progression"), pressed("ach-filter-missable"), pressed("ach-filter-earned"), pressed("ach-filter-locked")])
-      .toEqual(["false", "false", "false", "false"]);
-    expect(rows()).toBe(6);
-  });
-
-  it("starts the next game from scratch", async () => {
-    await mount(game(1));
-    await click("[data-testid=ach-filter-progression]");
-    expect(rows()).toBe(3);
-    await rerender(game(2));
-    expect(pressed("ach-filter-progression")).toBe("false");
-    expect(rows()).toBe(6);
-  });
-
-  it("is greyed out for a game with no progression or win-condition achievements, and does nothing when clicked", async () => {
-    h.view = view(SET.filter((a) => a.kind !== "win_condition")); // the main SET without its win condition: only missable ones are typed
-    await mount();
-    const btn = q<HTMLButtonElement>("[data-testid=ach-filter-progression]")!;
-    expect(btn.disabled).toBe(true);
-    expect(btn.title).toContain("marks none of this game");
-    await click("[data-testid=ach-filter-progression]");
-    expect(rows()).toBe(8);
-    expect(q("[data-testid=ach-filter-missable]")!.hasAttribute("disabled")).toBe(false);
-  });
-
-  it("is there when the game's only story achievement is its win condition", async () => {
-    h.view = view([ach(1, "Final Boss", "Win the game", { kind: "win_condition" }), ach(2, "Collector", "Gather coins")]);
-    await mount();
-    expect(q<HTMLButtonElement>("[data-testid=ach-filter-progression]")!.disabled).toBe(false);
-    expect(num("ach-filter-progression")).toBe("1");
-    await click("[data-testid=ach-filter-progression]");
-    expect(titles()).toEqual(["Final Boss"]);
-  });
-
-  it("keeps the win condition's own badge on its row", async () => {
-    await mount();
-    await click("[data-testid=ach-filter-progression]");
-    const row = [...document.querySelectorAll("[data-testid=achievement]")].find((r) => r.textContent!.includes("Defeat the Warden"))!;
-    expect(row.textContent).toContain("Win condition");
   });
 });
 
@@ -287,29 +177,12 @@ describe("the earned/locked toggles in the panel", () => {
   const LOCKED = ["Cross the Bridge", "Defeat the Warden", "Secret Room", "Collector"];
   beforeEach(() => { h.view = view(KIND_SET); });
 
-  it("has no All button, and starts with neither chosen", async () => {
-    await mount();
-    expect(q("[data-testid=ach-filter-all]")).toBeNull();
-    expect(both()).toEqual(["false", "false"]);
-    expect(rows()).toBe(6);
-  });
-
   it("turns Earned on and off", async () => {
     await mount();
     await click(earned);
     expect(titles()).toEqual(EARNED);
     expect(both()).toEqual(["true", "false"]);
     await click(earned);
-    expect(both()).toEqual(["false", "false"]);
-    expect(rows()).toBe(6);
-  });
-
-  it("turns Locked on and off", async () => {
-    await mount();
-    await click(locked);
-    expect(titles()).toEqual(LOCKED);
-    expect(both()).toEqual(["false", "true"]);
-    await click(locked);
     expect(both()).toEqual(["false", "false"]);
     expect(rows()).toBe(6);
   });
@@ -344,15 +217,6 @@ describe("the earned/locked toggles in the panel", () => {
     expect(pressed("ach-filter-progression")).toBe("true");
   });
 
-  it("shows the same numbers whether the chips are on or off", async () => {
-    await mount();
-    expect([num("ach-filter-earned"), num("ach-filter-locked")]).toEqual(["2", "4"]);
-    await click(earned);
-    expect([num("ach-filter-earned"), num("ach-filter-locked")]).toEqual(["2", "4"]);
-    await click(earned);
-    expect([num("ach-filter-earned"), num("ach-filter-locked")]).toEqual(["2", "4"]);
-  });
-
   it("is how you get back from an empty Earned list", async () => {
     h.view = view([ach(1, "First", "One"), ach(2, "Second", "Two")]); // nothing earned
     await mount();
@@ -362,16 +226,6 @@ describe("the earned/locked toggles in the panel", () => {
     await click(earned);
     expect(rows()).toBe(2);
     expect(text()).not.toContain("Nothing earned yet.");
-  });
-
-  it("is how you get back from an empty Locked list", async () => {
-    h.view = view([ach(1, "First", "One", { earned: true }), ach(2, "Second", "Two", { earned: true })]); // everything earned
-    await mount();
-    await click(locked);
-    expect(rows()).toBe(0);
-    expect(text()).toContain("Everything is earned.");
-    await click(locked);
-    expect(rows()).toBe(2);
   });
 });
 
@@ -400,11 +254,13 @@ describe("switching to another game or version", () => {
   it("starts the new one from scratch", async () => {
     await mount(game(1));
     await click("[data-testid=ach-filter-missable]");
+    await click("[data-testid=ach-filter-progression]");
     await type("boss");
-    expect(rows()).toBe(1);
+    expect(titles()).toEqual(["Secret Room", "Final Boss"]);
     await rerender(game(2));
     expect(q<HTMLInputElement>("[data-testid=ach-search]")!.value).toBe("");
-    expect(q("[data-testid=ach-filter-missable]")!.getAttribute("aria-pressed")).toBe("false");
+    expect(pressed("ach-filter-missable")).toBe("false");
+    expect(pressed("ach-filter-progression")).toBe("false");
     expect(rows()).toBe(8);
     expect(h.calls.filter((c) => c === "achievements")).toHaveLength(2);
   });

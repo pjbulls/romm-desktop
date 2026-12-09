@@ -300,6 +300,13 @@ fn upload_name(stem: &str, ext: &str) -> String {
     }
 }
 
+/// The name a device's save is archived under when both copies are kept: the game's name marked
+/// as a conflict, with the extension of the local file.
+fn conflict_archive_name(cx: &Cx<'_>, local: &LocalUnit) -> String {
+    let ext = Path::new(&local.file_name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    upload_name(&saves::conflict_name(&name_base(cx.rom, cx.plan)), &ext)
+}
+
 fn reported(local: &LocalUnit, rec: Option<&SaveRecord>) -> (String, String) {
     if let Some(last) = rec.and_then(|r| r.last_hash.clone()).filter(|_| !local.changed) {
         let when = rec.and_then(|r| r.server_updated_at.clone()).unwrap_or_else(|| saves::iso(local.modified));
@@ -382,16 +389,10 @@ impl<'a> Syncer<'a> {
         if caps.as_ref().is_ok_and(|c| c.snapshots) {
             return self.sync_rom_snapshots(rom, env, play).await;
         }
-        let id = identity_for(self.state, rom);
-        let plan = route::plan(env, rom, &id);
+        let (id, plan) = self.plan_and_claim(rom, env, play.is_some());
         let label = plan.as_ref().map_or_else(|| env.profile.id.clone(), |p| p.label.clone());
         let mut report = SyncReport::default();
 
-        if let Some(p @ Plan { kind: Kind::Unit(route), .. }) = &plan {
-            if unit::has_unowned_saves(&route.platform) {
-                self.claim_unowned(rom, &id, p, route, play.is_some());
-            }
-        }
         let (mut local, mut unreadable) = match &plan {
             None => (None, None),
             Some(p) => match gather_from_state(self.state, rom, &id, p) {
@@ -400,7 +401,7 @@ impl<'a> Syncer<'a> {
             },
         };
         let marking = local.as_mut().map(|l| {
-            let marked = self.decide_hardcore(rom, env, &label, l, play.is_some());
+            let marked = self.push_is_hardcore(rom.rom_id, &label, env, l.changed, play.is_some());
             l.set_marked(marked)
         });
         if let Some(Err(e)) = marking {
@@ -472,6 +473,20 @@ impl<'a> Syncer<'a> {
         Ok(report)
     }
 
+    /// What both engines start from: the identity the ROM is known by and the plan for its saves.
+    /// On platforms whose saves aren't tied to one game (Sega CD, Dreamcast, Saturn) it also
+    /// claims any saves nobody owns yet, for this ROM when a session just ended.
+    fn plan_and_claim(&mut self, rom: &LocalRom, env: &EmuEnv, in_session: bool) -> (Identity, Option<Plan>) {
+        let id = identity_for(self.state, rom);
+        let plan = route::plan(env, rom, &id);
+        if let Some(p @ Plan { kind: Kind::Unit(route), .. }) = &plan {
+            if unit::has_unowned_saves(&route.platform) {
+                self.claim_unowned(rom, &id, p, route, in_session);
+            }
+        }
+        (id, plan)
+    }
+
     fn claim_unowned(&mut self, rom: &LocalRom, id: &Identity, plan: &Plan, route: &unit::Route, claim_new: bool) {
         let key = route.state_key();
         let blob = self.state.sigil_state(&key);
@@ -511,7 +526,7 @@ impl<'a> Syncer<'a> {
             )),
             Action::Upload => {
                 let local = cx.local.ok_or_else(|| Error::msg("server asked for an upload but nothing is saved locally"))?;
-                self.upload(cx, local, Some(SLOT.to_string()), local.file_name.clone(), report).await
+                self.upload(cx, local, Some(SLOT.to_string()), local.file_name.clone(), None, report).await
             }
             Action::Download => {
                 let id = op.save_id.ok_or_else(|| Error::msg("download operation without save_id"))?;
@@ -530,8 +545,7 @@ impl<'a> Syncer<'a> {
                                 self.state.set_sigil_state(&r.state_key(), &[]);
                             }
                         }
-                        LocalKind::Bytes(_) => {}
-                        LocalKind::Folder(_) => {}
+                        LocalKind::Bytes(_) | LocalKind::Folder(_) => {}
                     }
                     self.state.saves.remove(&save_key(cx.rom.rom_id, &l.emulator));
                 }
@@ -540,11 +554,15 @@ impl<'a> Syncer<'a> {
         }
     }
 
-    async fn upload(&mut self, cx: &Cx<'_>, local: &LocalUnit, slot: Option<String>, file_name: String, report: &mut SyncReport) -> Result<()> {
+    /// Sends the local save up. With a `slot` it becomes the live save (and is recorded as
+    /// exchanged); without one it is archived under `file_name`. With an `existing` save id the
+    /// server's copy is replaced; otherwise a new save is created, and a 409 there is a conflict
+    /// to report rather than a failure.
+    async fn upload(&mut self, cx: &Cx<'_>, local: &LocalUnit, slot: Option<String>, file_name: String, existing: Option<i64>, report: &mut SyncReport) -> Result<()> {
         let bytes = local.upload_bytes()?;
         let hash = unit::content_hash(&bytes);
         let params = self.upload_params(cx, &local.emulator, slot.clone(), &hash, &file_name);
-        match self.client.upload_save(&params, bytes).await {
+        match self.client.store_save(existing, &params, bytes).await {
             Ok(saved) => {
                 if slot.is_some() {
                     let stored = saved.content_hash.clone().unwrap_or(hash);
@@ -555,7 +573,7 @@ impl<'a> Syncer<'a> {
                 }
                 Ok(())
             }
-            Err(e) if e.status() == Some(409) => {
+            Err(e) if existing.is_none() && e.status() == Some(409) => {
                 report.conflicts.push(PendingConflict {
                     rom_id: cx.rom.rom_id,
                     file_name,
@@ -647,7 +665,7 @@ impl<'a> Syncer<'a> {
         };
         let file_name = upload_name(&cx.rom.stem, &u.extension());
         let params = self.upload_params(cx, &plan.label, Some(SLOT.to_string()), &u.content_hash, &file_name);
-        let saved = self.client.replace_save(save_id, &params, u.data.clone()).await?;
+        let saved = self.client.store_save(Some(save_id), &params, u.data.clone()).await?;
         let stored = saved.content_hash.clone().unwrap_or_else(|| u.content_hash.clone());
         self.remember_download(cx, &plan.label, &stored, saved.id, saved.updated_at.clone(), false);
         self.state.set_sigil_state(&route.state_key(), &u.state);
@@ -659,8 +677,10 @@ impl<'a> Syncer<'a> {
         self.state.save_exchanged(cx.rom.rom_id, label, hash, Some(save_id), server_updated_at, hardcore);
     }
 
-    fn decide_hardcore(&mut self, rom: &LocalRom, env: &EmuEnv, label: &str, local: &LocalUnit, in_session: bool) -> bool {
-        self.state.push_is_hardcore(rom.rom_id, label, local.changed, in_session, || hardcore::session_is_hardcore(env))
+    /// Whether a push of `rom_id`'s save goes up as hardcore. Shared by both engines: it asks the
+    /// emulator for its session only when the save changed during one.
+    fn push_is_hardcore(&mut self, rom_id: i64, emulator: &str, env: &EmuEnv, changed: bool, in_session: bool) -> bool {
+        self.state.push_is_hardcore(rom_id, emulator, changed, in_session, || hardcore::session_is_hardcore(env))
     }
 
     fn upload_params(&self, cx: &Cx<'_>, emulator: &str, slot: Option<String>, content_hash: &str, file_name: &str) -> UploadParams {
@@ -697,21 +717,10 @@ impl<'a> Syncer<'a> {
             }
             ConflictPolicy::ServerWins => self.download(cx, server_id, op.server_updated_at.clone(), report).await,
             ConflictPolicy::KeepBoth => {
-                let ext = Path::new(&local.file_name).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-                let archive_name = upload_name(&saves::conflict_name(&name_base(cx.rom, cx.plan)), &ext);
-                self.upload(cx, local, None, archive_name, report).await?;
+                self.upload(cx, local, None, conflict_archive_name(cx, local), None, report).await?;
                 self.download(cx, server_id, op.server_updated_at.clone(), report).await
             }
-            ConflictPolicy::DeviceWins => {
-                let bytes = local.upload_bytes()?;
-                let hash = unit::content_hash(&bytes);
-                let params = self.upload_params(cx, &local.emulator, Some(local.slot.clone()), &hash, &local.file_name);
-                let saved = self.client.replace_save(server_id, &params, bytes).await?;
-                let stored = saved.content_hash.clone().unwrap_or(hash);
-                self.record_synced(cx, local, &stored, Some(saved.id), saved.updated_at.clone());
-                report.uploaded.push(local.file_name.clone());
-                Ok(())
-            }
+            ConflictPolicy::DeviceWins => self.upload(cx, local, Some(local.slot.clone()), local.file_name.clone(), Some(server_id), report).await,
         }
     }
 

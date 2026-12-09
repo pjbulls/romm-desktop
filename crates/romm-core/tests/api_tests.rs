@@ -455,6 +455,32 @@ async fn reads_and_the_other_sync_calls_are_retried_too() {
 }
 
 #[tokio::test]
+async fn a_cover_is_retried_after_a_glitch_and_keeps_its_content_type() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/assets/cover.png")).respond_with(glitch()).up_to_n_times(1).mount(&server).await;
+    Mock::given(method("GET")).and(path("/assets/cover.png")).respond_with(ResponseTemplate::new(200).set_body_raw(vec![1u8, 2, 3], "image/png")).mount(&server).await;
+    let (bytes, ctype) = authed(&server).fetch_asset("/assets/cover.png").await.unwrap();
+    assert_eq!((bytes, ctype.as_deref()), (vec![1, 2, 3], Some("image/png")));
+    assert_eq!(count(&server, "GET", "/assets/cover.png").await, 2);
+}
+
+#[tokio::test]
+async fn a_cover_does_not_wait_for_the_lock_other_programs_share() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("api.lock");
+    let held = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock).unwrap();
+    held.lock().unwrap();
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/assets/cover.png")).respond_with(ResponseTemplate::new(200).set_body_raw(vec![9u8], "image/png")).mount(&server).await;
+    let c = authed(&server).with_process_lock(&lock).with_process_lock_wait(std::time::Duration::from_secs(5));
+    let started = std::time::Instant::now();
+    c.fetch_asset("/assets/cover.png").await.expect("covers are fetched in parallel, not in the sync queue");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_server_that_keeps_failing_is_given_up_on_after_three_tries() {
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/api/sync/negotiate")).respond_with(glitch()).mount(&server).await;
@@ -483,8 +509,8 @@ async fn an_upload_is_never_repeated_because_it_could_be_stored_twice() {
     Mock::given(method("PUT")).and(path("/api/saves/9")).respond_with(glitch()).mount(&server).await;
     let c = authed(&server);
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
-    assert_eq!(c.upload_save(&p, vec![1, 2, 3]).await.unwrap_err().status(), Some(500));
-    assert_eq!(c.replace_save(9, &p, vec![1, 2, 3]).await.unwrap_err().status(), Some(500));
+    assert_eq!(c.store_save(None, &p, vec![1, 2, 3]).await.unwrap_err().status(), Some(500));
+    assert_eq!(c.store_save(Some(9), &p, vec![1, 2, 3]).await.unwrap_err().status(), Some(500));
     assert_eq!(count(&server, "POST", "/api/saves").await, 1, "one attempt: the first might have been stored");
     assert_eq!(count(&server, "PUT", "/api/saves/9").await, 1);
 }
@@ -692,7 +718,7 @@ async fn an_upload_gives_up_its_turn_while_the_body_is_still_going_out() {
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
     let c = authed(&server).with_upload_turn(std::time::Duration::from_millis(100));
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
-    let upload = { let (c, p) = (c.clone(), p.clone()); tokio::spawn(async move { c.upload_save(&p, vec![1, 2, 3]).await }) };
+    let upload = { let (c, p) = (c.clone(), p.clone()); tokio::spawn(async move { c.store_save(None, &p, vec![1, 2, 3]).await }) };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     let started = std::time::Instant::now();
     c.heartbeat().await.unwrap();
@@ -710,8 +736,8 @@ async fn an_upload_may_outlast_the_read_timeout_that_ordinary_calls_have() {
     let c = authed(&server).with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
 
-    c.upload_save(&p, vec![1, 2, 3]).await.expect("a new save may take longer than the read timeout");
-    c.replace_save(9, &p, vec![1, 2, 3]).await.expect("a replaced save may take longer than the read timeout");
+    c.store_save(None, &p, vec![1, 2, 3]).await.expect("a new save may take longer than the read timeout");
+    c.store_save(Some(9), &p, vec![1, 2, 3]).await.expect("a replaced save may take longer than the read timeout");
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("a.state");
     std::fs::write(&state, b"state").unwrap();
@@ -757,7 +783,7 @@ async fn an_upload_still_takes_its_turn_at_the_start() {
     let started = std::time::Instant::now();
     let (a, b) = tokio::join!(c.platforms(), async {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        c.upload_save(&p, vec![1]).await
+        c.store_save(None, &p, vec![1]).await
     });
     a.unwrap();
     b.unwrap();
@@ -907,8 +933,8 @@ async fn every_upload(c: &RommClient) -> Vec<Option<romm_core::Result<()>>> {
     std::fs::write(&state, b"state").unwrap();
     let within = |secs| std::time::Duration::from_secs(secs);
     vec![
-        tokio::time::timeout(within(5), c.upload_save(&p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
-        tokio::time::timeout(within(5), c.replace_save(9, &p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.store_save(None, &p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
+        tokio::time::timeout(within(5), c.store_save(Some(9), &p, vec![1, 2, 3])).await.ok().map(|r| r.map(drop)),
         tokio::time::timeout(within(5), c.upload_state(&StateUpload { rom_id: 1, emulator: "retroarch", existing_id: None, name: "a.state", path: &state, screenshot: None, device_id: None })).await.ok().map(|r| r.map(drop)),
         tokio::time::timeout(within(5), c.push_snapshot("dev-1", &manifest(), Some(("a.srm".into(), vec![1, 2, 3])))).await.ok().map(|r| r.map(drop)),
     ]
@@ -936,7 +962,7 @@ async fn an_answer_to_an_upload_that_keeps_coming_is_not_cut_off_however_long_it
     let c = RommClient::new(&format!("http://{addr}"), Some("rmm_t".into()), false).unwrap().with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
     let started = std::time::Instant::now();
-    let saved = c.upload_save(&p, vec![1, 2, 3]).await.expect("a slow answer that moves is an answer");
+    let saved = c.store_save(None, &p, vec![1, 2, 3]).await.expect("a slow answer that moves is an answer");
     assert_eq!(saved.id, 1);
     assert!(started.elapsed() > std::time::Duration::from_millis(600), "the answer really was slower than the timeout: {:?}", started.elapsed());
 }
@@ -948,11 +974,11 @@ async fn an_answer_to_an_upload_is_judged_as_before_once_it_has_been_read() {
     Mock::given(method("PUT")).and(path("/api/saves/9")).respond_with(ResponseTemplate::new(200).set_body_string("<html>not json</html>")).mount(&server).await;
     let c = authed(&server);
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
-    match c.upload_save(&p, vec![1]).await.unwrap_err() {
+    match c.store_save(None, &p, vec![1]).await.unwrap_err() {
         romm_core::Error::Status { status, body, .. } => assert_eq!((status, body.as_str()), (409, "slot taken")),
         other => panic!("{other:?}"),
     }
-    let err = c.replace_save(9, &p, vec![1]).await.unwrap_err();
+    let err = c.store_save(Some(9), &p, vec![1]).await.unwrap_err();
     assert!(err.to_string().contains("invalid JSON"), "a 200 that is not JSON is an error, not a save: {err}");
 }
 
