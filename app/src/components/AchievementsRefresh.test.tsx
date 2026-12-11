@@ -2,58 +2,31 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Achievement, AchievementsView, Game } from "../types";
+import type { AchievementsView, Game } from "../types";
 
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@tauri-apps/api/core", async () => (await import("../testing/tauri")).core);
+vi.mock("@tauri-apps/api/event", async () => (await import("../testing/tauri")).event);
 
-const h = vi.hoisted(() => {
-  const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
-  return {
-    listeners,
-    emit: (name: string) => listeners.get(name)?.forEach((f) => f({ payload: null })),
-    calls: [] as string[],
-    asked: [] as { resolve: (v: unknown) => void; reject: (e: unknown) => void }[],
-  };
-});
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string) => {
-    h.calls.push(cmd);
-    if (cmd !== "achievements") return Promise.resolve(null);
-    return new Promise((resolve, reject) => h.asked.push({ resolve, reject }));
-  },
-}));
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: (name: string, cb: (e: { payload: unknown }) => void) => {
-    if (!h.listeners.has(name)) h.listeners.set(name, new Set());
-    h.listeners.get(name)!.add(cb);
-    return Promise.resolve(() => h.listeners.get(name)?.delete(cb));
-  },
-}));
-
+import { flush } from "../testing/dom";
+import { achievement, achievementsView, game as aGame } from "../testing/fixtures";
+import { backend } from "../testing/tauri";
 import { StoreProvider } from "../store";
 import { Achievements } from "./Achievements";
 
-const ach = (id: number, earned: boolean): Achievement => ({
-  id, title: `Ach ${id}`, description: "", points: 5, kind: "", earned, hardcore: false, earned_at: null, badge: null,
-});
-const view = (earned: number): AchievementsView => ({
-  state: "ready", ra_username: "pj", total: 3, earned, earned_hardcore: 0, points_total: 15, points_earned: earned * 5, award: null,
-  last_earned: null, progress_missing: false, achievements: [1, 2, 3].map((i) => ach(i, i <= earned)), stale: false, fetched_at: null,
-});
-const game = (id: number): Game => ({
-  id, name: "G", platformId: 1, platformSlug: "gba", installed: false, sizeBytes: 0, multiFile: false, coverPath: null, versions: [], versionLabel: null,
-});
+// three achievements, the first `earned` of them earned
+const view = (earned: number): AchievementsView =>
+  achievementsView([1, 2, 3].map((i) => achievement(i, { title: `Ach ${i}`, description: "", earned: i <= earned })));
+const game = (id: number): Game => aGame({ id });
 
 let root: Root | null = null;
-const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 const text = () => document.body.textContent ?? "";
 const rows = () => document.querySelectorAll("[data-testid=achievement]").length;
 const earned = () => document.querySelectorAll("[data-testid=achievement].earned").length;
-const reads = () => h.calls.filter((c) => c === "achievements").length;
+const reads = () => backend.count("achievements");
 
-const answer = (n: number, v: AchievementsView) => act(async () => { h.asked[n].resolve(v); await Promise.resolve(); });
-const fail = (n: number) => act(async () => { h.asked[n].reject("server down"); await Promise.resolve(); });
-const refreshed = () => act(async () => { h.emit("romm://achievements"); });
+const answer = (n: number, v: AchievementsView) => act(async () => { asked[n].resolve(v); await Promise.resolve(); });
+const fail = (n: number) => act(async () => { asked[n].reject("server down"); await Promise.resolve(); });
+const refreshed = () => act(async () => { backend.emit("romm://achievements"); });
 
 async function mount(g = game(1)) {
   root = createRoot(document.getElementById("root")!);
@@ -65,10 +38,12 @@ async function rerender(g: Game) {
   await flush();
 }
 
+// every read of the set the backend was asked for, left pending until a test answers it
+let asked: { resolve: (v: unknown) => void; reject: (e: unknown) => void }[];
 beforeEach(() => {
-  h.calls.length = 0;
-  h.asked.length = 0;
-  h.listeners.clear();
+  backend.reset();
+  asked = [];
+  backend.answer((cmd) => (cmd === "achievements" ? new Promise((resolve, reject) => asked.push({ resolve, reject })) : null));
   document.body.innerHTML = '<div id="root"></div>';
 });
 afterEach(async () => {

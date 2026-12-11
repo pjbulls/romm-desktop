@@ -34,6 +34,8 @@ jobs:
       - run: npm ci && npm test && npm run build
         working-directory: app
       - run: cargo test --workspace --lib --tests --locked
+      - name: The fake RomM server the smoke and e2e scripts run against
+        run: python3 -m unittest discover -s tests -p 'test_*.py'
       - name: OS keychain, against a real Secret Service (GNOME Keyring)
         run: |
           dbus-run-session -- bash -ec '
@@ -45,8 +47,13 @@ jobs:
         id: cli
         if: ${{ !cancelled() }}
         run: cargo build --locked --workspace --bin romm
-      - name: CLI smoke test
+      - name: CLI smoke test, RomM before 5.5 (save slots, device-sync negotiation)
         if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        run: tests/smoke/psp_smoke.sh
+      - name: CLI smoke test, RomM 5.5 (channels and snapshots)
+        if: ${{ !cancelled() && steps.cli.outcome == 'success' }}
+        env:
+          FAKE_ROMM_PROTOCOL: snapshots
         run: tests/smoke/psp_smoke.sh
       - name: Build the app (debug, embedded frontend)
         id: app

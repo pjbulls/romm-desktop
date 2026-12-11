@@ -1,16 +1,16 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const invoke = vi.hoisted(() => vi.fn((..._a: unknown[]) => Promise.resolve()));
-vi.mock("@tauri-apps/api/core", () => ({ invoke }));
+vi.mock("@tauri-apps/api/core", async () => (await import("./testing/tauri")).core);
 
 import { report, startDiagnostics } from "./diagnostics";
+import { backend } from "./testing/tauri";
 
-const sent = () => invoke.mock.calls.map((c) => ({ cmd: c[0] as string, ...(c[1] as { line: string; report: boolean; visible: boolean }) }));
+const sent = () => backend.calls.map((c) => ({ cmd: c.cmd, ...(c.args as { line: string; report: boolean; visible: boolean }) }));
 
 beforeEach(() => {
   vi.useFakeTimers();
-  invoke.mockClear();
+  backend.reset();
   document.body.innerHTML = '<main class="main"><button class="game-card"></button><button class="game-card"></button><img></main>';
 });
 afterEach(() => vi.useRealTimers());
@@ -54,7 +54,7 @@ describe("startDiagnostics", () => {
 
   it("logs errors, unhandled rejections and visibility changes, but they aren't reports", () => {
     const stop = startDiagnostics();
-    invoke.mockClear();
+    backend.calls.length = 0;
     window.dispatchEvent(new ErrorEvent("error", { message: "boom", filename: "http://x/assets/index-abc.js", lineno: 42 }));
     const rej = new Event("unhandledrejection") as Event & { reason: unknown };
     rej.reason = new Error("nope");
@@ -71,17 +71,17 @@ describe("startDiagnostics", () => {
   it("stops listening when stopped", () => {
     const stop = startDiagnostics();
     stop();
-    invoke.mockClear();
+    backend.calls.length = 0;
     window.dispatchEvent(new ErrorEvent("error", { message: "late" }));
     expect(sent()).toEqual([]);
   });
 
   it("does not break the page if the backend refuses a report", async () => {
-    invoke.mockImplementation(() => Promise.reject(new Error("no backend")));
+    backend.answer(() => { throw new Error("no backend"); });
     const stop = startDiagnostics({ intervalMs: 500 });
     vi.advanceTimersByTime(1500);
     await Promise.resolve();
     stop();
-    invoke.mockImplementation(() => Promise.resolve());
+    backend.reset();
   });
 });

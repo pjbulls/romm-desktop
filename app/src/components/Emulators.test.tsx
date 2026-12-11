@@ -4,37 +4,24 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { EmulationScope, Emulator, EmulatorSettings, EmulatorsTab, Platform } from "../types";
 
-const h = vi.hoisted(() => ({
-  calls: [] as { cmd: string; args: any }[],
-  backend: null as null | ((cmd: string, args: any) => Promise<unknown>),
-}));
+vi.mock("@tauri-apps/api/core", async () => (await import("../testing/tauri")).core);
+vi.mock("@tauri-apps/api/event", async () => (await import("../testing/tauri")).event);
+vi.mock("@tauri-apps/plugin-dialog", async () => (await import("../testing/tauri")).dialog);
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args: any) => {
-    h.calls.push({ cmd, args });
-    return h.backend!(cmd, args);
-  },
-}));
-vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => {}) }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-
+import { flush } from "../testing/dom";
+import { platform as aPlatform } from "../testing/fixtures";
+import { backend } from "../testing/tauri";
 import { GamepadProvider } from "../gamepad/GamepadProvider";
 import { StoreProvider, useStore } from "../store";
 import { Emulators } from "./Emulators";
-
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
 const EMULATORS: Emulator[] = [
   { id: "dolphin", name: "Dolphin", installed: true, flatpak: false, path: "/usr/bin/dolphin-emu", dataDir: "/home/u/.dolphin-emu", overridePath: null, platforms: ["ngc", "wii"], problem: null },
   { id: "ppsspp", name: "PPSSPP", installed: false, flatpak: false, path: null, dataDir: null, overridePath: null, platforms: ["psp"], problem: "PPSSPP wasn't found on this PC." },
 ];
 
-const platform = (id: number, slug: string, name: string, extra: Partial<Platform> = {}): Platform => ({
-  id, slug, name, romCount: 4, firmwareCount: 0, emulator: "dolphin", emulatorName: "Dolphin", emulatorInstalled: true,
-  choices: [{ value: "dolphin", label: "Dolphin", installed: true }], selected: "", automaticLabel: "Dolphin", ignoredOverride: null, hidden: false, ...extra,
-});
+const platform = (id: number, slug: string, name: string, extra: Partial<Platform> = {}): Platform =>
+  aPlatform({ id, slug, name, romCount: 4, choices: [{ value: "dolphin", label: "Dolphin", installed: true }], automaticLabel: "Dolphin", ...extra });
 const PLATFORMS: Platform[] = [
   platform(1, "ngc", "GameCube"),
   platform(2, "psx", "PlayStation", { firmwareCount: 2, emulator: "duckstation", emulatorName: "DuckStation" }),
@@ -70,7 +57,7 @@ let saveError: string | null;
 let hiddenCalls: [string, boolean][];
 
 function fakeBackend() {
-  h.backend = async (cmd, args) => {
+  backend.answer(async (cmd, args) => {
     switch (cmd) {
       case "emulators": return structuredClone(EMULATORS);
       case "emulation_schema": return schemaError ? Promise.reject(schemaError) : structuredClone(SCHEMA);
@@ -85,7 +72,7 @@ function fakeBackend() {
       case "install_bios": return [{ file: "scph5501.bin", status: "downloaded" }];
       default: throw new Error(`unexpected command ${cmd}`);
     }
-  };
+  });
 }
 
 function Toasts() {
@@ -116,7 +103,7 @@ const click = (el: Element | null) => act(async () => { (el as HTMLElement).clic
 const goto = async (tab: EmulatorsTab) => { await click(tid(`tab-${tab}`)); await flush(); };
 const selected = () => [...host.querySelectorAll("[role=tab]")].filter((t) => t.getAttribute("aria-selected") === "true").map((t) => t.getAttribute("data-testid"));
 const hasDot = (tab: EmulatorsTab) => !!tid(`tab-${tab}`)?.querySelector(".tab-dot");
-const calls = (cmd: string) => h.calls.filter((c) => c.cmd === cmd);
+const calls = (cmd: string) => backend.called(cmd);
 const toasts = () => [...host.querySelectorAll("[data-testid=toasts] li")].map((li) => ({ tone: li.getAttribute("data-tone"), text: li.textContent }));
 
 async function choose(testid: string, value: string) {
@@ -128,7 +115,7 @@ async function choose(testid: string, value: string) {
 }
 
 beforeEach(() => {
-  h.calls.length = 0;
+  backend.reset();
   stored = {};
   saves = [];
   schemaError = null;
@@ -236,10 +223,10 @@ describe("Emulators & BIOS tabs", () => {
 
   it("the page shows its tabs at once, even while the emulator list is still loading", async () => {
     fakeBackend();
-    const slow = h.backend!;
+    const slow = backend.handler!;
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
-    h.backend = async (cmd, args) => { if (cmd === "emulators") await gate; return slow(cmd, args); };
+    backend.answer(async (cmd, args) => { if (cmd === "emulators") await gate; return slow(cmd, args); });
     await act(async () => { root.render(<StoreProvider><GamepadProvider><div className="main"><Emulators platforms={PLATFORMS} onChanged={() => {}} /></div></GamepadProvider></StoreProvider>); });
     await flush();
     expect(tid("tab-bios")).toBeTruthy();
@@ -352,8 +339,8 @@ describe("Emulators & BIOS → Emulator settings", () => {
     await choose("emu-dolphin-resolution", "3");
     await click(tid("save-emulator-settings"));
     await flush();
-    expect(h.calls.map((c) => c.cmd)).not.toContain("save_settings");
-    expect(h.calls.map((c) => c.cmd)).not.toContain("settings");
+    expect(backend.calls.map((c) => c.cmd)).not.toContain("save_settings");
+    expect(backend.calls.map((c) => c.cmd)).not.toContain("settings");
   });
 
   it("keeps unsaved edits when you switch tabs and back, with the mark showing meanwhile", async () => {

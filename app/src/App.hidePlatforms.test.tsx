@@ -3,34 +3,16 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const h = vi.hoisted(() => ({
-  calls: [] as { cmd: string; args: any }[],
-  backend: null as null | ((cmd: string, args: any) => Promise<unknown>),
-}));
+vi.mock("@tauri-apps/api/core", async () => (await import("./testing/tauri")).core);
+vi.mock("@tauri-apps/api/event", async () => (await import("./testing/tauri")).event);
+vi.mock("@tauri-apps/plugin-dialog", async () => (await import("./testing/tauri")).dialog);
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args: any) => {
-    h.calls.push({ cmd, args });
-    return h.backend!(cmd, args);
-  },
-}));
-vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => {}) }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-
+import { flush, until } from "./testing/dom";
+import { game as aGame, platform, SIGNED_IN } from "./testing/fixtures";
+import { backend } from "./testing/tauri";
 import App from "./App";
 import { GamepadProvider } from "./gamepad/GamepadProvider";
 import { StoreProvider } from "./store";
-
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-const until = async (cond: () => boolean, what: string, ms = 3000) => {
-  const end = Date.now() + ms;
-  while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}\n${document.body.innerHTML.slice(0, 500)}`);
-    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
-  }
-};
 
 const PLATFORMS = [
   { id: 1, slug: "gba", name: "Game Boy Advance", romCount: 2 },
@@ -38,9 +20,8 @@ const PLATFORMS = [
   { id: 3, slug: "snes", name: "Super Nintendo", romCount: 3 },
   { id: 4, slug: "dc", name: "Dreamcast", romCount: 0 }, // nothing on it, so hiding it never shows up anywhere
 ];
-const game = (id: number, name: string, platformId: number, platformSlug: string, installed = false) => ({
-  id, name, platformId, platformSlug, installed, sizeBytes: 1, multiFile: false, coverPath: null, versions: [], versionLabel: null,
-});
+const game = (id: number, name: string, platformId: number, platformSlug: string, installed = false) =>
+  aGame({ id, name, platformId, platformSlug, installed, sizeBytes: 1 });
 const GAMES = [
   game(1, "Pokemon Ruby", 1, "gba"),
   game(2, "Metroid Fusion", 1, "gba", true),
@@ -57,15 +38,12 @@ let root: Root;
 let host: HTMLElement;
 
 function fakeBackend() {
-  h.backend = async (cmd, args) => {
+  backend.answer(async (cmd, args) => {
     switch (cmd) {
-      case "status": return { loggedIn: true, serverUrl: "http://x", deviceName: "d", version: "0", warnings: [] };
+      case "status": return SIGNED_IN;
       case "platforms":
         if (platformsGate) await platformsGate; // a slow RomM server
-        return PLATFORMS.map((p) => ({
-          ...p, firmwareCount: 0, emulator: "dolphin", emulatorName: "Dolphin", emulatorInstalled: true,
-          choices: [], selected: "", automaticLabel: null, ignoredOverride: null, hidden: hidden.has(p.slug),
-        }));
+        return PLATFORMS.map((p) => platform({ ...p, hidden: hidden.has(p.slug) }));
       case "load_library": return GAMES.length;
       case "games": {
         const { platformId, installedOnly, hiddenOnly, search, offset, limit } = args.args;
@@ -83,11 +61,11 @@ function fakeBackend() {
       case "cover": return null;
       default: return undefined;
     }
-  };
+  });
 }
 
 beforeEach(() => {
-  h.calls.length = 0;
+  backend.reset();
   hidden = new Set();
   platformsGate = null;
   failToSave = null;
@@ -124,7 +102,7 @@ const hiddenEntry = () => tid("nav-hidden");
 const allCount = () => q("[data-testid=nav-all] .count")?.textContent;
 const cards = () => [...document.querySelectorAll("[data-testid=game-card]")].map((c) => c.getAttribute("aria-label")!.split(",")[0]);
 const showBox = (slug: string) => tid(`show-${slug}`) as HTMLInputElement;
-const calls = (cmd: string) => h.calls.filter((c) => c.cmd === cmd);
+const calls = (cmd: string) => backend.called(cmd);
 
 async function openEmulators() {
   await click(tid("nav-emulators"));

@@ -2,24 +2,15 @@ import { describe, expect, it } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AchievementsPanel } from "./Achievements";
 import type { AchFilter } from "../format";
-import type { Achievement, AchievementsView } from "../types";
-
-const ach = (id: number, over: Partial<Achievement> = {}): Achievement => ({
-  id, title: `Achievement ${id}`, description: `Do thing ${id}`, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
-});
+import type { AchievementsView } from "../types";
+import { achievement as ach, achievementsView } from "../testing/fixtures";
 
 // Presentation only: what each control and message looks like for the props the panel is given.
 // Which achievements a combination of controls leaves in the list is pinned down, once, in
 // ../achievementSearch.test.ts.
 const SET = [ach(1, { earned: true }), ach(2), ach(3, { kind: "missable" }), ach(4, { kind: "missable", earned: true })];
 
-const view = (over: Partial<AchievementsView> = {}): AchievementsView => {
-  const achievements = over.achievements ?? SET;
-  return {
-    state: "ready", ra_username: "pj", total: achievements.length, earned: achievements.filter((a) => a.earned).length, earned_hardcore: 0,
-    points_total: 20, points_earned: 10, award: null, last_earned: null, progress_missing: false, achievements, stale: false, fetched_at: null, ...over,
-  };
-};
+const view = (over: Partial<AchievementsView> = {}): AchievementsView => achievementsView(over.achievements ?? SET, over);
 
 const noop = () => {};
 const render = (v: AchievementsView | null, extra: Partial<Parameters<typeof AchievementsPanel>[0]> = {}) =>

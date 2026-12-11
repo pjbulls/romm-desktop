@@ -58,9 +58,9 @@ class Smoke(FakeRomm):
         if path == "/api/platforms":
             return self.send(200, PLATS)
         if path == "/api/roms":
-            return self.send(200, {"items": [ROM], "total": 1, "limit": 50, "offset": 0})
+            return self.send(200, {"items": [self.rom_json(ROM)], "total": 1, "limit": 50, "offset": 0})
         if path == "/api/roms/7":
-            return self.send(200, ROM)
+            return self.send(200, self.rom_json(ROM))
         if path == "/api/roms/7/content/" + ROM["fs_name"]:
             return self.send(200, raw=ROM_BYTES)
 

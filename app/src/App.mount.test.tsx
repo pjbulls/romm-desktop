@@ -4,67 +4,34 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Game } from "./types";
 
-const h = vi.hoisted(() => {
-  const listeners = new Map<string, Set<(e: { payload: unknown }) => void>>();
-  return {
-    listeners,
-    emit: (name: string, payload: unknown) => listeners.get(name)?.forEach((f) => f({ payload })),
-    calls: [] as string[],
-    backend: null as null | ((cmd: string, args: any) => Promise<unknown>),
-  };
-});
+vi.mock("@tauri-apps/api/core", async () => (await import("./testing/tauri")).core);
+vi.mock("@tauri-apps/api/event", async () => (await import("./testing/tauri")).event);
+vi.mock("@tauri-apps/plugin-dialog", async () => (await import("./testing/tauri")).dialog);
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args: unknown) => {
-    h.calls.push(cmd);
-    return h.backend!(cmd, args);
-  },
-}));
-vi.mock("@tauri-apps/api/event", () => ({
-  listen: (name: string, cb: (e: { payload: unknown }) => void) => {
-    if (!h.listeners.has(name)) h.listeners.set(name, new Set());
-    h.listeners.get(name)!.add(cb);
-    return Promise.resolve(() => h.listeners.get(name)?.delete(cb));
-  },
-}));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-
+import { flush, until } from "./testing/dom";
+import { game, gameDetails, noAchievements, platform as aPlatform, SIGNED_IN } from "./testing/fixtures";
+import { backend } from "./testing/tauri";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { GamepadProvider } from "./gamepad/GamepadProvider";
 import { StoreProvider } from "./store";
 
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
 const observers = new Set<(e: { isIntersecting: boolean }[]) => void>();
 const scrollDown = () => act(async () => { [...observers].forEach((cb) => cb([{ isIntersecting: true }])); await new Promise((r) => setTimeout(r, 0)); });
 
-const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-const until = async (cond: () => boolean, what: string, ms = 3000) => {
-  const end = Date.now() + ms;
-  while (!cond()) {
-    if (Date.now() > end) throw new Error(`timed out waiting for ${what}\n${document.body.innerHTML.slice(0, 600)}`);
-    await act(async () => { await new Promise((r) => setTimeout(r, 10)); });
-  }
-};
-
-const platform = (id: number, name: string, romCount: number) => ({
-  id, slug: `p${id}`, name, romCount, firmwareCount: 0, emulator: "dolphin", emulatorName: "Dolphin", emulatorInstalled: true,
-  choices: [], selected: "", automaticLabel: null, ignoredOverride: null,
-});
+const platform = (id: number, name: string, romCount: number) => aPlatform({ id, slug: `p${id}`, name, romCount });
 
 const GAMES: Game[] = Array.from({ length: 130 }, (_, i) => {
   const id = 1000 + i * 10;
   const multi = i % 5 === 0;
-  return {
-    id, name: `Game ${String(i).padStart(3, "0")}`, platformId: 1, platformSlug: "p1", installed: i === 5, sizeBytes: 1_000_000, multiFile: false, coverPath: null,
+  return game({
+    id, name: `Game ${String(i).padStart(3, "0")}`, platformSlug: "p1", installed: i === 5, sizeBytes: 1_000_000,
     versions: multi ? [
       { id, label: "USA", isDefault: true, installed: false },
       { id: id + 1, label: "Europe · En,Fr,De", isDefault: false, installed: false },
       { id: id + 2, label: "Japan", isDefault: false, installed: i === 5 },
     ] : [],
-    versionLabel: null,
-  };
+  });
 });
 
 let root: Root | null = null;
@@ -80,9 +47,9 @@ function fakeBackend(opts: { platforms?: unknown } = {}) {
     libraryFails = (e) => rej(e);
   });
   library.catch(() => {});
-  h.backend = async (cmd, args) => {
+  backend.answer(async (cmd, args) => {
     switch (cmd) {
-      case "status": return { loggedIn: true, serverUrl: "http://x", deviceName: "d", version: "0", warnings: [] };
+      case "status": return SIGNED_IN;
       case "platforms": return "platforms" in opts ? opts.platforms : [platform(1, "GameCube", loaded ? GAMES.length : 200), platform(2, "Empty", 0)];
       case "load_library": return library;
       case "games": {
@@ -92,17 +59,16 @@ function fakeBackend(opts: { platforms?: unknown } = {}) {
         return { items: src.slice(offset, offset + limit), total: src.length };
       }
       case "cover": return null;
-      case "game_details": return { installed: false, installPath: null, emulator: { id: "dolphin", name: "Dolphin", installed: true, problem: null }, saves: [], states: [], statesError: null, statesEnabled: true };
-      case "achievements": return { state: "no_set", ra_username: null, total: 0, earned: 0, earned_hardcore: 0, points_total: 0, points_earned: 0, award: null, last_earned: null, progress_missing: false, achievements: [], stale: false, fetched_at: null };
+      case "game_details": return gameDetails();
+      case "achievements": return noAchievements();
       default: return undefined;
     }
-  };
+  });
 }
 
 beforeEach(() => {
   errors = [];
-  h.calls.length = 0;
-  h.listeners.clear();
+  backend.reset();
   console.error = (...a: unknown[]) => { errors.push(a.map(String).join(" ")); };
   window.addEventListener("error", (e) => { errors.push(e.error ?? e.message); e.preventDefault(); });
   observers.clear();
@@ -146,13 +112,13 @@ describe("startup with a library that loads slowly", () => {
     await until(shellStillThere, "the shell");
     expect(document.querySelector("[data-testid=loading]")).not.toBeNull();
 
-    for (const n of [500, 1000, 1500]) await act(async () => h.emit("romm://library", { phase: "loading", loaded: n, total: 1500, error: null }));
+    for (const n of [500, 1000, 1500]) await act(async () => backend.emit("romm://library", { phase: "loading", loaded: n, total: 1500, error: null }));
     const shown = (1500).toLocaleString();
     expect(document.querySelector("[data-testid=loading]")!.textContent).toContain(`${shown} of ${shown}`);
-    await act(async () => h.emit("romm://library", { phase: "loading", loaded: 0, total: null, error: null }));
+    await act(async () => backend.emit("romm://library", { phase: "loading", loaded: 0, total: null, error: null }));
     expect(shellStillThere()).toBe(true);
 
-    await act(async () => { libraryDone(); h.emit("romm://library", { phase: "finished", loaded: 130, total: 130, error: null }); });
+    await act(async () => { libraryDone(); backend.emit("romm://library", { phase: "finished", loaded: 130, total: 130, error: null }); });
     await until(() => cards().length >= 48, "the first page of cards");
     await flush();
     for (let i = 0; i < 10 && cards().length < 130; i++) await scrollDown();
@@ -161,7 +127,7 @@ describe("startup with a library that loads slowly", () => {
     expect(shellStillThere()).toBe(true);
     expect(document.querySelectorAll("[data-testid=versions-badge]").length).toBe(26);
     expect(document.querySelector(".sidebar")!.textContent).toContain("130"); // counts games once the library is in
-    expect(h.calls.filter((c) => c === "platforms").length).toBe(2);
+    expect(backend.count("platforms")).toBe(2);
     expect(realErrors()).toEqual([]);
   });
 
@@ -183,7 +149,7 @@ describe("startup with a library that loads slowly", () => {
     await act(async () => { libraryDone(); });
     await until(() => cards().length >= 48, "cards");
     for (const p of [{ phase: "loading", loaded: 5, total: null, error: null }, { phase: "failed", loaded: 0, total: null, error: "x" }, { phase: "finished", loaded: 0, total: 0, error: null }])
-      await act(async () => h.emit("romm://library", p));
+      await act(async () => backend.emit("romm://library", p));
     expect(shellStillThere()).toBe(true);
     expect(realErrors()).toEqual([]);
   });
@@ -211,7 +177,7 @@ describe("using the app after it loaded", () => {
     });
     await flush();
     expect((document.querySelector("[data-testid=version-select]") as HTMLSelectElement).value).toBe("1002");
-    expect(h.calls.filter((c) => c === "game_details").length).toBeGreaterThanOrEqual(2);
+    expect(backend.count("game_details")).toBeGreaterThanOrEqual(2);
     expect(shellStillThere()).toBe(true);
     await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
     await until(() => !document.querySelector("[data-testid=drawer]"), "the drawer closing");
@@ -230,12 +196,12 @@ describe("using the app after it loaded", () => {
 
   it("refreshes the library from the button", async () => {
     await loaded();
-    h.calls.length = 0;
+    backend.calls.length = 0;
     await act(async () => (document.querySelector("[data-testid=refresh-library]") as HTMLElement).click());
-    await until(() => h.calls.includes("load_library"), "load_library(force)");
+    await until(() => backend.count("load_library") > 0, "load_library(force)");
     await flush(); await flush();
     expect(cards().length).toBeGreaterThanOrEqual(48);
-    expect(h.calls.filter((c) => c === "platforms").length).toBeGreaterThanOrEqual(1);
+    expect(backend.count("platforms")).toBeGreaterThanOrEqual(1);
     expect(shellStillThere()).toBe(true);
     expect(realErrors()).toEqual([]);
   });

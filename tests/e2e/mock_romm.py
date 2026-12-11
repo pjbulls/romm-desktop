@@ -92,10 +92,10 @@ class E2E(FakeRomm):
                      and (not q.get("search_term") or q["search_term"].lower() in r["name"].lower())
                      and not (grouped and r["id"] in SPYRO and r["id"] != SPYRO_PRIMARY)]
             off, lim = int(q.get("offset", 0)), int(q.get("limit", 50))
-            return self.send(200, dict(items=items[off:off + lim], total=len(items), limit=lim, offset=off))
+            return self.send(200, dict(items=[self.rom_json(r) for r in items[off:off + lim]], total=len(items), limit=lim, offset=off))
         m = re.match(r"/api/roms/(\d+)$", p)
         if m:
-            return self.send(200, next(r for r in ROMS if r["id"] == int(m.group(1))))
+            return self.send(200, self.rom_json(next(r for r in ROMS if r["id"] == int(m.group(1)))))
         m = re.match(r"/api/roms/(\d+)/content/", p)
         if m:
             total = 2_000_000

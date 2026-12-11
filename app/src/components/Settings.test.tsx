@@ -4,28 +4,16 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Settings as S, SettingsTab, Status } from "../types";
 
-const h = vi.hoisted(() => ({
-  calls: [] as { cmd: string; args: any }[],
-  backend: null as null | ((cmd: string, args: any) => Promise<unknown>),
-}));
+vi.mock("@tauri-apps/api/core", async () => (await import("../testing/tauri")).core);
+vi.mock("@tauri-apps/api/event", async () => (await import("../testing/tauri")).event);
+vi.mock("@tauri-apps/plugin-dialog", async () => (await import("../testing/tauri")).dialog);
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args: any) => {
-    h.calls.push({ cmd, args });
-    return h.backend!(cmd, args);
-  },
-}));
-vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => {}) }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
-
+import { flush } from "../testing/dom";
+import { backend as tauri } from "../testing/tauri";
 import { GamepadProvider } from "../gamepad/GamepadProvider";
 import { StoreProvider } from "../store";
 import { Settings } from "./Settings";
 import { Toasts } from "./Toasts";
-
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
-
-const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 
 const status = { serverUrl: "https://romm.example", deviceName: "Desk", version: "0.2.0" } as unknown as Status;
 
@@ -40,11 +28,11 @@ let saved: S[];
 
 function backend(opts: { settings?: S } = {}) {
   saved = [];
-  h.backend = async (cmd, args) => {
+  tauri.answer(async (cmd, args) => {
     if (cmd === "settings") return structuredClone(opts.settings ?? SAVED);
     if (cmd === "save_settings") { saved.push(structuredClone(args.settings)); return undefined; }
     throw new Error(`unexpected command ${cmd}`);
-  };
+  });
 }
 
 async function mount(onDisconnected: (s: Status) => void = () => {}, withToasts = false) {
@@ -77,7 +65,7 @@ async function type(testid: string, value: string) {
 }
 
 beforeEach(() => {
-  h.calls.length = 0;
+  tauri.reset();
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -152,7 +140,7 @@ describe("emulator settings are no longer on this page", () => {
     backend();
     await mount();
     expect(tid("tab-emulation")).toBeNull();
-    expect(h.calls.map((c) => c.cmd).filter((c) => c !== "settings")).toEqual([]);
+    expect(tauri.calls.map((c) => c.cmd).filter((c) => c !== "settings")).toEqual([]);
   });
 
   it("saves only its own settings, so it can't overwrite emulator settings chosen on the Emulators page", async () => {
@@ -171,11 +159,11 @@ describe("Disconnect", () => {
   const signedOut = { loggedIn: false, serverUrl: null, deviceName: null, version: "0.2.0" };
 
   function logoutBacks(reply: unknown | Error) {
-    const base = h.backend!;
-    h.backend = async (cmd, args) => {
+    const base = tauri.handler!;
+    tauri.answer(async (cmd, args) => {
       if (cmd === "logout") { if (reply instanceof Error) throw reply; return reply; }
       return base(cmd, args);
-    };
+    });
   }
 
   const disconnectButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Disconnect") ?? null;
@@ -190,7 +178,7 @@ describe("Disconnect", () => {
     await click(disconnectButton());
     await flush();
     expect(seen).toHaveLength(1);
-    expect(h.calls.filter((c) => c.cmd === "logout")).toHaveLength(1);
+    expect(tauri.called("logout")).toHaveLength(1);
     expect(host.querySelector(".toast")).toBeNull();
   });
 

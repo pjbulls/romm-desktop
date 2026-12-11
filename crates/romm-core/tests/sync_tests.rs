@@ -1666,8 +1666,10 @@ async fn a_hardcore_save_edited_in_a_casual_session_goes_back_as_the_casual_save
     assert!(!st.saves[&save_key(7, "snes9x")].hardcore);
 }
 
-#[tokio::test]
-async fn a_hardcore_session_whose_upload_failed_is_still_marked_when_the_next_sync_sends_it() {
+/// A hardcore session on the older engine whose upload fails, then a later plain sync that sends it.
+/// With `channel_held` the device also holds a snapshot channel (it synced the 5.5 way before the
+/// server fell back to the older protocol), so the channel record has to be told as well.
+async fn older_engine_failed_upload_then_retry(channel_held: bool) {
     let t = tempfile::tempdir().unwrap();
     let ra = t.path().join("ra");
     let env = retroarch_hardcore_env(&ra, true);
@@ -1682,11 +1684,19 @@ async fn a_hardcore_session_whose_upload_failed_is_still_marked_when_the_next_sy
 
     let c = client(&server);
     let mut st = State::default();
+    if channel_held {
+        holding(&mut st, 5, &saves::md5_bytes(b"OLD"));
+    }
     let bak = t.path().join("bak");
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, Some(play_session())).await.unwrap();
     assert_eq!(rep.failed.len(), 1, "{rep:?}");
     let rec = &st.saves[&save_key(7, "snes9x")];
     assert!(rec.pending_hardcore && rec.last_hash.is_none(), "nothing is synced, but how the save was made is remembered");
+    assert_eq!(
+        st.channels.get(&channel_key(7)).map(|c| c.pending_hardcore),
+        channel_held.then_some(true),
+        "so that snapshot sync, if it runs next, still sends it as hardcore; and a failed upload makes no channel record"
+    );
 
     retroarch_hardcore_env(&ra, false);
     let rep = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
@@ -1695,6 +1705,17 @@ async fn a_hardcore_session_whose_upload_failed_is_still_marked_when_the_next_sy
     assert!(contains(&up.body, &sent));
     let rec = &st.saves[&save_key(7, "snes9x")];
     assert!(rec.hardcore && !rec.pending_hardcore);
+    assert_eq!(st.hardcore_memory(7, "snes9x"), (true, false), "what was sent is what is held, and nothing is pending");
+}
+
+#[tokio::test]
+async fn a_hardcore_session_whose_upload_failed_is_still_marked_when_the_next_sync_sends_it() {
+    older_engine_failed_upload_then_retry(false).await;
+}
+
+#[tokio::test]
+async fn a_hardcore_session_the_older_engine_could_not_upload_is_remembered_in_the_channel_record_too() {
+    older_engine_failed_upload_then_retry(true).await;
 }
 
 #[tokio::test]
@@ -2702,36 +2723,6 @@ async fn a_hardcore_snapshot_goes_back_up_marked_when_the_older_engine_takes_ove
 }
 
 #[tokio::test]
-async fn a_hardcore_session_whose_push_failed_is_remembered_by_both_engines_and_still_sent_as_hardcore() {
-    let server = snapshot_server().await;
-    mock_rom_7(&server).await;
-    let (old, mine) = (saves::md5_bytes(b"OLD"), saves::md5_bytes(b"MINE"));
-    mock_channels(&server, vec![channel_json(Some(snap_json(5, &old, false)), false)]).await;
-    mock_play_sessions(&server).await;
-    mock_push_once(&server, 500, json!({"detail": "down"})).await;
-    mock_push_ok(&server, snap_json(6, &mine, true)).await;
-    let t = tempfile::tempdir().unwrap();
-    let ra = t.path().join("ra");
-    let env = retroarch_hardcore_env(&ra, true);
-    std::fs::write(ra.join("saves/Zelda.srm"), b"MINE").unwrap();
-    let mut st = State::default();
-    holding(&mut st, 5, &old);
-
-    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, Some(play_session()), &t.path().join("bak")).await;
-    assert!(!rep.failed.is_empty(), "the push failed: {rep:?}");
-    assert!(st.channels[&channel_key(7)].pending_hardcore, "remembered at once");
-    assert!(st.saves[&save_key(7, "snes9x")].pending_hardcore, "and the older engine is told");
-
-    retroarch_hardcore_env(&ra, false);
-    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
-    assert!(rep.is_clean(), "{rep:?}");
-    let pushes = reqs(&server, "POST", "/api/snapshots").await;
-    assert_eq!(manifest_of(&pushes[1])["is_hardcore"], true);
-    let rec = &st.saves[&save_key(7, "snes9x")];
-    assert!(rec.hardcore && !rec.pending_hardcore && st.channels[&channel_key(7)].held_hardcore);
-}
-
-#[tokio::test]
 async fn the_older_engine_keeps_the_channel_records_hardcore_flag_current() {
     let t = tempfile::tempdir().unwrap();
     let ra = t.path().join("ra");
@@ -2752,26 +2743,6 @@ async fn the_older_engine_keeps_the_channel_records_hardcore_flag_current() {
     assert!(!st.saves[&save_key(7, "snes9x")].hardcore);
     assert!(!st.channels[&channel_key(7)].held_hardcore, "the channel record was told");
     assert_eq!(st.hardcore_memory(7, "snes9x"), (false, false));
-}
-
-#[tokio::test]
-async fn a_hardcore_session_the_older_engine_could_not_upload_is_remembered_in_the_channel_record_too() {
-    let t = tempfile::tempdir().unwrap();
-    let ra = t.path().join("ra");
-    let env = retroarch_hardcore_env(&ra, true);
-    std::fs::write(ra.join("saves/Zelda.srm"), b"LOCAL").unwrap();
-    let server = MockServer::start().await;
-    mock_negotiate(&server, vec![op("upload", None, "Zelda.srm")]).await;
-    Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(500)).mount(&server).await;
-    mock_complete(&server).await;
-    let c = client(&server);
-    let mut st = State::default();
-    holding(&mut st, 5, &saves::md5_bytes(b"OLD"));
-
-    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, Some(play_session())).await.unwrap();
-    assert!(!rep.failed.is_empty(), "{rep:?}");
-    assert!(st.saves[&save_key(7, "snes9x")].pending_hardcore);
-    assert!(st.channels[&channel_key(7)].pending_hardcore, "so that snapshot sync, if it runs next, still sends it as hardcore");
 }
 
 #[tokio::test]
@@ -2853,32 +2824,6 @@ async fn overwriting_a_hardcore_save_has_to_be_chosen() {
     assert!(manifest_of(&pushes[1]).get("approve_hardcore_downgrade").is_none(), "never approved before the server has said it is needed");
     assert_eq!(manifest_of(&pushes[2])["approve_hardcore_downgrade"], true);
     assert!(!st.channels[&channel_key(7)].held_hardcore, "the channel is casual now");
-}
-
-#[tokio::test]
-async fn a_hardcore_session_whose_push_failed_is_still_pushed_as_hardcore_later() {
-    let server = snapshot_server().await;
-    mock_rom_7(&server).await;
-    mock_channels(&server, vec![channel_json(Some(snap_json(5, "old", true)), true)]).await;
-    mock_push_once(&server, 400, json!({"detail": "nope"})).await;
-    mock_push_ok(&server, snap_json(6, &saves::md5_bytes(b"NEW"), true)).await;
-    mock_play_sessions(&server).await;
-    let t = tempfile::tempdir().unwrap();
-    let ra = t.path().join("ra");
-    let env = retroarch_hardcore_env(&ra, true);
-    std::fs::write(ra.join("saves/Zelda.srm"), b"NEW").unwrap();
-    let mut st = State::default();
-    holding(&mut st, 5, "old");
-
-    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::KeepBoth, Some(play_session()), &t.path().join("bak")).await;
-    assert_eq!(rep.failed.len(), 1, "{rep:?}");
-    assert!(st.channels[&channel_key(7)].pending_hardcore, "remembered although nothing was pushed");
-
-    retroarch_hardcore_env(&ra, false);
-    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::KeepBoth, None, &t.path().join("bak")).await;
-    assert_eq!(rep.uploaded, ["Zelda.srm"], "{rep:?}");
-    assert_eq!(manifest_of(&reqs(&server, "POST", "/api/snapshots").await[1])["is_hardcore"], true);
-    assert!(!st.channels[&channel_key(7)].pending_hardcore);
 }
 
 #[tokio::test]
@@ -3297,7 +3242,17 @@ async fn other_game_op_is_skipped_and_this_games_op_still_runs() {
     assert_eq!(done["operations_failed"], 0);
 }
 
-async fn failed_push_then_retry(hardcore_session: bool) -> (State, romm_core::sync::SyncReport, Vec<u8>, Value) {
+/// What the device remembers of the server before a push fails.
+#[derive(Clone, Copy)]
+enum Start {
+    /// Upgraded from the older engine: it has a save record, but has never held a channel.
+    SyncedTheOldWay,
+    /// Already syncing the 5.5 way: it holds the channel's current snapshot.
+    HoldingTheChannel,
+}
+
+/// A session pushes a changed save and the push fails; a later sync with no session pushes it.
+async fn failed_push_then_retry(start: Start, hardcore_session: bool) -> (State, romm_core::sync::SyncReport, Vec<u8>, Value) {
     let server = snapshot_server().await;
     mock_rom_7(&server).await;
     let (old, mine) = (saves::md5_bytes(b"OLD"), saves::md5_bytes(b"MINE"));
@@ -3310,10 +3265,12 @@ async fn failed_push_then_retry(hardcore_session: bool) -> (State, romm_core::sy
     Mock::given(method("POST"))
         .and(path("/api/snapshots"))
         .respond_with(move |req: &Request| {
-            if manifest_of(req)["expected_current_id"].is_null() {
+            let manifest = manifest_of(req);
+            if manifest["expected_current_id"].is_null() {
                 ResponseTemplate::new(409).set_body_json(json!({"current": snap_json(5, &old_c, false), "branch": snap_json(7, &mine_c, false), "reason": "moved"}))
             } else {
-                ResponseTemplate::new(201).set_body_json(snap_json(6, &mine_c, false))
+                // the server keeps what the device said about how the save was made
+                ResponseTemplate::new(201).set_body_json(snap_json(6, &mine_c, manifest["is_hardcore"] == true))
             }
         })
         .mount(&server)
@@ -3325,13 +3282,21 @@ async fn failed_push_then_retry(hardcore_session: bool) -> (State, romm_core::sy
     let file = ra.join("saves/Zelda.srm");
     std::fs::write(&file, b"MINE").unwrap();
     let mut st = State::default();
-    synced_the_old_way(&mut st);
+    match start {
+        Start::SyncedTheOldWay => synced_the_old_way(&mut st),
+        Start::HoldingTheChannel => holding(&mut st, 5, &old),
+    }
     let bak = t.path().join("bak");
 
     let c = client(&server);
     let first = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, Some(play_session())).await.unwrap();
     assert!(!first.failed.is_empty(), "the push was meant to fail: {first:?}");
-    assert!(!st.channels.contains_key(&channel_key(7)), "a failed push is no exchange, so no channel record");
+    // how the save was made is remembered at once, by both engines' records, although nothing was pushed
+    assert_eq!(st.saves.get(&save_key(7, "snes9x")).is_some_and(|r| r.pending_hardcore), hardcore_session, "the older engine's record is told");
+    match start {
+        Start::SyncedTheOldWay => assert!(!st.channels.contains_key(&channel_key(7)), "a failed push is no exchange, so no channel record"),
+        Start::HoldingTheChannel => assert_eq!(st.channels[&channel_key(7)].pending_hardcore, hardcore_session, "and so is the channel's"),
+    }
 
     let c = client(&server);
     let second = syncer(&c, &mut st, &bak, ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
@@ -3339,21 +3304,27 @@ async fn failed_push_then_retry(hardcore_session: bool) -> (State, romm_core::sy
     (st, second, std::fs::read(&file).unwrap(), last_push)
 }
 
-async fn assert_retry_pushes_cleanly(hardcore_session: bool) {
-    let (_st, retry, file, manifest) = failed_push_then_retry(hardcore_session).await;
+async fn assert_retry_pushes_cleanly(start: Start, hardcore_session: bool) {
+    let (st, retry, file, manifest) = failed_push_then_retry(start, hardcore_session).await;
     assert_eq!(retry.uploaded, ["Zelda.srm"], "the retry pushes what changed: {retry:?}");
     assert!(retry.archived.is_empty() && retry.downloaded.is_empty() && retry.failed.is_empty(), "no conflict, nothing replaced: {retry:?}");
     assert_eq!(file, b"MINE", "the player's save is still the player's save");
     assert_eq!(manifest["expected_current_id"], 5, "built on the snapshot the device last held, not on an empty channel");
     assert_eq!(manifest["is_hardcore"], hardcore_session);
+    assert_eq!(st.hardcore_memory(7, "snes9x"), (hardcore_session, false), "what was pushed is what is held, and nothing is pending any more");
 }
 
 #[tokio::test]
 async fn a_failed_casual_push_is_retried_as_a_plain_push() {
-    assert_retry_pushes_cleanly(false).await;
+    assert_retry_pushes_cleanly(Start::SyncedTheOldWay, false).await;
 }
 
 #[tokio::test]
 async fn a_failed_hardcore_push_is_retried_as_a_plain_hardcore_push() {
-    assert_retry_pushes_cleanly(true).await;
+    assert_retry_pushes_cleanly(Start::SyncedTheOldWay, true).await;
+}
+
+#[tokio::test]
+async fn a_failed_hardcore_push_is_remembered_by_both_engines_and_retried_as_hardcore_by_a_device_that_holds_the_channel() {
+    assert_retry_pushes_cleanly(Start::HoldingTheChannel, true).await;
 }

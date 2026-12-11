@@ -1,14 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { achievementFacets, foldText, isNarrowed, isMissable, isProgression, queryAchievements, searchAchievements, type AchQuery } from "./format";
 import type { Achievement } from "./types";
+import { titled as ach } from "./testing/fixtures";
 
 // This file is where every combination of search, Earned/Locked, Missable and Progression is pinned
 // down. The panel's own tests (components/Achievements*.test.tsx) only check that the controls are
 // wired to these functions and how the result looks; they don't repeat the combinations.
-
-const ach = (id: number, title: string, description: string, over: Partial<Achievement> = {}): Achievement => ({
-  id, title, description, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
-});
 
 const LIST: Achievement[] = [
   ach(1, "Boss Slayer", "Defeat the final boss", { earned: true, kind: "progression" }),

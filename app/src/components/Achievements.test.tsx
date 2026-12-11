@@ -3,21 +3,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { AchievementsPanel } from "./Achievements";
 import { ACH_PREVIEW } from "../format";
 import type { Achievement, AchievementsView } from "../types";
+import { achievement, achievementsView } from "../testing/fixtures";
 
-const ach = (id: number, over: Partial<Achievement> = {}): Achievement => ({
-  id, title: `Achievement ${id}`, description: `Do thing ${id}`, points: 5, kind: "", earned: false, hardcore: false,
-  earned_at: null, badge: `/assets/b/${id}.png`, ...over,
-});
+const ach = (id: number, over: Partial<Achievement> = {}): Achievement => achievement(id, { badge: `/assets/b/${id}.png`, ...over });
 
-const view = (over: Partial<AchievementsView> = {}): AchievementsView => {
-  const achievements = over.achievements ?? [ach(1, { earned: true, earned_at: "2026-01-02T03:04:05Z", hardcore: true }), ach(2), ach(3, { kind: "missable" })];
-  const earned = achievements.filter((a) => a.earned).length;
-  return {
-    state: "ready", ra_username: "pj", total: achievements.length, earned, earned_hardcore: 1, points_total: 15, points_earned: 5,
-    award: null, last_earned: "2026-01-02T03:04:05Z", progress_missing: false, achievements, stale: false, fetched_at: "2026-01-02T03:04:05Z",
-    ...over,
-  };
-};
+const view = (over: Partial<AchievementsView> = {}): AchievementsView =>
+  achievementsView(over.achievements ?? [ach(1, { earned: true, earned_at: "2026-01-02T03:04:05Z", hardcore: true }), ach(2), ach(3, { kind: "missable" })], {
+    last_earned: "2026-01-02T03:04:05Z", fetched_at: "2026-01-02T03:04:05Z", ...over,
+  });
 
 const noop = () => {};
 const render = (v: AchievementsView | null, extra: Partial<Parameters<typeof AchievementsPanel>[0]> = {}) =>

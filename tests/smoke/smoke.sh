@@ -45,5 +45,5 @@ echo "   $(ls /tmp/smoke/A/.local/share/duckstation/bios/ 2>&1)"
 
 hr "BIOS: platform with no firmware on the server -> clear error"; $ROMM bios ngc 2>&1 | tail -1
 
-echo; echo "━━ server-side view"; grep -E "DEVICE|NEGOTIATE|UPLOAD|COMPLETE" /tmp/smoke/server.log | cut -c1-170
+echo; echo "━━ server-side view"; grep -E "PROTOCOL|DEVICE|NEGOTIATE|UPLOAD|COMPLETE|SNAPSHOT-|PLAY-SESSIONS" /tmp/smoke/server.log | cut -c1-170
 kill $SP 2>/dev/null

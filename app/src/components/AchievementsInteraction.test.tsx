@@ -4,23 +4,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Achievement, AchievementsView, Game } from "../types";
 
-(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+vi.mock("@tauri-apps/api/core", async () => (await import("../testing/tauri")).core);
+vi.mock("@tauri-apps/api/event", async () => (await import("../testing/tauri")).event);
 
-const h = vi.hoisted(() => ({ view: null as unknown, calls: [] as string[] }));
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string) => {
-    h.calls.push(cmd);
-    return Promise.resolve(cmd === "achievements" ? h.view : null);
-  },
-}));
-vi.mock("@tauri-apps/api/event", () => ({ listen: () => Promise.resolve(() => {}) }));
-
+import { flush, q } from "../testing/dom";
+import { achievementsView, game as aGame, titled as ach } from "../testing/fixtures";
+import { backend } from "../testing/tauri";
 import { StoreProvider } from "../store";
 import { Achievements } from "./Achievements";
-
-const ach = (id: number, title: string, description: string, over: Partial<Achievement> = {}): Achievement => ({
-  id, title, description, points: 5, kind: "", earned: false, hardcore: false, earned_at: null, badge: null, ...over,
-});
 
 const SET: Achievement[] = [
   ach(1, "First Steps", "Leave the village"),
@@ -37,18 +28,10 @@ const SET: Achievement[] = [
   ach(12, "Perfectionist", "Everything else"),
 ];
 
-const view = (achievements = SET): AchievementsView => ({
-  state: "ready", ra_username: "pj", total: achievements.length, earned: achievements.filter((a) => a.earned).length, earned_hardcore: 0,
-  points_total: 60, points_earned: 5, award: null, last_earned: null, progress_missing: false, achievements, stale: false, fetched_at: null,
-});
-
-const game = (id: number): Game => ({
-  id, name: "G", platformId: 1, platformSlug: "gba", installed: false, sizeBytes: 0, multiFile: false, coverPath: null, versions: [], versionLabel: null,
-});
+const view = (achievements = SET): AchievementsView => achievementsView(achievements);
+const game = (id: number): Game => aGame({ id });
 
 let root: Root | null = null;
-const flush = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
-const q = <T extends Element>(css: string) => document.querySelector<T>(css);
 const rows = () => document.querySelectorAll("[data-testid=achievement]").length;
 const titles = () => [...document.querySelectorAll(".ach-title")].map((e) => e.textContent);
 const text = () => document.body.textContent ?? "";
@@ -73,9 +56,11 @@ const click = (css: string) => act(async () => { q<HTMLElement>(css)!.click(); }
 const pressed = (id: string) => q(`[data-testid=${id}]`)!.getAttribute("aria-pressed");
 const escape = (el: Element) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
 
+let shown: AchievementsView; // what the backend says the set looks like
 beforeEach(() => {
-  h.view = view();
-  h.calls.length = 0;
+  backend.reset();
+  shown = view();
+  backend.answer((cmd) => (cmd === "achievements" ? shown : null));
   document.body.innerHTML = '<div id="root"></div>';
 });
 afterEach(async () => {
@@ -145,7 +130,7 @@ const KIND_SET: Achievement[] = [
 ];
 
 describe("the progression toggle in the panel", () => {
-  beforeEach(() => { h.view = view(KIND_SET); });
+  beforeEach(() => { shown = view(KIND_SET); });
 
   it("shows only the progression ones, and un-toggles", async () => {
     await mount();
@@ -175,7 +160,7 @@ describe("the earned/locked toggles in the panel", () => {
   const both = () => [pressed("ach-filter-earned"), pressed("ach-filter-locked")];
   const EARNED = ["Reach the Castle", "Last Chance"];
   const LOCKED = ["Cross the Bridge", "Defeat the Warden", "Secret Room", "Collector"];
-  beforeEach(() => { h.view = view(KIND_SET); });
+  beforeEach(() => { shown = view(KIND_SET); });
 
   it("turns Earned on and off", async () => {
     await mount();
@@ -218,7 +203,7 @@ describe("the earned/locked toggles in the panel", () => {
   });
 
   it("is how you get back from an empty Earned list", async () => {
-    h.view = view([ach(1, "First", "One"), ach(2, "Second", "Two")]); // nothing earned
+    shown = view([ach(1, "First", "One"), ach(2, "Second", "Two")]); // nothing earned
     await mount();
     await click(earned);
     expect(rows()).toBe(0);
@@ -262,6 +247,6 @@ describe("switching to another game or version", () => {
     expect(pressed("ach-filter-missable")).toBe("false");
     expect(pressed("ach-filter-progression")).toBe("false");
     expect(rows()).toBe(8);
-    expect(h.calls.filter((c) => c === "achievements")).toHaveLength(2);
+    expect(backend.count("achievements")).toBe(2);
   });
 });

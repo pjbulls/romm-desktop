@@ -30,7 +30,7 @@ tests/fake_romm.py the fake RomM both of those run against (protocol and log for
 
 ## Build
 
-Rust 1.91+ (the locked Tauri needs it; the core and CLI crates alone need 1.89, for the file locking in the standard library), Node 24+, and a C compiler (`build-essential` / MSVC). On Linux the OS keychain also needs the libdbus development files (`libdbus-1-dev`, which GTK's own dev packages already pull in). The core builds the vendored C library `crates/sigil-sys` that decides what a game's save is.
+Rust 1.91+ (the locked Tauri needs it; the core and CLI crates alone need 1.89, for the file locking in the standard library), Node 22.12+ (to build; running the UI tests wants 22.22.2+ or 24.15+, which is what jsdom asks for, and CI uses 22), and a C compiler (`build-essential` / MSVC). On Linux the OS keychain also needs the libdbus development files (`libdbus-1-dev`, which GTK's own dev packages already pull in). The core builds the vendored C library `crates/sigil-sys` that decides what a game's save is.
 
 ```bash
 # Debian / Ubuntu: Tauri's system libraries
@@ -177,20 +177,23 @@ The API token can read the whole library and overwrite saves, so on a normal ins
 ## Tests
 
 ```bash
-cargo test --workspace --lib --tests   # 344 tests, all in romm-core (against a mock RomM server)
-cd app && npm test                      # 160 UI tests: formatting, controller input/timing, spatial focus, on-screen keyboard, emulator picker, achievements panel, game versions, the Settings and Emulators & BIOS tabs including emulator settings, the whole app mounted against a fake backend (startup, loading, crashes), diagnostics reporting, achievement search and filtering
+cargo test --workspace --lib --tests   # 867 tests in romm-core (against a mock RomM server; 2 more are ignored: a real-keychain round trip, and a helper body that other tests run as child processes), 6 in sigil-sys, a few in the app's own crate
+cd app && npm test                      # 353 UI tests (the fake backend and fixtures they share are in app/src/testing): formatting, controller input/timing, spatial focus, on-screen keyboard, emulator picker, achievements panel, game versions, the Settings and Emulators & BIOS tabs including emulator settings, the whole app mounted against a fake backend (startup, loading, crashes), diagnostics reporting, achievement search and filtering
 tests/e2e/run.sh                        # 36 checks driving the real app (needs xvfb + webkit2gtk-driver, debug build)
 DRIVER=drive_pad.py tests/e2e/run.sh    # 50 checks driving the real app with a simulated controller
 DRIVER=drive_choices.py tests/e2e/run.sh # 26 checks on per-system emulator choices (what's offered, persistence, refusals)
 DRIVER=drive_versions.py tests/e2e/run.sh # 30 checks on games with several versions (written, not yet run: see below)
-tests/smoke/psp_smoke.sh && tests/smoke/states_smoke.sh   # CLI, two simulated devices (smoke.sh: see its header)
+python3 -m unittest discover -s tests -p 'test_*.py'   # 15 checks on the fake RomM server the scripts below run against
+tests/smoke/psp_smoke.sh                                  # CLI, two simulated devices, a conflict, against a fake RomM before 5.5 (save slots, device-sync negotiation)
+FAKE_ROMM_PROTOCOL=snapshots tests/smoke/psp_smoke.sh     # the same against a fake RomM 5.5 (channels and snapshots); either run also checks which engine the client used
+tests/smoke/states_smoke.sh                               # save states, two devices (smoke.sh, the longer demo, prints what happens rather than checking it)
 ```
 
 ## What has and hasn't been verified
 
 **Verified**
 - Games with several versions: the version, search, count and grouping logic (unit tests), the paged fetch against a mock server (grouped, no files, one count request, duplicates dropped), the card badge and the dropdown's contents and preselection (rendered components), and the real fetch-and-label code against the e2e fake server. The e2e journey `drive_versions.py` is written but **has not been run**; the app isn't built in the environment this was written in. The Tauri crate type-checks.
-- Core logic and CLI: unit and integration tests, plus scripted two-device runs of the real binary.
+- Core logic and CLI: unit and integration tests, plus scripted two-device runs of the real binary against a fake RomM that speaks either protocol: the one before 5.5 and 5.5's snapshots. Both engines are also covered by the core tests against a mock server.
 - Emulator settings: every key, section, flag and file location was read from the emulator's own source (Dolphin, PCSX2, DuckStation, PPSSPP, Azahar, xemu, RetroArch and the three cores). The INI and TOML editors are unit-tested for what they preserve, and a launch is tested end to end with stand-in emulator scripts that are really run (the arguments they receive, their settings file as seen at start-up, the original kept). Two details that would be easy to get wrong have regression tests: Dolphin's graphics system is `Graphics` on its command line, not `GFX` (an unknown name is skipped silently), and Azahar ignores `resolution_factor` unless its `\default` flag is also set to `false`.
 - UI: the real Linux app (WebKitGTK, software-rendered under Xvfb) driven through login errors, pairing, library paging and search, cover art, install with progress, play → save + state upload, installed list, emulator detection, BIOS install, settings persistence, sync all, disconnect. The screenshots above come from that run.
 - Controller navigation: the real app driven end to end with a **simulated** controller: on-screen keyboard, grid/sidebar/panel navigation, both sticks, paging, infinite-scroll loading, platform switching, install, play, Start-to-play, ignoring input while a game runs, dropdowns and number fields, saving settings, opting out. It surfaced and fixed four real bugs (focus-lift mis-navigation, Down jumping to the menu, focus parking on the search box, and a library "No games" flash).
@@ -199,6 +202,7 @@ tests/smoke/psp_smoke.sh && tests/smoke/states_smoke.sh   # CLI, two simulated d
 - Token storage on Linux: the keychain logic is unit-tested against an in-memory stand-in (fallbacks, migration, sign-out), a real round trip passed against GNOME Keyring in a private D-Bus session, and the real `romm` binary was run against it and a mock server: login into the keychain, upgrade from an old token file, sign-out, no D-Bus session at all, a keyring locked with no prompter available (it fails fast and falls back with a warning rather than hanging), and the opt-out.
 
 **Not verified, so please test**
+- **RomM 5.5 end to end.** The 5.5 engine is tested against a mock server in the core tests and through the CLI smoke script against a fake 5.5 (`FAKE_ROMM_PROTOCOL=snapshots`), but the fake is modelled on what the client sends and accepts, not run against a real 5.5 server. The e2e journeys that drive the app use the pre-5.5 protocol only.
 - **The Windows keychain backend** (Credential Manager, `persistence = Local`) has not been compiled or run; only the code shared with Linux has. `cargo test -p romm-core real_os_keychain -- --ignored` on a Windows desktop session runs a real round trip.
 - KWallet and KeePassXC as the Secret Service provider (only GNOME Keyring was tried), and a Linux desktop session where an unlock dialog really appears.
 - **Emulator settings with the real emulators.** None of Dolphin, PCSX2, DuckStation, PPSSPP, Azahar, xemu or RetroArch has been run with them; the options and files come from source, and the stand-ins only prove the app does what it intends. Most worth testing: that Azahar's resolution actually changes (its config folder on Windows and the `\default` flag are from source only), that PPSSPP finds `SYSTEM/ppsspp.ini` where expected, and that RetroArch picks up the per-core options file it is given. The Emulator settings tab was tested mounted against a fake backend, not in the built app. The e2e scripts `drive.py`, `drive_choices.py` and `drive_pad.py` were edited for the tabbed Settings and Emulators & BIOS pages (and `drive_choices.py` gained a check of the Emulator settings tab) but **have not been re-run**.
