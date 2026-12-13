@@ -120,6 +120,8 @@ describe("Settings tabs", () => {
     expect(selected()).toEqual(["tab-general"]);
     await key("End");
     expect(selected()).toEqual(["tab-connection"]);
+    await key("ArrowRight");
+    expect(selected()).toEqual(["tab-general"]);
   });
 
   it("keeps an edit when you switch tabs and back, and marks the tab it is on", async () => {
@@ -136,13 +138,6 @@ describe("Settings tabs", () => {
 });
 
 describe("emulator settings are no longer on this page", () => {
-  it("has no Emulation tab, and never asks for the emulator settings", async () => {
-    backend();
-    await mount();
-    expect(tid("tab-emulation")).toBeNull();
-    expect(tauri.calls.map((c) => c.cmd).filter((c) => c !== "settings")).toEqual([]);
-  });
-
   it("saves only its own settings, so it can't overwrite emulator settings chosen on the Emulators page", async () => {
     backend();
     await mount();

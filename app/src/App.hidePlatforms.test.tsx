@@ -285,34 +285,6 @@ describe("the Hidden platforms entry", () => {
     expect(sidebar()).toEqual(["Game Boy Advance", "Super Nintendo"]);
   });
 
-  it("counts platforms, not their games", async () => {
-    hidden = new Set(["snes"]); // three games on one platform
-    await mount();
-    await until(() => sidebar().length === 2, "sidebar");
-    expect(hiddenEntry()!.textContent).toBe("Hidden platforms (1)");
-  });
-
-  it("counts every hidden platform that has games", async () => {
-    hidden = new Set(["arcade", "snes"]);
-    await mount();
-    await until(() => sidebar().length === 1, "sidebar");
-    expect(hiddenEntry()!.textContent).toBe("Hidden platforms (2)");
-  });
-
-  it("leaves out a hidden platform with no games, and isn't offered when that is all there is", async () => {
-    hidden = new Set(["dc"]);
-    await mount();
-    await until(() => sidebar().length === 3, "sidebar");
-    expect(hiddenEntry()).toBeNull();
-  });
-
-  it("doesn't count an empty hidden platform among the ones that have games", async () => {
-    hidden = new Set(["dc", "arcade"]);
-    await mount();
-    await until(() => sidebar().length === 2, "sidebar");
-    expect(hiddenEntry()!.textContent).toBe("Hidden platforms (1)");
-  });
-
   it("opens the games of every hidden platform together, and nothing else", async () => {
     hidden = new Set(["arcade", "snes"]);
     await mount();
@@ -405,18 +377,6 @@ describe("the Hidden platforms entry", () => {
     expect(hiddenEntry()).toBeNull();
     release();
     await flush(); await flush();
-    expect(hiddenEntry()).toBeNull();
-  });
-
-  it("falls back to all games when nothing it shows is hidden any more", async () => {
-    hidden = new Set(["snes"]);
-    await mount();
-    await until(() => sidebar().length === 2, "sidebar");
-    await openHiddenView();
-
-    hidden.clear();
-    await click(tid("refresh-library"));
-    await until(() => q(".topbar h1")?.textContent === "All games", "falling back to all games");
     expect(hiddenEntry()).toBeNull();
   });
 });

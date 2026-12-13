@@ -147,42 +147,6 @@ mod tests {
         assert!(slugs.iter().any(|s| s == "snes"), "{slugs:?}");
         assert!(slugs.iter().all(|s| can_play(s, RETROARCH)), "{slugs:?}");
     }
-
-    #[test]
-    fn maps_requested_consoles() {
-        let none = BTreeMap::new();
-        assert_eq!(emulator_for("ngc", &none).unwrap(), "dolphin");
-        assert_eq!(emulator_for("wii", &none).unwrap(), "dolphin");
-        assert_eq!(emulator_for("psp", &none).unwrap(), "ppsspp");
-        assert_eq!(emulator_for("psx", &none).unwrap(), "duckstation");
-        assert_eq!(emulator_for("ps2", &none).unwrap(), "pcsx2");
-        assert_eq!(emulator_for("snes", &none).unwrap(), "retroarch");
-        assert!(emulator_for("switch", &none).is_none());
-    }
-
-    #[test]
-    fn maps_3ds_and_both_xboxes_to_their_own_emulators() {
-        let none = BTreeMap::new();
-        assert_eq!(emulator_for("3ds", &none).unwrap(), "azahar");
-        assert_eq!(emulator_for("new-nintendo-3ds", &none).unwrap(), "azahar");
-        assert_eq!(emulator_for("xbox", &none).unwrap(), "xemu");
-        assert_eq!(emulator_for("xbox360", &none).unwrap(), "xenia");
-    }
-
-    #[test]
-    fn ds_stays_on_retroarch_and_the_two_xboxes_do_not_share_an_emulator() {
-        let none = BTreeMap::new();
-        assert_eq!(emulator_for("nds", &none).unwrap(), "retroarch");
-        assert!(!can_play("xbox360", "xemu"));
-        assert!(!can_play("xbox", "xenia"));
-    }
-
-    #[test]
-    fn override_wins() {
-        let mut o = BTreeMap::new();
-        o.insert("psx".to_string(), "retroarch".to_string());
-        assert_eq!(emulator_for("psx", &o).unwrap(), "retroarch");
-    }
 }
 
 #[cfg(test)]

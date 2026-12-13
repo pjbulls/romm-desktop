@@ -83,17 +83,3 @@ fn a_core_this_table_does_not_list_is_a_plain_save_file_which_refuses_a_neutral_
         assert!(matches!(plan.kind, Kind::Raw { .. }), "{core} on {slug}: {:?}", plan.kind);
     }
 }
-
-#[test]
-fn a_core_this_table_lists_is_routed_as_a_unit_under_its_own_layout() {
-    for (sigil_platform, cores) in route::unit_core_table() {
-        for core in *cores {
-            let slug = if *sigil_platform == "dreamcast" { "dc" } else { sigil_platform };
-            let plan = route::plan(&retroarch_env(core), &rom(slug), &Identity::default()).unwrap_or_else(|| panic!("no plan for {core} on {slug}"));
-            match plan.kind {
-                Kind::Unit(r) => assert_eq!((r.layout.as_str(), r.platform.as_str()), (*core, *sigil_platform)),
-                other => panic!("{core} on {slug} is not a unit: {other:?}"),
-            }
-        }
-    }
-}

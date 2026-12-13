@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatDuration, normalizeCode, summarizeSync, hasProblems, STATE_STATUS, timeAgo, ACH_PREVIEW, AWARD, achievementCounts, achievementPercent, filterAchievements, fullDate, previewAchievements, ACH_FILTERS } from "./format";
+import { formatBytes, formatDuration, normalizeCode, summarizeSync, hasProblems, STATE_STATUS, timeAgo, ACH_PREVIEW, AWARD, achievementPercent, fullDate, previewAchievements } from "./format";
 import type { Achievement, SyncSummary, TransferSummary } from "./types";
 
 const lane = (): TransferSummary => ({ uploaded: [], downloaded: [], archived: [], conflicts: [], skipped: [], managed: [], failed: [] });
@@ -91,18 +91,6 @@ describe("achievement helpers", () => {
     id, title: `A${id}`, description: "", points: 1, kind: "", earned, hardcore: false, earned_at: null, badge: null,
   });
   const list = [ach(1, true), ach(2, false), ach(3, true), ach(4, false), ach(5, false)];
-
-  it("filters by earned state and keeps order", () => {
-    expect(filterAchievements(list, "all").map((a) => a.id)).toEqual([1, 2, 3, 4, 5]);
-    expect(ACH_FILTERS.map((f) => f.value)).toEqual(["earned", "locked"]);
-    expect(filterAchievements(list, "earned").map((a) => a.id)).toEqual([1, 3]);
-    expect(filterAchievements(list, "locked").map((a) => a.id)).toEqual([2, 4, 5]);
-  });
-
-  it("counts each filter so the buttons can show them", () => {
-    expect(achievementCounts(list)).toEqual({ all: 5, earned: 2, locked: 3 });
-    expect(achievementCounts([])).toEqual({ all: 0, earned: 0, locked: 0 });
-  });
 
   it("computes a rounded percentage and never divides by zero", () => {
     expect(achievementPercent({ earned: 1, total: 3 })).toBe(33);

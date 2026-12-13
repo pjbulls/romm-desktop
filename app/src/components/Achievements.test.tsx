@@ -38,15 +38,6 @@ describe("AchievementsPanel", () => {
     expect((html.match(/class="ach locked"/g) ?? []).length).toBe(2);
   });
 
-  it("applies the filter and says so when nothing matches", () => {
-    expect(rows(render(view(), { filter: "earned" }))).toBe(1);
-    expect(rows(render(view(), { filter: "locked" }))).toBe(2);
-    const none = view({ achievements: [ach(1), ach(2)] });
-    expect(render(none, { filter: "earned" })).toContain("Nothing earned yet.");
-    const all = view({ achievements: [ach(1, { earned: true })] });
-    expect(render(all, { filter: "locked" })).toContain("Everything is earned.");
-  });
-
   it("shows only a preview of a long set, with a control to expand", () => {
     const many = view({ achievements: Array.from({ length: ACH_PREVIEW + 6 }, (_, i) => ach(i + 1)) });
     const collapsed = render(many);

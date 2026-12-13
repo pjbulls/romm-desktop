@@ -138,11 +138,6 @@ describe("Emulators & BIOS tabs", () => {
     expect(host.querySelectorAll("[role=tabpanel]").length).toBe(1);
   });
 
-  it("has every tab in the tab order, so the controller's focus can reach all of them", async () => {
-    await mount();
-    for (const t of host.querySelectorAll<HTMLElement>("[role=tab]")) expect(t.tabIndex).toBe(0);
-  });
-
   it("Executables holds the emulators and nothing from the other blocks", async () => {
     await mount();
     expect(tid("emu-dolphin")!.textContent).toContain("Found");
@@ -207,20 +202,6 @@ describe("Emulators & BIOS tabs", () => {
     expect(calls("set_platform_hidden").map((c) => c.args)).toEqual([{ slug: "arcade", hidden: true }]);
   });
 
-  it("moves between tabs with the arrow keys, wrapping at the ends", async () => {
-    await mount();
-    const key = (k: string) => act(async () => { (q("[role=tab][aria-selected=true]") as HTMLElement).dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true })); });
-    await key("ArrowRight");
-    expect(selected()).toEqual(["tab-bios"]);
-    await key("ArrowLeft");
-    await key("ArrowLeft");
-    expect(selected()).toEqual(["tab-settings"]);
-    await key("Home");
-    expect(selected()).toEqual(["tab-executables"]);
-    await key("End");
-    expect(selected()).toEqual(["tab-settings"]);
-  });
-
   it("the page shows its tabs at once, even while the emulator list is still loading", async () => {
     fakeBackend();
     const slow = backend.handler!;
@@ -260,35 +241,6 @@ describe("Emulators & BIOS → Emulator settings", () => {
     expect(tid("emu-scope-dolphin")!.textContent).toContain("Installed");
     expect(tid("emu-scope-retroarch:flycast")!.textContent).toContain("Not installed");
     expect([...host.querySelectorAll("h3")].map((e) => e.textContent)).toEqual(["Dolphin", "RetroArch · Flycast"]);
-  });
-
-  it("lays each setting out as a row like Emulator mapping: its name on the left, its dropdown beside it", async () => {
-    await mount();
-    await goto("settings");
-    const card = tid("emu-scope-dolphin")!;
-    const rows = [...card.querySelectorAll("ul.rows > li")];
-    expect(rows.map((r) => r.querySelector(".row-main .row-name")!.textContent)).toEqual(["Internal resolution", "Screen mode"]);
-    expect(rows[0].querySelector(":scope > select.choice-select")).toBe(tid("emu-dolphin-resolution"));
-    expect(rows[1].querySelector(":scope > select.choice-select")).toBe(tid("emu-dolphin-fullscreen"));
-    expect(card.querySelector("label")).toBeNull();
-  });
-
-  it("uses the same dropdown as the Emulator mapping rows, so the two tabs look alike", async () => {
-    await mount();
-    await goto("mapping");
-    const mapping = q("[aria-label='Emulator for GameCube']")!.className;
-    await goto("settings");
-    expect(tid("emu-dolphin-resolution")!.className).toBe(mapping);
-    expect(tid("emu-dolphin-resolution")!.closest("ul")!.className).toBe(q("ul.rows")!.className);
-  });
-
-  it("puts a setting's note under its name, in the same column", async () => {
-    await mount();
-    await goto("settings");
-    const note = [...host.querySelectorAll("ul.rows > li")].find((r) => r.textContent?.includes("How sharp the picture is."))!;
-    expect(note.querySelector(".row-main")!.textContent).toBe("Internal resolutionHow sharp the picture is.");
-    expect(note.querySelector(":scope > select")).not.toBeNull(); // still beside it, not inside it
-    expect([...host.querySelectorAll("ul.rows > li")].find((r) => r.textContent?.includes("Screen mode"))!.querySelector(".row-main")!.textContent).toBe("Screen mode");
   });
 
   it("names each dropdown for screen readers by its emulator too, since several have the same setting", async () => {

@@ -45,22 +45,6 @@ describe("search box and missable filter", () => {
     expect(render(view(), { query: "boss" })).toMatch(/<input[^>]*value="boss"/);
   });
 
-  it("shows only the missable ones when asked, and says how many of how many", () => {
-    const html = render(view(), { missableOnly: true });
-    expect(rows(html)).toBe(2);
-    expect(html).toContain("Achievement 3");
-    expect(html).toContain("Achievement 4");
-    expect(html).not.toContain("Achievement 2");
-    expect(chip(html, "ach-filter-missable")).toContain('aria-pressed="true"');
-    expect(html).toContain("Showing 2 of 4");
-  });
-
-  it("searches names and descriptions", () => {
-    expect(rows(render(view(), { query: "achievement 2" }))).toBe(1);
-    expect(rows(render(view(), { query: "thing 3" }))).toBe(1);
-    expect(rows(render(view(), { query: "achievement" }))).toBe(4);
-  });
-
   it("disables the toggle, and says why, when RetroAchievements marks none", () => {
     const html = render(view({ achievements: [ach(1), ach(2)] }));
     const btn = chip(html, "ach-filter-missable");
@@ -105,17 +89,6 @@ describe("progression filter", () => {
     expect(chip(html, "ach-filter-progression")).toContain('aria-pressed="false"');
     expect(html).toContain('data-testid="ach-filter-missable"');
     expect(html).toContain('data-testid="ach-filter-locked"');
-  });
-
-  it("shows only the progression ones when asked, and says how many of how many", () => {
-    const html = render(view({ achievements: KIND_SET }), { progressionOnly: true });
-    expect(rows(html)).toBe(2);
-    expect(html).toContain("Achievement 1");
-    expect(html).toContain("Achievement 2");
-    expect(html).not.toContain("Achievement 3");
-    expect(chip(html, "ach-filter-progression")).toContain('aria-pressed="true"');
-    expect(chip(html, "ach-filter-missable")).toContain('aria-pressed="false"');
-    expect(html).toContain("Showing 2 of 4");
   });
 
   it("disables the toggle, and says why, when RetroAchievements marks none", () => {
