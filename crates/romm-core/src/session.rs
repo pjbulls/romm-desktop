@@ -21,7 +21,6 @@ pub struct PlayOutcome {
     pub state_pull: Option<StateReport>,
     pub state_push: Option<StateReport>,
     pub state_error: Option<String>,
-    pub exit_code: Option<i32>,
     pub elapsed: Duration,
     pub changed_states: Vec<String>,
     pub local_notes: Vec<String>,
@@ -67,7 +66,6 @@ pub struct Pre {
 
 #[derive(Debug, Clone)]
 pub struct Run {
-    pub exit_code: Option<i32>,
     pub elapsed: Duration,
     pub started: SystemTime,
     pub ended: SystemTime,
@@ -223,11 +221,10 @@ pub async fn pre_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, ro
 pub async fn run_emulator(mut cmd: Command, emulator_name: &str) -> Result<Run> {
     let started = SystemTime::now();
     let t0 = Instant::now();
-    let status = cmd
-        .status()
+    cmd.status()
         .await
         .map_err(|e| Error::msg(format!("could not start {emulator_name}: {e}")))?;
-    Ok(Run { exit_code: status.code(), elapsed: t0.elapsed(), started, ended: SystemTime::now() })
+    Ok(Run { elapsed: t0.elapsed(), started, ended: SystemTime::now() })
 }
 
 pub async fn post_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, rom: &LocalRom, env: &EmuEnv, pre: Pre, run: &Run) -> PlayOutcome {
@@ -236,7 +233,6 @@ pub async fn post_play(cx: &SyncCtx<'_>, state: &mut State, state_path: &Path, r
         pull_error: pre.pull_error,
         state_pull: pre.state_pull,
         state_error: pre.state_error,
-        exit_code: run.exit_code,
         elapsed: run.elapsed,
         local_notes: pre.local_notes,
         ..Default::default()
@@ -300,7 +296,6 @@ mod tests {
             state_pull: None,
             state_push: None,
             state_error: None,
-            exit_code: Some(0),
             elapsed: Duration::from_secs(5),
             changed_states: vec![],
             local_notes: vec![],

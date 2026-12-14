@@ -9,7 +9,7 @@ use crate::error::{Error, Result};
 use crate::fsio::write_atomic;
 use crate::shared::{merge3, FileLock, LOCK_WAIT};
 use crate::states::StateOptions;
-pub use crate::token_store::{delete_token, load_token, read_token, store_token, TokenStorage};
+pub use crate::token_store::{delete_token, read_token, store_token, TokenStorage};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -315,9 +315,9 @@ mod tests {
         assert_eq!(back.server_url.as_deref(), Some("http://romm.lan"));
         assert_eq!(back.platform_emulators["psx"], "retroarch");
 
-        assert!(load_token(&dirs).is_none());
+        assert!(read_token(&dirs).unwrap().is_none());
         store_token(&dirs, " rmm_abc\n").unwrap();
-        assert_eq!(load_token(&dirs).as_deref(), Some("rmm_abc"));
+        assert_eq!(read_token(&dirs).unwrap().as_deref(), Some("rmm_abc"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

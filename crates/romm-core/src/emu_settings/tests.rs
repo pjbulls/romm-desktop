@@ -507,13 +507,3 @@ fn the_schema_lists_retroarch_one_core_at_a_time() {
     assert_eq!(fly.name, "RetroArch · Flycast");
     assert_eq!(fly.core.as_deref(), Some("flycast"));
 }
-
-#[test]
-fn a_scope_says_whether_it_edits_files_or_only_uses_the_command_line() {
-    let all = scopes();
-    let by = |id: &str| all.iter().find(|s| s.scope == id).unwrap().changes_files();
-    assert!(!by("dolphin"), "Dolphin is controlled by arguments alone");
-    for id in ["pcsx2", "duckstation", "ppsspp", "azahar", "xemu", "retroarch:flycast"] {
-        assert!(by(id), "{id} edits a file");
-    }
-}

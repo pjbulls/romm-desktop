@@ -1,12 +1,15 @@
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
 
+use common::MemDisk;
 use romm_core::saves::md5_bytes;
 use romm_core::unit::content_hash;
 use romm_core::xbox::qcow2::Qcow2;
-use romm_core::xbox::{xemu_hdd_path, BlockRead, FileHdd, MemDisk, TitleDir, XboxError, XboxHdd, XboxResult, E_OFFSET};
+use romm_core::xbox::{xemu_hdd_path, BlockRead, FileHdd, TitleDir, XboxError, XboxHdd, XboxResult, E_OFFSET};
 use serde_json::Value;
 
 fn fixture(name: &str) -> PathBuf {
@@ -126,7 +129,8 @@ fn unknown_and_malformed_titles() {
 fn a_fat16_partition_at_an_explicit_offset() {
     let m = manifest();
     let small = &m["small"];
-    let mut hdd = FileHdd::open_region(&fixture("small-fat16.qcow2"), small["offset"].as_u64().unwrap(), small["size"].as_u64().unwrap()).unwrap();
+    let disk = Qcow2::new(File::open(fixture("small-fat16.qcow2")).unwrap()).unwrap();
+    let mut hdd = XboxHdd::with_region(disk, small["offset"].as_u64().unwrap(), small["size"].as_u64().unwrap()).unwrap();
     assert!(hdd.fatx().is_fat16());
     assert_eq!(hdd.titles().unwrap(), vec![TitleDir { save_id: "AABBCCDD".into(), dir_name: "aabbccdd".into() }]);
     let (files, ..) = read_zip(&hdd.export_zip("AABBCCDD").unwrap().unwrap());

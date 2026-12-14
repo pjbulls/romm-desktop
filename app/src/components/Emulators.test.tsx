@@ -30,7 +30,7 @@ const PLATFORMS: Platform[] = [
 
 const SCHEMA: EmulationScope[] = [
   {
-    scope: "dolphin", emulatorId: "dolphin", name: "Dolphin", core: null, installed: true, platforms: ["ngc", "wii"], changesFiles: false,
+    scope: "dolphin", name: "Dolphin", core: null, installed: true, platforms: ["ngc", "wii"],
     settings: [{
       id: "resolution", label: "Internal resolution", help: "How sharp the picture is.",
       choices: [{ value: "1", label: "1× (native)" }, { value: "3", label: "3× (about 1080p)" }],
@@ -40,7 +40,7 @@ const SCHEMA: EmulationScope[] = [
     }],
   },
   {
-    scope: "retroarch:flycast", emulatorId: "retroarch", name: "RetroArch · Flycast", core: "flycast", installed: false, platforms: ["dc"], changesFiles: true,
+    scope: "retroarch:flycast", name: "RetroArch · Flycast", core: "flycast", installed: false, platforms: ["dc"],
     settings: [{
       id: "resolution", label: "Internal resolution", help: "",
       choices: [{ value: "640x480", label: "640×480 (native)" }, { value: "1280x960", label: "1280×960 (2×)" }],

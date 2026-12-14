@@ -1,10 +1,10 @@
-use romm_core::paths::{Os, PathCtx};
-use romm_core::profiles;
-use romm_core::retroarch;
-use romm_core::route::{self, Kind};
-use romm_core::state::LocalRom;
-use romm_core::sync::EmuEnv;
-use romm_core::unit::Identity;
+use super::{is_unit_core, plan, Kind, RETROARCH_UNIT_CORES};
+use crate::paths::{Os, PathCtx};
+use crate::profiles;
+use crate::retroarch;
+use crate::state::LocalRom;
+use crate::sync::EmuEnv;
+use crate::unit::Identity;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -31,7 +31,7 @@ fn pair(p: &str, c: &str) -> (String, String) {
 
 #[test]
 fn this_apps_table_is_argosys_minus_the_gaps_that_are_on_purpose() {
-    let ours = pairs(route::unit_core_table());
+    let ours = pairs(RETROARCH_UNIT_CORES);
     let argosys = pairs(ARGOSY_LIBRETRO_LAYOUTS);
 
     let only_here: Vec<_> = ours.difference(&argosys).collect();
@@ -78,8 +78,8 @@ fn rom(slug: &str) -> LocalRom {
 #[test]
 fn a_core_this_table_does_not_list_is_a_plain_save_file_which_refuses_a_neutral_save() {
     for (slug, core, sigil_platform) in SIGIL_CAN_SYNC_BEYOND_ARGOSYS_TABLE {
-        assert!(!route::is_unit_core(sigil_platform, core), "{core} on {slug} is routed here now: update this list");
-        let plan = route::plan(&retroarch_env(core), &rom(slug), &Identity::default()).expect("a plan: RetroArch keeps a save file");
+        assert!(!is_unit_core(sigil_platform, core), "{core} on {slug} is routed here now: update this list");
+        let plan = plan(&retroarch_env(core), &rom(slug), &Identity::default()).expect("a plan: RetroArch keeps a save file");
         assert!(matches!(plan.kind, Kind::Raw { .. }), "{core} on {slug}: {:?}", plan.kind);
     }
 }

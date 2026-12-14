@@ -2,7 +2,7 @@ use romm_core::api::{RommClient, CLIENT_SLUG, REQUIRED_SCOPES};
 use romm_core::config::{default_device_name, register_device, AppDirs, Config};
 use romm_core::login::{connect, sign_out, Connected, Credentials};
 use romm_core::state::{LocalRom, State};
-use romm_core::token_store::load_token;
+use romm_core::token_store::read_token;
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -236,7 +236,7 @@ fn a_sign_in_keeps_the_token_moves_the_records_and_points_the_configuration_at_t
     let c = connected_to("http://192.168.1.10:8080", vec!["assets.write"]);
     let done = c.commit(&d, &mut cfg, Some(&mut state), true, Some("Steam Deck".into())).unwrap();
 
-    assert_eq!(load_token(&d).as_deref(), Some("t"));
+    assert_eq!(read_token(&d).unwrap().as_deref(), Some("t"));
     assert_eq!(cfg.server_url.as_deref(), Some("http://192.168.1.10:8080"));
     assert!(cfg.accept_invalid_certs);
     assert_eq!(cfg.device_name.as_deref(), Some("Steam Deck"));
@@ -308,12 +308,12 @@ fn signing_out_forgets_the_server_the_device_and_the_token() {
     let mut cfg = Config::default();
     connected_to("http://192.168.1.10:8080", vec![]).commit(&d, &mut cfg, None, false, None).unwrap();
     cfg.device_id = Some("dev-1".into());
-    assert!(load_token(&d).is_some());
+    assert!(read_token(&d).unwrap().is_some());
 
     let warning = sign_out(&d, &mut cfg).unwrap();
 
     assert_eq!(warning, None);
-    assert!(load_token(&d).is_none());
+    assert!(read_token(&d).unwrap().is_none());
     let back = Config::load(&d).unwrap();
     assert!(back.server_url.is_none() && back.device_id.is_none(), "saved");
 }

@@ -36,10 +36,6 @@ dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = "1"
 
-[features]
-test-hooks = []
-
 [dev-dependencies]
-romm-core = { path = ".", features = ["test-hooks"] }
 wiremock = "0.6"
 tempfile = "3"

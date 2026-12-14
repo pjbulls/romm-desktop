@@ -406,7 +406,6 @@ impl SyncSummary {
 #[serde(rename_all = "camelCase")]
 struct PlaySummary {
     played_secs: u64,
-    exit_code: Option<i32>,
     notes: Vec<String>,
     sync: SyncSummary,
 }
@@ -489,12 +488,10 @@ struct SettingsDto {
 #[serde(rename_all = "camelCase")]
 struct EmulationScopeDto {
     scope: String,
-    emulator_id: String,
     name: String,
     core: Option<String>,
     installed: bool,
     platforms: Vec<String>,
-    changes_files: bool,
     settings: Vec<SettingDto>,
 }
 
@@ -881,7 +878,7 @@ async fn play_game(app: AppHandle, st: TauriState<'_, AppState>, rom_id: i64) ->
             let (saves, states) = out.reports();
             let mut notes = tuning_notes;
             notes.extend(out.notes());
-            Ok(PlaySummary { played_secs: out.elapsed.as_secs(), exit_code: out.exit_code, notes, sync: SyncSummary::of(&saves, &states) })
+            Ok(PlaySummary { played_secs: out.elapsed.as_secs(), notes, sync: SyncSummary::of(&saves, &states) })
         }
         .await;
         match run {
@@ -1052,11 +1049,8 @@ async fn emulation_schema(st: TauriState<'_, AppState>) -> CmdResult<Vec<Emulati
                 (None, Some(p)) => p.platforms.clone(),
                 (None, None) => vec![],
             };
-            let changes_files = sc.changes_files();
             EmulationScopeDto {
-                changes_files,
                 scope: sc.scope,
-                emulator_id: sc.profile_id,
                 name: sc.name,
                 core: sc.core,
                 installed,

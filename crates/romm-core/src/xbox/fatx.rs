@@ -101,10 +101,6 @@ impl<D: BlockRead> Fatx<D> {
         &mut self.dev
     }
 
-    pub fn into_device(self) -> D {
-        self.dev
-    }
-
     fn fat_entry(&mut self, cluster: u32) -> XboxResult<u32> {
         if let Some(c) = &self.fat {
             let w = if self.fat16 { 2 } else { 4 };

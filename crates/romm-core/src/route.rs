@@ -37,10 +37,6 @@ const RETROARCH_UNIT_CORES: &[(&str, &[&str])] = &[
     ("saturn", &["mednafen_saturn", "kronos", "yabause", "yabasanshiro"]),
 ];
 
-pub fn unit_core_table() -> &'static [(&'static str, &'static [&'static str])] {
-    RETROARCH_UNIT_CORES
-}
-
 pub fn is_unit_core(sigil_platform: &str, core: &str) -> bool {
     RETROARCH_UNIT_CORES.iter().any(|(p, cores)| *p == sigil_platform && cores.contains(&core))
 }
@@ -196,6 +192,9 @@ fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: Str
     };
     Some(Plan { label: core, kind: Kind::Raw { path, exists }, content_name })
 }
+
+#[cfg(test)]
+mod table_tests;
 
 #[cfg(test)]
 mod tests {

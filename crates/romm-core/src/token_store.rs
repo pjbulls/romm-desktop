@@ -52,10 +52,6 @@ pub fn store_token(dirs: &AppDirs, token: &str) -> Result<TokenStorage> {
     store_in(dirs, token, &backend(dirs))
 }
 
-pub fn load_token(dirs: &AppDirs) -> Option<String> {
-    read_token(dirs).ok().flatten()
-}
-
 pub fn read_token(dirs: &AppDirs) -> Result<Option<String>> {
     read_in(dirs, &backend(dirs))
 }

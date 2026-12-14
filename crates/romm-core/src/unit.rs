@@ -331,14 +331,6 @@ fn strerror(code: c_int) -> String {
     unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
 }
 
-pub fn sigil_version() -> String {
-    let p = unsafe { ffi::sigil_version() };
-    if p.is_null() {
-        return String::new();
-    }
-    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
-}
-
 const SUBDIR_LIST_DEPTH: u32 = 12;
 const BASE_SEARCH_DEPTH: u32 = 5;
 const PATH_BUF: usize = 4096;

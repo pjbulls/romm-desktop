@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use romm_core::api::{RommClient, StateUpload};
+use romm_core::api::{RommClient, StateUpload, Timeouts};
 use serde_json::{json, Value};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -105,7 +105,6 @@ async fn platforms_include_firmware_and_tolerate_extra_fields() {
     let ps = c.platforms().await.unwrap();
     assert_eq!(ps[0].title(), "Sony PlayStation");
     assert_eq!(ps[0].firmware[0].file_name, "scph5501.bin");
-    assert!(ps[0].firmware[0].is_verified);
 }
 
 #[tokio::test]
@@ -248,7 +247,6 @@ async fn sibling_roms_are_read_and_absent_ones_default_to_none() {
     let all = c.library(&mut |_, _| {}).await.unwrap();
     let ids: Vec<i64> = all[0].sibling_roms.iter().map(|s| s.id).collect();
     assert_eq!(ids, [2, 3]);
-    assert!(all[0].sibling_roms[1].is_main_sibling);
     assert_eq!(all[0].sibling_roms[0].fs_name_no_ext, "game1 (Japan)");
     assert!(all[1].sibling_roms.is_empty(), "an older server that sends none still parses");
 }
@@ -409,6 +407,10 @@ fn authed(server: &MockServer) -> RommClient {
     RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap()
 }
 
+fn authed_with(server: &MockServer, timeouts: Timeouts) -> RommClient {
+    RommClient::with_timeouts(&server.uri(), Some("rmm_t".into()), false, timeouts).unwrap()
+}
+
 fn negotiate_req() -> romm_core::api::types::NegotiateRequest {
     romm_core::api::types::NegotiateRequest { device_id: "dev".into(), saves: vec![], rom_ids: vec![969], restore_unlisted: false, emulators: None }
 }
@@ -473,7 +475,7 @@ async fn a_cover_does_not_wait_for_the_lock_other_programs_share() {
 
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/assets/cover.png")).respond_with(ResponseTemplate::new(200).set_body_raw(vec![9u8], "image/png")).mount(&server).await;
-    let c = authed(&server).with_process_lock(&lock).with_process_lock_wait(std::time::Duration::from_secs(5));
+    let c = authed_with(&server, Timeouts { process_lock: std::time::Duration::from_secs(5), ..Default::default() }).with_process_lock(&lock);
     let started = std::time::Instant::now();
     c.fetch_asset("/assets/cover.png").await.expect("covers are fetched in parallel, not in the sync queue");
     assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
@@ -588,7 +590,7 @@ async fn a_lock_that_is_never_let_go_only_delays_a_request_a_little() {
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
     let started = std::time::Instant::now();
-    authed(&server).with_process_lock(&lock).with_process_lock_wait(std::time::Duration::from_millis(300)).heartbeat().await.expect("goes ahead after waiting its turn");
+    authed_with(&server, Timeouts { process_lock: std::time::Duration::from_millis(300), ..Default::default() }).with_process_lock(&lock).heartbeat().await.expect("goes ahead after waiting its turn");
     let took = started.elapsed();
     assert!(took >= std::time::Duration::from_millis(280) && took < std::time::Duration::from_secs(3), "{took:?}");
     drop(held);
@@ -680,7 +682,7 @@ async fn a_server_that_never_answers_fails_the_call_instead_of_waiting_for_ever(
         .respond_with(ResponseTemplate::new(200).set_body_json(json!([])).set_delay(std::time::Duration::from_secs(30)))
         .mount(&server)
         .await;
-    let c = authed(&server).with_header_wait(std::time::Duration::from_millis(300));
+    let c = authed_with(&server, Timeouts { header: std::time::Duration::from_millis(300), ..Default::default() });
     let started = std::time::Instant::now();
     let err = c.platforms().await.unwrap_err();
     assert!(err.to_string().contains("did not answer"), "{err}");
@@ -692,7 +694,7 @@ async fn a_stalled_call_does_not_keep_the_next_one_waiting_for_its_turn() {
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/platforms")).respond_with(ResponseTemplate::new(200).set_body_json(json!([])).set_delay(std::time::Duration::from_secs(30))).mount(&server).await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
-    let c = authed(&server).with_header_wait(std::time::Duration::from_millis(400));
+    let c = authed_with(&server, Timeouts { header: std::time::Duration::from_millis(400), ..Default::default() });
     let stalled = { let c = c.clone(); tokio::spawn(async move { c.platforms().await }) };
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let started = std::time::Instant::now();
@@ -716,7 +718,7 @@ async fn an_upload_gives_up_its_turn_while_the_body_is_still_going_out() {
     let server = MockServer::start().await;
     Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored()).set_delay(std::time::Duration::from_millis(1500))).mount(&server).await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({}))).mount(&server).await;
-    let c = authed(&server).with_upload_turn(std::time::Duration::from_millis(100));
+    let c = authed_with(&server, Timeouts { upload_turn: std::time::Duration::from_millis(100), ..Default::default() });
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
     let upload = { let (c, p) = (c.clone(), p.clone()); tokio::spawn(async move { c.store_save(None, &p, vec![1, 2, 3]).await }) };
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -733,7 +735,7 @@ async fn an_upload_may_outlast_the_read_timeout_that_ordinary_calls_have() {
     Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored()).set_delay(slow)).mount(&server).await;
     Mock::given(method("PUT")).and(path("/api/saves/9")).respond_with(ResponseTemplate::new(200).set_body_json(save_stored()).set_delay(slow)).mount(&server).await;
     Mock::given(method("POST")).and(path("/api/snapshots")).respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 1})).set_delay(slow)).mount(&server).await;
-    let c = authed(&server).with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let c = authed_with(&server, Timeouts { read: std::time::Duration::from_millis(300), ..Default::default() });
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
 
     c.store_save(None, &p, vec![1, 2, 3]).await.expect("a new save may take longer than the read timeout");
@@ -768,7 +770,7 @@ fn state_stored() -> Value {
 async fn the_read_timeout_still_applies_to_ordinary_calls() {
     let server = MockServer::start().await;
     Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({})).set_delay(std::time::Duration::from_millis(1200))).mount(&server).await;
-    let c = authed(&server).with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let c = authed_with(&server, Timeouts { read: std::time::Duration::from_millis(300), ..Default::default() });
     let started = std::time::Instant::now();
     assert!(c.heartbeat().await.is_err());
     assert!(started.elapsed() < std::time::Duration::from_millis(1000), "took {:?}", started.elapsed());
@@ -943,7 +945,7 @@ async fn every_upload(c: &RommClient) -> Vec<Option<romm_core::Result<()>>> {
 #[tokio::test]
 async fn a_server_that_stops_in_the_middle_of_its_answer_to_an_upload_fails_the_upload_instead_of_hanging() {
     let addr = drip_server(save_stored().to_string(), 1, std::time::Duration::ZERO, false);
-    let c = RommClient::new(&format!("http://{addr}"), Some("rmm_t".into()), false).unwrap().with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let c = RommClient::with_timeouts(&format!("http://{addr}"), Some("rmm_t".into()), false, Timeouts { read: std::time::Duration::from_millis(300), ..Default::default() }).unwrap();
     let started = std::time::Instant::now();
 
     let results = every_upload(&c).await;
@@ -959,7 +961,7 @@ async fn a_server_that_stops_in_the_middle_of_its_answer_to_an_upload_fails_the_
 #[tokio::test]
 async fn an_answer_to_an_upload_that_keeps_coming_is_not_cut_off_however_long_it_takes() {
     let addr = drip_server(save_stored().to_string(), 5, std::time::Duration::from_millis(150), true);
-    let c = RommClient::new(&format!("http://{addr}"), Some("rmm_t".into()), false).unwrap().with_read_timeout(std::time::Duration::from_millis(300)).unwrap();
+    let c = RommClient::with_timeouts(&format!("http://{addr}"), Some("rmm_t".into()), false, Timeouts { read: std::time::Duration::from_millis(300), ..Default::default() }).unwrap();
     let p = romm_core::api::types::UploadParams { rom_id: 1, file_name: "a.zip".into(), ..Default::default() };
     let started = std::time::Instant::now();
     let saved = c.store_save(None, &p, vec![1, 2, 3]).await.expect("a slow answer that moves is an answer");

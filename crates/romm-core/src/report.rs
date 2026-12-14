@@ -21,10 +21,6 @@ pub struct TransferReport {
 }
 
 impl TransferReport {
-    pub fn is_clean(&self) -> bool {
-        self.failed.is_empty() && self.conflicts.is_empty()
-    }
-
     pub fn is_empty(&self) -> bool {
         let TransferReport { uploaded, downloaded, archived, conflicts, skipped, managed, failed, unchanged: _ } = self;
         uploaded.is_empty()
@@ -34,10 +30,6 @@ impl TransferReport {
             && skipped.is_empty()
             && managed.is_empty()
             && failed.is_empty()
-    }
-
-    pub fn conflict_names(&self) -> Vec<&str> {
-        self.conflicts.iter().map(|c| c.file_name.as_str()).collect()
     }
 
     pub fn merge(&mut self, other: TransferReport) {
@@ -87,20 +79,11 @@ mod tests {
         assert_eq!(total.uploaded, ["u", "u2"]);
         assert_eq!(total.downloaded, ["d", "d2"]);
         assert_eq!(total.archived, ["a", "a2"]);
-        assert_eq!(total.conflict_names(), ["c", "c2"]);
+        assert_eq!(total.conflicts.iter().map(|c| c.file_name.as_str()).collect::<Vec<_>>(), ["c", "c2"]);
         assert_eq!(total.skipped, ["s", "s2"]);
         assert_eq!(total.managed, ["m", "m2"]);
         assert_eq!(total.failed, ["f", "f2"]);
         assert_eq!(total.unchanged, 5);
-    }
-
-    #[test]
-    fn a_report_is_clean_unless_something_failed_or_awaits_a_decision() {
-        assert!(TransferReport::default().is_clean());
-        assert!(TransferReport { uploaded: vec!["x".into()], skipped: vec!["y".into()], ..Default::default() }.is_clean());
-        assert!(TransferReport { managed: vec!["z".into()], ..Default::default() }.is_clean());
-        assert!(!TransferReport { failed: vec!["x".into()], ..Default::default() }.is_clean());
-        assert!(!TransferReport { conflicts: vec![conflict("x")], ..Default::default() }.is_clean());
     }
 
     #[test]

@@ -57,7 +57,7 @@ and `sync.rs`. They are small, but they can drift. When bumping the pin, compare
 `data/emulator/EmulatorRegistry.kt`:
 
 * `RETROARCH_UNIT_CORES` (route.rs) vs. Argosy's libretro layout table: which cores travel as units.
-  `crates/romm-core/tests/route_table_tests.rs` holds Argosy's table (`ARGOSY_LIBRETRO_LAYOUTS`, with the commit it
+  `crates/romm-core/src/route/table_tests.rs` holds Argosy's table (`ARGOSY_LIBRETRO_LAYOUTS`, with the commit it
   was read at) beside this one and fails on any difference that isn't named there as on purpose. Replace the
   recorded table with Argosy's new one, and the failures are what to decide. Until a core is routed here it is a
   plain save file, which refuses a neutral save (`readable_save`) instead of writing it.

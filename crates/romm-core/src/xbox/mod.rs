@@ -57,29 +57,6 @@ impl<T: BlockWrite + ?Sized> BlockWrite for &mut T {
     }
 }
 
-pub struct MemDisk(pub Vec<u8>);
-
-impl BlockRead for MemDisk {
-    fn size(&self) -> u64 {
-        self.0.len() as u64
-    }
-    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> XboxResult<()> {
-        let end = off.checked_add(buf.len() as u64).filter(|&e| e <= self.0.len() as u64);
-        let Some(end) = end else { return Err(XboxError::Fatx("read past the end of the disk".into())) };
-        buf.copy_from_slice(&self.0[off as usize..end as usize]);
-        Ok(())
-    }
-}
-
-impl BlockWrite for MemDisk {
-    fn write_at(&mut self, off: u64, data: &[u8]) -> XboxResult<()> {
-        let end = off.checked_add(data.len() as u64).filter(|&e| e <= self.0.len() as u64);
-        let Some(end) = end else { return Err(XboxError::Fatx("write past the end of the disk".into())) };
-        self.0[off as usize..end as usize].copy_from_slice(data);
-        Ok(())
-    }
-}
-
 pub const DEFAULT_HDD_NAME: &str = "xbox_hdd.qcow2";
 
 pub fn xemu_hdd_path(data_root: &Path) -> PathBuf {
@@ -118,11 +95,6 @@ impl FileHdd {
         let disk = Qcow2::new(BufReader::new(File::open(path)?))?;
         Self::open_e(disk)
     }
-
-    pub fn open_region(path: &Path, offset: u64, size: u64) -> XboxResult<Self> {
-        let disk = Qcow2::new(BufReader::new(File::open(path)?))?;
-        Ok(XboxHdd { fs: Fatx::open(disk, offset, size)? })
-    }
 }
 
 impl<D: BlockRead> XboxHdd<D> {
@@ -137,7 +109,7 @@ impl<D: BlockRead> XboxHdd<D> {
             });
             match root {
                 Ok(es) if es.iter().any(|e| e.name.eq_ignore_ascii_case("UDATA") || e.name.eq_ignore_ascii_case("TDATA")) => {
-                    return Ok(XboxHdd { fs: Fatx::open(disk, E_OFFSET, size)? });
+                    return Self::with_region(disk, E_OFFSET, size);
                 }
                 Ok(_) => {
                     fallback.get_or_insert(size);
@@ -146,7 +118,7 @@ impl<D: BlockRead> XboxHdd<D> {
             }
         }
         if let Some(size) = fallback {
-            return Ok(XboxHdd { fs: Fatx::open(disk, E_OFFSET, size)? });
+            return Self::with_region(disk, E_OFFSET, size);
         }
         Err(last_err.unwrap_or_else(|| XboxError::Fatx("no usable E: partition".into())))
     }
@@ -165,10 +137,6 @@ impl<D: BlockRead> XboxHdd<D> {
 
     pub fn device_mut(&mut self) -> &mut D {
         self.fs.device_mut()
-    }
-
-    pub fn into_device(self) -> D {
-        self.fs.into_device()
     }
 
     fn udata(&mut self) -> XboxResult<Option<DirEntry>> {

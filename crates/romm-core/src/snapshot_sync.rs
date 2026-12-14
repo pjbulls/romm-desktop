@@ -692,7 +692,7 @@ mod tests {
     }
 
     fn file(id: i64, name: &str, category: Option<&str>, missing: bool) -> RomFile {
-        RomFile { id, rom_id: 1, file_name: name.into(), file_size_bytes: 0, md5_hash: None, is_top_level: true, category: category.map(Into::into), missing_from_fs: missing }
+        RomFile { id, rom_id: 1, file_name: name.into(), file_size_bytes: 0, md5_hash: None, category: category.map(Into::into), missing_from_fs: missing }
     }
 
     #[test]

@@ -1,3 +1,5 @@
+mod common;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -10,6 +12,7 @@ use romm_core::state::{state_key, LocalRom, State, StateRecord};
 use romm_core::session::SyncCtx;
 use romm_core::states::{overview, overview_or_local, sync_states, StateOptions, StateStatus};
 use romm_core::sync::{ConflictPolicy, EmuEnv};
+use common::ReportExt;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};

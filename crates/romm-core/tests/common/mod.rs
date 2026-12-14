@@ -2,9 +2,52 @@
 
 use std::path::Path;
 
+use romm_core::report::TransferReport;
+use romm_core::xbox::{BlockRead, BlockWrite, XboxError, XboxResult};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// What the tests ask of a finished transfer; the app itself reads the lists directly.
+pub trait ReportExt {
+    /// Nothing failed and nothing is waiting for the user to decide.
+    fn is_clean(&self) -> bool;
+    fn conflict_names(&self) -> Vec<&str>;
+}
+
+impl ReportExt for TransferReport {
+    fn is_clean(&self) -> bool {
+        self.failed.is_empty() && self.conflicts.is_empty()
+    }
+
+    fn conflict_names(&self) -> Vec<&str> {
+        self.conflicts.iter().map(|c| c.file_name.as_str()).collect()
+    }
+}
+
+/// A disk held in memory, for tests that build or read a FATX volume without a file.
+pub struct MemDisk(pub Vec<u8>);
+
+impl BlockRead for MemDisk {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&mut self, off: u64, buf: &mut [u8]) -> XboxResult<()> {
+        let end = off.checked_add(buf.len() as u64).filter(|&e| e <= self.0.len() as u64);
+        let Some(end) = end else { return Err(XboxError::Fatx("read past the end of the disk".into())) };
+        buf.copy_from_slice(&self.0[off as usize..end as usize]);
+        Ok(())
+    }
+}
+
+impl BlockWrite for MemDisk {
+    fn write_at(&mut self, off: u64, data: &[u8]) -> XboxResult<()> {
+        let end = off.checked_add(data.len() as u64).filter(|&e| e <= self.0.len() as u64);
+        let Some(end) = end else { return Err(XboxError::Fatx("write past the end of the disk".into())) };
+        self.0[off as usize..end as usize].copy_from_slice(data);
+        Ok(())
+    }
+}
 
 pub const PSP_HASH: &str = "fa53bdf2019e7a46ab7b2b16b22cf712";
 pub const GC_HASH: &str = "3ca1d87afcdb9dd507f5c31aba7a45ab";

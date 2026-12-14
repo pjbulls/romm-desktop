@@ -100,7 +100,6 @@ export interface SyncSummary {
 
 export interface PlaySummary {
   playedSecs: number;
-  exitCode: number | null;
   notes: string[];
   sync: SyncSummary;
 }
@@ -196,12 +195,10 @@ export type EmulatorSettings = Record<string, Record<string, string>>;
 
 export interface EmulationScope {
   scope: string;
-  emulatorId: string;
   name: string;
   core: string | null;
   installed: boolean;
   platforms: string[];
-  changesFiles: boolean;
   settings: EmulationSetting[];
 }
 

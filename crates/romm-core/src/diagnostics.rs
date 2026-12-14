@@ -20,11 +20,6 @@ impl LogFile {
         LogFile { path: data_dir.join("diagnostics").join("ui.log"), max_bytes: MAX_LOG_BYTES }
     }
 
-    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = max_bytes;
-        self
-    }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -80,7 +75,7 @@ mod tests {
     use super::*;
 
     fn log_in(dir: &Path, max: u64) -> LogFile {
-        LogFile::new(dir).with_max_bytes(max)
+        LogFile { max_bytes: max, ..LogFile::new(dir) }
     }
 
     #[test]

@@ -10,8 +10,6 @@ pub struct Firmware {
     #[serde(default)]
     pub md5_hash: String,
     #[serde(default)]
-    pub is_verified: bool,
-    #[serde(default)]
     pub missing_from_fs: bool,
 }
 
@@ -19,7 +17,6 @@ pub struct Firmware {
 pub struct Platform {
     pub id: i64,
     pub slug: String,
-    pub fs_slug: String,
     pub name: String,
     #[serde(default)]
     pub display_name: Option<String>,
@@ -45,8 +42,6 @@ pub struct RomFile {
     #[serde(default)]
     pub md5_hash: Option<String>,
     #[serde(default)]
-    pub is_top_level: bool,
-    #[serde(default)]
     pub category: Option<String>,
     #[serde(default)]
     pub missing_from_fs: bool,
@@ -65,11 +60,7 @@ pub struct SiblingRom {
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
-    pub fs_name_no_tags: String,
-    #[serde(default)]
     pub fs_name_no_ext: String,
-    #[serde(default)]
-    pub is_main_sibling: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -330,14 +321,6 @@ pub struct RaGameProgress {
     #[serde(default)]
     pub rom_ra_id: Option<i64>,
     #[serde(default)]
-    pub max_possible: Option<i64>,
-    #[serde(default)]
-    pub num_awarded: Option<i64>,
-    #[serde(default)]
-    pub num_awarded_hardcore: Option<i64>,
-    #[serde(default)]
-    pub most_recent_awarded_date: Option<String>,
-    #[serde(default)]
     pub highest_award_kind: Option<String>,
     #[serde(default)]
     pub earned_achievements: Vec<RaEarned>,
@@ -354,8 +337,6 @@ pub struct RaProgression {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Me {
     pub id: i64,
-    #[serde(default)]
-    pub username: String,
     #[serde(default)]
     pub ra_username: Option<String>,
     #[serde(default)]
@@ -458,8 +439,6 @@ pub struct Manifest {
 pub struct PushConflict {
     #[serde(default)]
     pub current: Option<Snapshot>,
-    #[serde(default)]
-    pub branch: Option<Snapshot>,
     #[serde(default)]
     pub reason: Option<String>,
     #[serde(default)]

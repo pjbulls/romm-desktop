@@ -40,12 +40,7 @@ enum Lane {
     Direct,
 }
 
-const PROCESS_LOCK_WAIT: Duration = Duration::from_secs(10);
-
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
-const HEADER_WAIT: Duration = Duration::from_secs(60);
-const UPLOAD_TURN: Duration = Duration::from_secs(2);
 const UPLOAD_BASE_LIMIT: Duration = Duration::from_secs(60);
 const UPLOAD_MIN_RATE: u64 = 50_000; // bytes per second
 
@@ -131,20 +126,35 @@ impl UploadAnswer {
     }
 }
 
+/// How long the client waits at each stage of a request. The defaults suit a real server; the
+/// tests pass much shorter ones.
+#[derive(Debug, Clone, Copy)]
+pub struct Timeouts {
+    /// The longest the server may go quiet while it is answering.
+    pub read: Duration,
+    /// How long to wait for the server to start answering.
+    pub header: Duration,
+    /// How long an upload keeps the queue to itself before other calls may go ahead.
+    pub upload_turn: Duration,
+    /// How long to wait for the lock shared with other programs.
+    pub process_lock: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self { read: Duration::from_secs(60), header: Duration::from_secs(60), upload_turn: Duration::from_secs(2), process_lock: Duration::from_secs(10) }
+    }
+}
+
 #[derive(Clone)]
 pub struct RommClient {
     http: reqwest::Client,
     upload_http: reqwest::Client,
-    read_timeout: Duration,
-    #[cfg(any(test, feature = "test-hooks"))]
-    accept_invalid_certs: bool,
+    timeouts: Timeouts,
     base: String,
     token: Option<String>,
     gate: Arc<Mutex<()>>,
     process_lock: Option<Arc<PathBuf>>,
-    lock_wait: Duration,
-    header_wait: Duration,
-    upload_turn: Duration,
     caps: Arc<StdMutex<Option<(Instant, Capabilities)>>>,
     prefetched_files: PrefetchedFiles,
 }
@@ -224,19 +234,18 @@ fn build_http(accept_invalid_certs: bool, read_timeout: Option<Duration>) -> Res
 
 impl RommClient {
     pub fn new(base_url: &str, token: Option<String>, accept_invalid_certs: bool) -> Result<Self> {
+        Self::with_timeouts(base_url, token, accept_invalid_certs, Timeouts::default())
+    }
+
+    pub fn with_timeouts(base_url: &str, token: Option<String>, accept_invalid_certs: bool, timeouts: Timeouts) -> Result<Self> {
         Ok(Self {
-            http: build_http(accept_invalid_certs, Some(READ_TIMEOUT))?,
+            http: build_http(accept_invalid_certs, Some(timeouts.read))?,
             upload_http: build_http(accept_invalid_certs, None)?,
-            read_timeout: READ_TIMEOUT,
-            #[cfg(any(test, feature = "test-hooks"))]
-            accept_invalid_certs,
+            timeouts,
             base: normalize_base_url(base_url)?,
             token,
             gate: Arc::new(Mutex::new(())),
             process_lock: None,
-            lock_wait: PROCESS_LOCK_WAIT,
-            header_wait: HEADER_WAIT,
-            upload_turn: UPLOAD_TURN,
             caps: Arc::new(StdMutex::new(None)),
             prefetched_files: Arc::new(StdMutex::new(std::collections::HashMap::new())),
         })
@@ -287,7 +296,7 @@ impl RommClient {
         let done = tokio::time::timeout(limit, async {
             let early = tokio::select! {
                 r = &mut sending => Some(r),
-                () = tokio::time::sleep(self.upload_turn) => None,
+                () = tokio::time::sleep(self.timeouts.upload_turn) => None,
             };
             drop((turn, other_programs));
             match early {
@@ -306,12 +315,12 @@ impl RommClient {
         let (status, url) = (resp.status().as_u16(), resp.url().to_string());
         let mut body = Vec::new();
         loop {
-            match tokio::time::timeout(self.read_timeout, resp.chunk()).await {
+            match tokio::time::timeout(self.timeouts.read, resp.chunk()).await {
                 Ok(chunk) => match chunk? {
                     Some(chunk) => body.extend_from_slice(&chunk),
                     None => return Ok(UploadAnswer { status, url, body }),
                 },
-                Err(_) => return Err(Error::msg(format!("the server stopped in the middle of its answer to the upload (nothing came for {:?})", self.read_timeout))),
+                Err(_) => return Err(Error::msg(format!("the server stopped in the middle of its answer to the upload (nothing came for {:?})", self.timeouts.read))),
             }
         }
     }
@@ -324,14 +333,14 @@ impl RommClient {
     }
 
     async fn headers(&self, rb: reqwest::RequestBuilder) -> Result<Response> {
-        match tokio::time::timeout(self.header_wait, rb.send()).await {
+        match tokio::time::timeout(self.timeouts.header, rb.send()).await {
             Ok(r) => Ok(r?),
-            Err(_) => Err(Error::msg(format!("the server did not answer within {} seconds", self.header_wait.as_secs()))),
+            Err(_) => Err(Error::msg(format!("the server did not answer within {} seconds", self.timeouts.header.as_secs()))),
         }
     }
 
     async fn process_turn(&self) -> Option<std::fs::File> {
-        crate::shared::lock_file_async(self.process_lock.as_ref()?, self.lock_wait).await
+        crate::shared::lock_file_async(self.process_lock.as_ref()?, self.timeouts.process_lock).await
     }
 
     async fn send_retrying(&self, rb: reqwest::RequestBuilder) -> Result<Response> {
@@ -764,30 +773,6 @@ impl RommClient {
         ];
         let url = self.url(&["saves", &save_id.to_string(), "content"])?;
         Ok(self.get_bytes(self.authed(self.http.get(url).query(&q)), Lane::Queued).await?.0)
-    }
-}
-
-#[cfg(any(test, feature = "test-hooks"))]
-impl RommClient {
-    pub fn with_process_lock_wait(mut self, wait: Duration) -> Self {
-        self.lock_wait = wait;
-        self
-    }
-
-    pub fn with_header_wait(mut self, wait: Duration) -> Self {
-        self.header_wait = wait;
-        self
-    }
-
-    pub fn with_upload_turn(mut self, turn: Duration) -> Self {
-        self.upload_turn = turn;
-        self
-    }
-
-    pub fn with_read_timeout(mut self, timeout: Duration) -> Result<Self> {
-        self.http = build_http(self.accept_invalid_certs, Some(timeout))?;
-        self.read_timeout = timeout;
-        Ok(self)
     }
 }
 

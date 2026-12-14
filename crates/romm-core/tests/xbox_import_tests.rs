@@ -7,7 +7,7 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use common::{qemu, Flaky};
+use common::{qemu, Flaky, MemDisk};
 use romm_core::saves::md5_bytes;
 use romm_core::unit::content_hash;
 use romm_core::xbox::qcow2::{journal_path, recover_journal, Qcow2};
@@ -407,7 +407,7 @@ fn dir_entry(name: &str, first: u32) -> Vec<u8> {
     e
 }
 
-fn titles_of(hdd: &mut XboxHdd<romm_core::xbox::MemDisk>) -> Vec<String> {
+fn titles_of(hdd: &mut XboxHdd<MemDisk>) -> Vec<String> {
     let mut t: Vec<String> = hdd.titles().unwrap().into_iter().map(|t| t.save_id).collect();
     t.sort();
     t
@@ -427,7 +427,7 @@ fn a_new_entry_does_not_bring_a_stale_entry_after_the_end_marker_back_to_life() 
     m.dir(2, &[dir_entry("00000002", 3)]);
     m.slot(2, 2, &dir_entry("deadbeef", 3));
     m.dir(3, &[]);
-    let mut hdd = XboxHdd::with_region(romm_core::xbox::MemDisk(m.0), 0, Mini::SIZE).unwrap();
+    let mut hdd = XboxHdd::with_region(MemDisk(m.0), 0, Mini::SIZE).unwrap();
     assert_eq!(titles_of(&mut hdd), ["00000002"], "the stale entry is hidden to begin with");
 
     hdd.import_zip("00000004", &tiny_zip("00000004")).unwrap();
@@ -448,7 +448,7 @@ fn an_end_marker_in_the_last_slot_hides_the_stale_cluster_that_follows() {
     m.dir(2, &games);
     m.dir(3, &[]);
     m.dir(4, &[dir_entry("deadbeef", 3)]);
-    let mut hdd = XboxHdd::with_region(romm_core::xbox::MemDisk(m.0), 0, Mini::SIZE).unwrap();
+    let mut hdd = XboxHdd::with_region(MemDisk(m.0), 0, Mini::SIZE).unwrap();
     assert_eq!(titles_of(&mut hdd).len(), 255);
 
     hdd.import_zip("00000004", &tiny_zip("00000004")).unwrap();
@@ -468,7 +468,7 @@ fn deleted_slots_are_reused_before_the_directory_grows() {
     gone[0] = 0xE5;
     m.dir(2, &[dir_entry("00000002", 3), gone, dir_entry("00000003", 3)]);
     m.dir(3, &[]);
-    let mut hdd = XboxHdd::with_region(romm_core::xbox::MemDisk(m.0), 0, Mini::SIZE).unwrap();
+    let mut hdd = XboxHdd::with_region(MemDisk(m.0), 0, Mini::SIZE).unwrap();
     hdd.import_zip("00000004", &tiny_zip("00000004")).unwrap();
     assert_eq!(titles_of(&mut hdd), ["00000002", "00000003", "00000004"]);
     let order: Vec<String> = hdd.titles().unwrap().into_iter().map(|t| t.save_id).collect();

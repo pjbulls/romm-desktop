@@ -22,14 +22,6 @@ pub struct Scope {
     pub settings: Vec<Setting>,
 }
 
-impl Scope {
-    pub fn changes_files(&self) -> bool {
-        self.settings.iter().any(|s| {
-            s.apply.iter().chain(s.choices.iter().flat_map(|c| c.apply.iter())).any(|a| !matches!(a, Apply::Args { .. }))
-        })
-    }
-}
-
 pub fn scopes() -> Vec<Scope> {
     let mut out: Vec<Scope> = Vec::new();
     for p in profiles::builtin() {
