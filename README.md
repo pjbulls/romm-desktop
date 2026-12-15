@@ -25,9 +25,17 @@ Known emulators include:
 ### Server
 You'll need a RomM client API token with these scopes:
 
-`me.read platforms.read roms.read firmware.read assets.read assets.write devices.read devices.write roms.user.write`
+| Scope | Used for |
+| --- | --- |
+| `platforms.read`, `roms.read` | Browsing, searching and downloading. |
+| `assets.read`, `assets.write` | Saves and save states. |
+| `devices.write` | Device registration. |
+| `devices.read` | Only for RomM 5.4.x and older. |
+| `roms.user.write` | Recording play time. |
+| `firmware.read` | Copying BIOS files. |
+| `me.read` | Viewing achievements. |
 
-If desired, `me.write` is also needed to request a [RetroAchievements](https://retroachievements.org/) sync after a game is closed (see next).
+`me.write` is optional: it lets the app ask RomM to refresh your [RetroAchievements](https://retroachievements.org/) progress after a game is closed (see next).
 The server connection is managed under **Settings** → **Connection**.
 
 ### Emulators

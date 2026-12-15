@@ -16,7 +16,40 @@ use types::*;
 
 pub const CLIENT_SLUG: &str = "romm-desktop";
 
+/// The scopes a token needs for everything this app does. `scope_purpose` says what each is for;
+/// not every one is needed by every feature or every server (see there).
+///
+/// Which call needs which scope was read from RomM's route guards (`protected_route` on each route,
+/// and the checks some handlers make on `request.auth.scopes` themselves), as of RomM `9c7882b`.
+/// RomM requires *every* scope a route lists, and gives a request only the scopes the token has
+/// **and** its account still holds, so a 403 on a token that lists a scope can mean the account lacks it.
 pub const REQUIRED_SCOPES: &[&str] = &["me.read", "platforms.read", "roms.read", "firmware.read", "assets.read", "assets.write", "devices.read", "devices.write", "roms.user.write"];
+
+/// Scopes that switch on an extra and are left out of what the app asks for. `me.write` lets a token
+/// change the RomM profile and create or revoke API tokens, which is a lot to hand an app for one
+/// refresh button, so a missing one is never warned about; the feature says so when RomM refuses it.
+pub const OPTIONAL_SCOPES: &[&str] = &["me.write"];
+
+/// What `scope` is used for, in a few words that follow "for".
+pub fn scope_purpose(scope: &str) -> Option<&'static str> {
+    Some(match scope {
+        // Listing platforms is also the check that a token works at all when connecting.
+        "platforms.read" => "the library",
+        "roms.read" => "browsing and downloading games",
+        "firmware.read" => "downloading BIOS files",
+        "assets.read" => "downloading saves and save states",
+        "assets.write" => "uploading saves and save states",
+        // Registering this computer, and every save, state or snapshot request that names it.
+        "devices.write" => "registering this device and syncing saves",
+        // Only the older save API (`/sync/negotiate`) asks for it; servers with snapshot sync never do.
+        "devices.read" => "syncing saves with a server that has no snapshot sync",
+        // Without it saves still sync, but play time is not recorded.
+        "roms.user.write" => "recording play time",
+        "me.read" => "the Achievements view",
+        "me.write" => "refreshing RetroAchievements after a game",
+        _ => return None,
+    })
+}
 
 pub fn missing_scopes(granted: &[String]) -> Vec<&'static str> {
     REQUIRED_SCOPES.iter().copied().filter(|needed| !granted.iter().any(|g| g == needed)).collect()
@@ -801,6 +834,15 @@ mod tests {
         let mut have: Vec<&str> = REQUIRED_SCOPES.iter().copied().filter(|s| *s != "assets.write" && *s != "me.read").collect();
         have.push("me.write");
         assert_eq!(missing_scopes(&granted(&have)), ["me.read", "assets.write"]);
+    }
+
+    #[test]
+    fn every_scope_the_app_names_says_what_it_is_for_and_none_is_both_required_and_optional() {
+        for s in REQUIRED_SCOPES.iter().chain(OPTIONAL_SCOPES) {
+            assert!(scope_purpose(s).is_some_and(|p| !p.is_empty()), "{s} has no purpose");
+        }
+        assert!(OPTIONAL_SCOPES.iter().all(|o| !REQUIRED_SCOPES.contains(o)));
+        assert_eq!(scope_purpose("users.write"), None, "a scope the app never uses is not described");
     }
 
     #[test]

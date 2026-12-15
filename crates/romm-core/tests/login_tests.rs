@@ -1,4 +1,4 @@
-use romm_core::api::{RommClient, CLIENT_SLUG, REQUIRED_SCOPES};
+use romm_core::api::{RommClient, CLIENT_SLUG, OPTIONAL_SCOPES, REQUIRED_SCOPES};
 use romm_core::config::{default_device_name, register_device, AppDirs, Config};
 use romm_core::login::{connect, sign_out, Connected, Credentials};
 use romm_core::state::{LocalRom, State};
@@ -63,6 +63,10 @@ fn the_scopes_the_docs_the_login_form_and_the_fake_server_list_are_the_ones_requ
     let fake = std::fs::read_to_string(root.join("tests/fake_romm.py")).expect("tests/fake_romm.py");
     assert!(readme.contains(&format!("`{}`", REQUIRED_SCOPES.join(" "))), "README.md lists different scopes than REQUIRED_SCOPES");
     assert!(login.contains(&format!("{}.", REQUIRED_SCOPES.join(", "))), "Login.tsx lists different scopes than REQUIRED_SCOPES");
+    for o in OPTIONAL_SCOPES {
+        assert!(readme.contains(&format!("`{o}` is optional")), "README.md does not say that {o} is optional");
+        assert!(login.contains(&format!("Optionally {o},")), "Login.tsx does not mention the optional scope {o}");
+    }
     let line = fake.lines().find(|l| l.starts_with("SCOPES = [")).expect("a `SCOPES = [...]` line in tests/fake_romm.py");
     let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
     assert_eq!(listed, REQUIRED_SCOPES, "tests/fake_romm.py lists different scopes than REQUIRED_SCOPES");
@@ -94,6 +98,13 @@ async fn pairing_trades_the_code_proves_the_token_and_says_what_it_lacks() {
     assert!(warning.contains("platforms.read") && warning.contains("Client API Tokens"), "{warning}");
     let sent = server.received_requests().await.unwrap()[0].body_json::<Value>().unwrap();
     assert_eq!(sent, json!({"code": "12345678"}));
+}
+
+#[test]
+fn the_scope_warning_says_what_each_missing_scope_is_for() {
+    let w = connected_to("https://romm.example.com", vec!["firmware.read", "roms.user.write"]).scope_warning().unwrap();
+    assert!(w.contains("firmware.read (for downloading BIOS files)") && w.contains("roms.user.write (for recording play time)"), "{w}");
+    assert!(w.contains("missing scopes") && w.contains("Client API Tokens"), "{w}");
 }
 
 #[tokio::test]

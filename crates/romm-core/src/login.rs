@@ -1,4 +1,4 @@
-use crate::api::{missing_scopes, RommClient};
+use crate::api::{missing_scopes, scope_purpose, RommClient};
 use crate::config::{AppDirs, Config};
 use crate::error::{Error, Result};
 use crate::state::State;
@@ -32,9 +32,10 @@ impl Connected {
         if self.missing_scopes.is_empty() {
             return None;
         }
+        let named: Vec<String> = self.missing_scopes.iter().map(|s| scope_purpose(s).map_or_else(|| s.to_string(), |p| format!("{s} (for {p})"))).collect();
         Some(format!(
-            "This token is missing scopes that are needed ({}). Create a new token with them in RomM → Profile → Client API Tokens.",
-            self.missing_scopes.join(", ")
+            "This token is missing scopes that are needed: {}. Create a new token with them in RomM → Profile → Client API Tokens.",
+            named.join(", ")
         ))
     }
 
