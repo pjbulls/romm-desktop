@@ -63,6 +63,13 @@ fn main() {
     b.include(&aes);
 
     b.define("ZSTD_DISABLE_ASM", "1");
+    // Sigil's CMakeLists.txt gives its bundled zlib `Z_PREFIX` (PUBLIC, so every source that
+    // includes zlib.h sees it) and renames zlib's one unprefixed global, `z_errmsg`. Together
+    // they keep every zlib symbol in this library under a `z_` / `sigil_` name, so it cannot
+    // collide with a system or other-crate zlib linked into the same binary. One compile unit
+    // here, so both apply to all of it; nothing outside zlib's own sources names `z_errmsg`.
+    b.define("Z_PREFIX", None);
+    b.define("z_errmsg", "sigil_z_errmsg");
     b.define("_7ZIP_ST", None);
     b.define("FLAC__NO_DLL", None);
     b.define("FLAC__HAS_OGG", "0");

@@ -48,6 +48,34 @@ only does it with a compatible reader).
   `vendor/argosy-sigil/licenses/cabinetos-MIT.txt`. This app has qcow2/FATX code of its own (`src/xbox/`), so the two
   now overlap.
 
+## Notes from the `8dab141` bump
+
+From `8a2ed92` (26 commits; libchdr and tiny-AES-c did not move).
+
+* **`sigil_save_request` grew in the middle of everything.** `n64_goodname` is appended to it, and it is
+  embedded as `save` in `sigil_sync_request`, so every `sync_request` field after `save` moved up 8 bytes
+  (`game_ids` 120 -> 128, ..., `repair` 224 -> 232). Unlike the `write_at`/`maker_profile` growth above, which
+  sits at the *end* of its struct and is only read for a newer `struct_version`, this one is read whatever the
+  version (the save request is still `SIGIL_SAVE_REQUEST_V1`). A Rust struct without the field would hand Sigil
+  every later field at the wrong offset, so `sigil_save_request` has to match C exactly. Left unset (null) it
+  changes nothing for the cores we route. `sigil_sync_request` also gained `write_from` (V3) and
+  `sigil_sync_result` gained `unit_size` (V3); requests are still sent as V1, which Sigil still accepts.
+  `tests/layout_probe.c` now prints those fields too, so the asserts in `src/lib.rs` come from it in full.
+* **zlib is prefixed.** Sigil's CMake now defines `Z_PREFIX` on its bundled zlib (PUBLIC) and renames
+  `z_errmsg` to `sigil_z_errmsg`, so an application that links another zlib keeps its own. `build.rs` mirrors
+  both. `nm` on the built library should show `z_inflate`, `z_deflate`, `z_crc32`, and no bare `inflate`.
+* **New sources.** `io_gz.c`, `inflate_seek.c`, `sync_cdi.c`, `zip_stream.c`. `build.rs` compiles every `src/*.c`,
+  so nothing to add, but a new file there that CMake lists *conditionally* would need a look.
+* **3DS extdata is uppercase hex.** Sigil now looks for `extdata/00000000/000017C4`, the name Azahar formats
+  (`GetExtSaveDataPath`); before, it looked for lowercase, which a case-sensitive filesystem would never match
+  against a real Azahar install. The `azahar_sdmc` fixture and the restore expectation in `unit_tests.rs` follow.
+  The unit's own entry names still use the lowercase save id (`00040000/0017c400/extdata/user.bin`).
+* **Units are deflated now.** Every zip unit Sigil writes deflates its files. Hashes cover the files' bytes and
+  not the zip's, so no reference hash changed (`PSP_HASH`, `GC_HASH`, the Azahar hash, `identity_tests`).
+* **Not used here yet:** the streaming API (`sigil_collect_to`, `sigil_restore_from`, `sigil_unit_sink`,
+  `write_from`) for saves too big for memory, `sigil_result_from_id`, and the new CD-i, ARMSX1 and mupen64plus
+  goodname handling. None is routed in `route.rs`.
+
 ## What is still mirrored by hand
 
 Sigil decides what a save *is*. Which emulator and core uses which layout, what the server is told, and

@@ -185,7 +185,7 @@ const N3DS_SD: &str = "sdmc/Nintendo 3DS/00000000000000000000000000000000/000000
 pub fn azahar_sdmc(root: &Path) {
     write(root, &format!("{N3DS_SD}title/00040000/0017c400/data/00000001/save.bin"), &[b'3'; 128]);
     write(root, &format!("{N3DS_SD}title/00040000/0017c400/data/00000001.metadata"), &[b'm'; 16]);
-    write(root, &format!("{N3DS_SD}extdata/00000000/000017c4/user.bin"), &[b'e'; 64]);
+    write(root, &format!("{N3DS_SD}extdata/00000000/000017C4/user.bin"), &[b'e'; 64]);
     write(root, &format!("{N3DS_SD}title/00040000/0017c400/content/00000000.app"), &b"installed".repeat(9));
     write(root, &format!("{N3DS_SD}title/00040000/00033500/data/00000001/other.bin"), &[b'o'; 8]);
 }

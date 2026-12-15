@@ -297,7 +297,7 @@ fn on_a_brand_new_machine_restore_creates_the_layout_each_emulator_expects() {
             fixture: azahar_sdmc,
             root: "data",
             expected: vec![
-                format!("data/{n3}/extdata/00000000/000017c4/user.bin"),
+                format!("data/{n3}/extdata/00000000/000017C4/user.bin"),
                 format!("data/{n3}/title/00040000/0017c400/data/00000001.metadata"),
                 format!("data/{n3}/title/00040000/0017c400/data/00000001/save.bin"),
             ],

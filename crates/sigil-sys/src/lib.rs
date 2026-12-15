@@ -25,6 +25,8 @@ pub const SIGIL_RESULT_V4: u32 = 4;
 pub const SIGIL_SAVE_REQUEST_V1: u32 = 1;
 pub const SIGIL_SYNC_REQUEST_V1: u32 = 1;
 pub const SIGIL_SYNC_REQUEST_V2: u32 = 2;
+pub const SIGIL_SYNC_REQUEST_V3: u32 = 3;
+pub const SIGIL_SYNC_RESULT_V3: u32 = 3;
 
 pub const SIGIL_SAVE_PATH_MAX: usize = 512;
 pub const SIGIL_SAVE_ENTRY_MAX: usize = 256;
@@ -140,6 +142,10 @@ pub struct sigil_save_request {
     pub open_ctx: *mut c_void,
     pub root_path: *const c_char,
     pub profile: *const c_char,
+    /// mupen64plus standalone: the ROM's goodname. Read by Sigil whatever the request's
+    /// `struct_version`, because it lives in the save request, so it has to be here for the
+    /// fields of `sigil_sync_request` after `save` to sit where C expects them. Null = unset.
+    pub n64_goodname: *const c_char,
 }
 
 #[repr(C)]
@@ -200,6 +206,8 @@ pub struct sigil_sync_request {
     pub companion_count: usize,
     pub repair: c_int,
     pub write_at: Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, offset: u64, data: *const u8, len: usize) -> c_int>,
+    /// Read when `struct_version` is `SIGIL_SYNC_REQUEST_V3` or later; left null here.
+    pub write_from: Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, src: *const sigil_io) -> c_int>,
 }
 
 #[repr(C)]
@@ -232,6 +240,8 @@ pub struct sigil_sync_result {
     pub hardcore_marker: c_int,
     pub unowned_changed: usize,
     pub maker_profile: [c_char; SIGIL_PROFILE_ID_MAX],
+    /// `struct_version >= SIGIL_SYNC_RESULT_V3`, collect: the unit's length in bytes.
+    pub unit_size: u64,
 }
 
 extern "C" {
@@ -290,13 +300,14 @@ mod layout_tests {
 
     #[test]
     fn save_request_layout() {
-        assert_eq!(size_of::<sigil_save_request>(), 112);
+        assert_eq!(size_of::<sigil_save_request>(), 120);
         assert_eq!(offset_of!(sigil_save_request, result), 32);
         assert_eq!(offset_of!(sigil_save_request, options), 48);
         assert_eq!(offset_of!(sigil_save_request, listing), 64);
         assert_eq!(offset_of!(sigil_save_request, open), 80);
         assert_eq!(offset_of!(sigil_save_request, root_path), 96);
         assert_eq!(offset_of!(sigil_save_request, profile), 104);
+        assert_eq!(offset_of!(sigil_save_request, n64_goodname), 112);
     }
 
     #[test]
@@ -313,23 +324,24 @@ mod layout_tests {
 
     #[test]
     fn sync_request_layout() {
-        assert_eq!(size_of::<sigil_sync_request>(), 240);
-        assert_eq!(offset_of!(sigil_sync_request, write_at), 232);
+        assert_eq!(size_of::<sigil_sync_request>(), 256);
+        assert_eq!(offset_of!(sigil_sync_request, write_at), 240);
         assert_eq!(offset_of!(sigil_sync_request, save), 8);
-        assert_eq!(offset_of!(sigil_sync_request, game_ids), 120);
-        assert_eq!(offset_of!(sigil_sync_request, mode), 136);
-        assert_eq!(offset_of!(sigil_sync_request, state), 144);
-        assert_eq!(offset_of!(sigil_sync_request, overwrite_local), 160);
-        assert_eq!(offset_of!(sigil_sync_request, write), 168);
-        assert_eq!(offset_of!(sigil_sync_request, claimed), 184);
-        assert_eq!(offset_of!(sigil_sync_request, remove), 200);
-        assert_eq!(offset_of!(sigil_sync_request, companions), 208);
-        assert_eq!(offset_of!(sigil_sync_request, repair), 224);
+        assert_eq!(offset_of!(sigil_sync_request, game_ids), 128);
+        assert_eq!(offset_of!(sigil_sync_request, mode), 144);
+        assert_eq!(offset_of!(sigil_sync_request, state), 152);
+        assert_eq!(offset_of!(sigil_sync_request, overwrite_local), 168);
+        assert_eq!(offset_of!(sigil_sync_request, write), 176);
+        assert_eq!(offset_of!(sigil_sync_request, claimed), 192);
+        assert_eq!(offset_of!(sigil_sync_request, remove), 208);
+        assert_eq!(offset_of!(sigil_sync_request, companions), 216);
+        assert_eq!(offset_of!(sigil_sync_request, repair), 232);
+        assert_eq!(offset_of!(sigil_sync_request, write_from), 248);
     }
 
     #[test]
     fn sync_result_layout() {
-        assert_eq!(size_of::<sigil_sync_result>(), 1128);
+        assert_eq!(size_of::<sigil_sync_result>(), 1136);
         assert_eq!(offset_of!(sigil_sync_result, maker_profile), 1064);
         assert_eq!(offset_of!(sigil_sync_result, artifact), 4);
         assert_eq!(offset_of!(sigil_sync_result, shape), 260);
@@ -348,6 +360,7 @@ mod layout_tests {
         assert_eq!(offset_of!(sigil_sync_result, alternates), 1032);
         assert_eq!(offset_of!(sigil_sync_result, hardcore_marker), 1048);
         assert_eq!(offset_of!(sigil_sync_result, unowned_changed), 1056);
+        assert_eq!(offset_of!(sigil_sync_result, unit_size), 1128);
     }
 
     #[test]
