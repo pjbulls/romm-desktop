@@ -149,6 +149,21 @@ mod tests {
         assert_eq!(args_of(&c), ["--fullscreen", "--", "/g/-odd.iso"]);
     }
 
+    #[test]
+    fn rpcs3_boots_the_eboot_without_its_window_and_fullscreen_is_an_extra_flag() {
+        let p = profiles::get("rpcs3").unwrap();
+        let native = Installed { profile_id: "rpcs3".into(), kind: InstallKind::Native("/opt/rpcs3/rpcs3".into()) };
+        let eboot = Path::new("/g/Demon's Souls/PS3_GAME/USRDIR/EBOOT.BIN");
+        let c = build_command(&p, &native, eboot, None, &[]).unwrap();
+        assert_eq!(args_of(&c), ["--no-gui", "/g/Demon's Souls/PS3_GAME/USRDIR/EBOOT.BIN"]);
+        let c = build_command(&p, &native, eboot, None, &["--fullscreen".into()]).unwrap();
+        assert_eq!(args_of(&c), ["--fullscreen", "--no-gui", "/g/Demon's Souls/PS3_GAME/USRDIR/EBOOT.BIN"]);
+
+        let fp = Installed { profile_id: "rpcs3".into(), kind: InstallKind::Flatpak("net.rpcs3.RPCS3".into()) };
+        let c = build_command(&p, &fp, Path::new("/g/Game.iso"), None, &[]).unwrap();
+        assert_eq!(args_of(&c), ["run", "net.rpcs3.RPCS3", "--no-gui", "/g/Game.iso"]);
+    }
+
     fn game(files: &[(&str, &str)]) -> tempfile::TempDir {
         let t = tempfile::tempdir().unwrap();
         for (f, body) in files {

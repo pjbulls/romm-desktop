@@ -222,6 +222,7 @@ const BUILTIN: &[&str] = &[
     include_str!("azahar.toml"),
     include_str!("xemu.toml"),
     include_str!("xenia.toml"),
+    include_str!("rpcs3.toml"),
 ];
 
 pub const RETROARCH: &str = "retroarch";
@@ -243,7 +244,7 @@ mod tests {
 
     const LAUNCH_ONLY: &[&str] = &[];
 
-    const SAVES_ONLY: &[&str] = &["xemu", "xenia"];
+    const SAVES_ONLY: &[&str] = &["xemu", "xenia", "rpcs3"];
 
     #[test]
     fn the_emulators_marked_as_unable_to_open_playlists() {
@@ -261,7 +262,7 @@ mod tests {
     fn all_builtin_profiles_parse_and_are_complete() {
         let ps = builtin();
         let ids: Vec<_> = ps.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["retroarch", "dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "xemu", "xenia"]);
+        assert_eq!(ids, ["retroarch", "dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "xemu", "xenia", "rpcs3"]);
         for p in &ps {
             assert!(p.launch.args.iter().any(|a| a == "{rom}"), "{} launch has no {{rom}}", p.id);
             if LAUNCH_ONLY.contains(&p.id.as_str()) {
@@ -284,7 +285,7 @@ mod tests {
 
     #[test]
     fn standalone_emulators_use_their_own_layout_and_retroarch_uses_stems() {
-        for id in ["dolphin", "ppsspp", "duckstation", "pcsx2", "azahar"] {
+        for id in ["dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "rpcs3"] {
             assert_eq!(get(id).unwrap().saves.unwrap().mode, SaveMode::Diff, "{id}");
         }
         let ra = get("retroarch").unwrap().saves.unwrap();

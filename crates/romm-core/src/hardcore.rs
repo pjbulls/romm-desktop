@@ -167,7 +167,7 @@ mod tests {
         for id in ["ppsspp", "duckstation", "pcsx2", "dolphin", "retroarch"] {
             assert!(profiles::get(id).unwrap().hardcore.is_some(), "{id}");
         }
-        for id in ["azahar", "xemu", "xenia"] {
+        for id in ["azahar", "xemu", "xenia", "rpcs3"] {
             assert!(profiles::get(id).unwrap().hardcore.is_none(), "{id}");
         }
     }
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn an_emulator_without_a_rule_is_never_hardcore() {
         let t = tempfile::tempdir().unwrap();
-        for id in ["azahar", "xemu", "xenia"] {
+        for id in ["azahar", "xemu", "xenia", "rpcs3"] {
             assert!(!session_is_hardcore(&env(id, t.path())), "{id}");
         }
     }

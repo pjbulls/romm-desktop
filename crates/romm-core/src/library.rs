@@ -19,12 +19,19 @@ const LAUNCH_PRIORITY: &[&str] = &[
 
 const BOOT_FILE: &str = "default.xex";
 
+/// A PS3 game folder is booted through its `EBOOT.BIN`, which lives in a `USRDIR` (`PS3_GAME/USRDIR` on a disc
+/// dump, `<title id>/USRDIR` on an installed package). Other `.bin` files in the folder are game data.
+fn is_ps3_boot(path: &Path) -> bool {
+    let name_is = |p: Option<&std::ffi::OsStr>, want: &str| p.and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(want));
+    name_is(path.file_name(), "EBOOT.BIN") && name_is(path.parent().and_then(Path::file_name), "USRDIR")
+}
+
 pub fn find_launch_file(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<((u8, usize, usize), PathBuf)> = None;
     for e in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
         let ext = e.path().extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
         let rank = LAUNCH_PRIORITY.iter().position(|x| *x == ext).unwrap_or(LAUNCH_PRIORITY.len());
-        let is_boot = e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(BOOT_FILE));
+        let is_boot = e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(BOOT_FILE)) || is_ps3_boot(e.path());
         let key = if is_boot { (0, rank, e.depth()) } else { (1, rank, 0) };
         let better = match &best {
             None => true,
@@ -291,6 +298,30 @@ mod tests {
     fn an_emulator_with_no_bios_rule_has_no_folder_to_name() {
         let err = env("dolphin", "/data/dolphin").bios_dir().unwrap_err().to_string();
         assert_eq!(err, "Dolphin has no known BIOS folder");
+    }
+
+    #[test]
+    fn a_ps3_folder_launches_on_its_eboot_not_some_other_bin_file() {
+        let t = tempfile::tempdir().unwrap();
+        touch_all(
+            t.path(),
+            &[
+                "Game/PS3_GAME/PARAM.SFO",
+                "Game/PS3_GAME/USRDIR/data/ARCHIVE.BIN",
+                "Game/PS3_GAME/USRDIR/EBOOT.BIN",
+                "Game/PS3_GAME/USRDIR/AAA.BIN",
+                "Game/dev_hdd0/game/BLUS00000/USRDIR/EBOOT.BIN", // an installed update shipped beside the disc
+            ],
+        );
+        assert_eq!(find_launch_file(&t.path().join("Game")).unwrap(), t.path().join("Game/PS3_GAME/USRDIR/EBOOT.BIN"));
+        // an installed package has no PS3_GAME folder
+        let u = tempfile::tempdir().unwrap();
+        touch_all(u.path(), &["NPUB30024/PARAM.SFO", "NPUB30024/USRDIR/eboot.bin", "NPUB30024/USRDIR/a.bin"]);
+        assert_eq!(find_launch_file(&u.path().join("NPUB30024")).unwrap(), u.path().join("NPUB30024/USRDIR/eboot.bin"));
+        // an EBOOT.BIN that is not in a USRDIR is just a .bin
+        let v = tempfile::tempdir().unwrap();
+        touch_all(v.path(), &["G/EBOOT.BIN", "G/Game.iso"]);
+        assert_eq!(find_launch_file(&v.path().join("G")).unwrap(), v.path().join("G/Game.iso"));
     }
 
     #[test]

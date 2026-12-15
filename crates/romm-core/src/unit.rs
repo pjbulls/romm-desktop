@@ -104,10 +104,31 @@ fn platform_enum(slug: &str) -> ffi::sigil_platform {
     }
 }
 
+/// Sigil reads a PS3 game's title id from its `PARAM.SFO`, and the file a folder dump is launched on is
+/// `EBOOT.BIN`, an encrypted executable that holds no id. So for that launch file Sigil is handed the
+/// `PARAM.SFO` beside it (`PS3_GAME/PARAM.SFO` on a disc dump, next to `USRDIR` on an installed package).
+fn identity_source(launch: PathBuf, platform: &str) -> PathBuf {
+    let is_eboot = launch.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("EBOOT.BIN"));
+    if platform != "ps3" || !is_eboot {
+        return launch;
+    }
+    for dir in launch.ancestors().skip(1).take(3) {
+        let sfo = std::fs::read_dir(dir).ok().and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .find(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case("PARAM.SFO")) && e.path().is_file())
+                .map(|e| e.path())
+        });
+        if let Some(sfo) = sfo {
+            return sfo;
+        }
+    }
+    launch
+}
+
 pub fn identify(rom: &Path, romm_platform: &str) -> Identity {
     let platform = platform_slug(romm_platform);
     let mut id = Identity { source: rom.to_string_lossy().into_owned(), platform: platform.clone(), ..Default::default() };
-    let Some(path) = path_cstring(&resolve_playlist(rom)) else { return id };
+    let Some(path) = path_cstring(&identity_source(resolve_playlist(rom), &platform)) else { return id };
 
     let mut opts: ffi::sigil_options = unsafe { std::mem::zeroed() };
     opts.struct_version = 1; // SIGIL_OPTIONS_V1
@@ -919,5 +940,62 @@ mod tests {
         let _ = resolve_cue_sheet(&sheet);
         std::fs::write(&sheet, "REM x\n".repeat(200_000)).unwrap();
         assert_eq!(resolve_cue_sheet(&sheet), sheet);
+    }
+
+    /// A PARAM.SFO with the given TITLE_ID, in Sony's format (header, one index entry, key table, data table).
+    fn sfo(title_id: &str) -> Vec<u8> {
+        let key = b"TITLE_ID\0";
+        let mut data = title_id.as_bytes().to_vec();
+        data.push(0);
+        while data.len() % 4 != 0 {
+            data.push(0);
+        }
+        let (key_off, data_off) = (20u32 + 16, 20u32 + 16 + key.len() as u32);
+        let mut v = vec![0, b'P', b'S', b'F'];
+        v.extend_from_slice(&0x101u32.to_le_bytes());
+        v.extend_from_slice(&key_off.to_le_bytes());
+        v.extend_from_slice(&data_off.to_le_bytes());
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes()); // key offset
+        v.extend_from_slice(&0x0204u16.to_le_bytes()); // a UTF-8 string
+        v.extend_from_slice(&(title_id.len() as u32 + 1).to_le_bytes());
+        v.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes()); // data offset
+        v.extend_from_slice(key);
+        v.extend_from_slice(&data);
+        v
+    }
+
+    #[test]
+    fn a_ps3_folder_game_is_identified_from_the_param_sfo_beside_its_eboot() {
+        let t = tempfile::tempdir().unwrap();
+        let usrdir = t.path().join("Game/PS3_GAME/USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        std::fs::write(usrdir.join("EBOOT.BIN"), b"SCE\0not an id").unwrap();
+        std::fs::write(t.path().join("Game/PS3_GAME/PARAM.SFO"), sfo("BLUS30443")).unwrap();
+        let id = identify(&usrdir.join("EBOOT.BIN"), "ps3");
+        assert_eq!((id.title_id.as_str(), id.platform.as_str()), ("BLUS30443", "ps3"), "{id:?}");
+        assert_eq!(id.source, usrdir.join("EBOOT.BIN").to_string_lossy());
+        // an installed package keeps the SFO next to USRDIR, and the name may be in any case
+        let p = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(p.path().join("NPUB30024/USRDIR")).unwrap();
+        std::fs::write(p.path().join("NPUB30024/USRDIR/eboot.bin"), b"SCE\0").unwrap();
+        std::fs::write(p.path().join("NPUB30024/param.sfo"), sfo("NPUB30024")).unwrap();
+        assert_eq!(identify(&p.path().join("NPUB30024/USRDIR/eboot.bin"), "ps3").title_id, "NPUB30024");
+    }
+
+    #[test]
+    fn an_eboot_with_no_param_sfo_near_it_is_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let eboot = t.path().join("G/PS3_GAME/USRDIR/EBOOT.BIN");
+        std::fs::create_dir_all(eboot.parent().unwrap()).unwrap();
+        std::fs::write(&eboot, b"SCE\0").unwrap();
+        assert_eq!(identity_source(eboot.clone(), "ps3"), eboot);
+        assert!(!identify(&eboot, "ps3").has_id());
+        // other platforms, and other files, are never redirected
+        std::fs::write(t.path().join("G/PS3_GAME/PARAM.SFO"), sfo("BLUS30443")).unwrap();
+        assert_eq!(identity_source(eboot.clone(), "psp"), eboot);
+        let iso = t.path().join("G/Game.iso");
+        assert_eq!(identity_source(iso.clone(), "ps3"), iso);
     }
 }

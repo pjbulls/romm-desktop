@@ -87,6 +87,7 @@ fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
         ("duckstation", "psx") => ("duckstation", duckstation_options(&root)),
         ("pcsx2", "ps2") => ("pcsx2_standalone", pcsx2_options(&root)),
         ("azahar", "3ds") => ("azahar", vec![]),
+        ("rpcs3", "ps3") => ("rpcs3", vec![]),
         _ => return None,
     };
     Some(Route { layout: layout.into(), platform, root, options })
@@ -235,6 +236,7 @@ mod tests {
             ("pcsx2", "ps2", "pcsx2_standalone", "ps2"),
             ("azahar", "3ds", "azahar", "3ds"),
             ("azahar", "new-nintendo-3ds", "azahar", "3ds"),
+            ("rpcs3", "ps3", "rpcs3", "ps3"),
         ] {
             let p = plan(&env(emu, t.path()), &rom("g", platform), &Identity::default()).unwrap_or_else(|| panic!("{emu}/{platform}"));
             let r = unit_route(&p);
