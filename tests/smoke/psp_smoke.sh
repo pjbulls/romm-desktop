@@ -21,6 +21,24 @@ dev() { export HOME=/tmp/smoke/$1 ROMM_DESKTOP_HOME=/tmp/smoke/$1/rommhome FAKE_
         export XDG_DATA_HOME=$HOME/.local/share XDG_CONFIG_HOME=$HOME/.config PATH=$FAKES:/usr/bin:/bin; }
 dat() { cat "/tmp/smoke/$1/.config/ppsspp/PSP/SAVEDATA/ULUS10064DATA00/DATA.BIN" 2>/dev/null || echo '<none>'; }
 hr()  { echo; echo "━━ $*"; }
+# `in_backups TEXT DIR`: succeeds if TEXT is in a file under DIR, or in an entry of a zip under DIR. A plain grep
+# can't see into a zip whose entries are deflated, and a PSP backup is a zip built by sigil, which compresses.
+in_backups() {
+  python3 - "$1" "$2" <<'PY'
+import pathlib, sys, zipfile
+needle, root = sys.argv[1].encode(), pathlib.Path(sys.argv[2])
+for p in root.rglob("*"):
+    if not p.is_file():
+        continue
+    if needle in p.read_bytes():
+        sys.exit(0)
+    if zipfile.is_zipfile(p):
+        with zipfile.ZipFile(p) as z:
+            if any(needle in z.read(n) for n in z.namelist()):
+                sys.exit(0)
+sys.exit(1)
+PY
+}
 rm -rf /tmp/smoke/A /tmp/smoke/B; mkdir -p /tmp/smoke/A /tmp/smoke/B
 
 dev A; hr "A: login, install, play (the fake emulator writes a PSP save)"
@@ -59,7 +77,7 @@ dev B; FAKE_DEVICE=B2 $ROMM play 7 >/dev/null
 dev A; printf "offline-A-progress" > "/tmp/smoke/A/.config/ppsspp/PSP/SAVEDATA/ULUS10064DATA00/DATA.BIN"
 $ROMM sync 7
 [ "$(dat A)" = "progress-from-B2" ] && ok "A holds the server's save after the conflict" || bad "A's save after the conflict: $(dat A)"
-grep -rlq "offline-A-progress" /tmp/smoke/A/rommhome/data/backups 2>/dev/null && ok "A's offline edit is kept in a backup" || bad "A's offline edit was lost"
+in_backups offline-A-progress /tmp/smoke/A/rommhome/data/backups 2>/dev/null && ok "A's offline edit is kept in a backup" || bad "A's offline edit was lost"
 
 hr "which protocol the client spoke, as the server saw it"
 [ "$(head -1 /tmp/smoke/server.log)" = "PROTOCOL $PROTO" ] && ok "the server was serving $PROTO" || bad "the server was not serving $PROTO"
