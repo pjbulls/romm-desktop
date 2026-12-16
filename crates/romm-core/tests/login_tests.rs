@@ -61,7 +61,15 @@ fn the_scopes_the_docs_the_login_form_and_the_fake_server_list_are_the_ones_requ
     let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
     let login = std::fs::read_to_string(root.join("app/src/components/Login.tsx")).expect("Login.tsx");
     let fake = std::fs::read_to_string(root.join("tests/fake_romm.py")).expect("tests/fake_romm.py");
-    assert!(readme.contains(&format!("`{}`", REQUIRED_SCOPES.join(" "))), "README.md lists different scopes than REQUIRED_SCOPES");
+    // However the README lays its Server section out (a table, a list), the scopes it names in code
+    // spans must be exactly the ones the app asks for plus the optional ones: none missing, none stale.
+    let server = readme.split("### Server").nth(1).and_then(|s| s.split("\n### ").next()).expect("a `### Server` section in README.md");
+    let mut documented: Vec<&str> = server.split('`').skip(1).step_by(2).flat_map(str::split_whitespace).filter(|t| t.contains('.') && t.chars().all(|c| c.is_ascii_lowercase() || c == '.')).collect();
+    documented.sort_unstable();
+    documented.dedup();
+    let mut expected: Vec<&str> = REQUIRED_SCOPES.iter().chain(OPTIONAL_SCOPES).copied().collect();
+    expected.sort_unstable();
+    assert_eq!(documented, expected, "README.md's Server section names different scopes than REQUIRED_SCOPES and OPTIONAL_SCOPES");
     assert!(login.contains(&format!("{}.", REQUIRED_SCOPES.join(", "))), "Login.tsx lists different scopes than REQUIRED_SCOPES");
     for o in OPTIONAL_SCOPES {
         assert!(readme.contains(&format!("`{o}` is optional")), "README.md does not say that {o} is optional");
