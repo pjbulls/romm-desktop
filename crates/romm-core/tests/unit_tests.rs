@@ -70,7 +70,7 @@ fn restoring_a_unit_recreates_the_save_folders_and_leaves_everything_else_alone(
     write(dst.path(), "PSP/SAVEDATA/ULUS10064DATA00/STALE.BIN", b"stale");
 
     let route = psp_route(&dst.path().join("PSP"));
-    unit::restore(&route, &psp_identity(), "x.iso", &u.data, None).unwrap();
+    unit::restore(&route, &psp_identity(), "x.iso", &u.data, None, None).unwrap();
 
     let sd = dst.path().join("PSP/SAVEDATA");
     assert_eq!(std::fs::read(sd.join("ULUS10064DATA00/DATA.BIN")).unwrap(), vec![b'A'; 300]);
@@ -221,7 +221,7 @@ fn restoring_each_emulators_unit_on_another_machine_gives_back_the_same_unit() {
         let dst = tempfile::tempdir().unwrap();
         (c.seed)(dst.path());
         let r = route(c.layout, c.platform, dst.path());
-        let restored = unit::restore(&r, &c.id, c.content, &from.data, None).unwrap_or_else(|e| panic!("{}/{}: {e}", c.layout, c.platform));
+        let restored = unit::restore(&r, &c.id, c.content, &from.data, None, None).unwrap_or_else(|e| panic!("{}/{}: {e}", c.layout, c.platform));
 
         let back = unit::collect(&r, &c.id, c.content, Some(&restored.state)).unwrap().unwrap_or_else(|| panic!("{}/{}: nothing after restore", c.layout, c.platform));
         assert_eq!(back.identity_hash, from.identity_hash, "{}/{}: same save after the round trip", c.layout, c.platform);
@@ -309,7 +309,7 @@ fn on_a_brand_new_machine_restore_creates_the_layout_each_emulator_expects() {
         let from = unit::collect(&route(layout, platform, src.path()), &id, content, None).unwrap().unwrap();
 
         let base = tempfile::tempdir().unwrap();
-        unit::restore(&route(layout, platform, &base.path().join(root)), &id, content, &from.data, None)
+        unit::restore(&route(layout, platform, &base.path().join(root)), &id, content, &from.data, None, None)
             .unwrap_or_else(|e| panic!("{layout}/{platform}: {e}"));
 
         let mut landed: Vec<String> = Vec::new();
@@ -535,7 +535,7 @@ fn a_gba_save_restores_in_the_form_of_the_core_that_reads_it() {
     for (layout, len) in [("gpsp", GBA_PADDED_LEN), ("vba_next", VBA_NEXT_LEN), ("mgba", GBA_SRAM_LEN), ("vbam", GBA_SRAM_LEN)] {
         let dst = tempfile::tempdir().unwrap();
         let r = route(layout, "gba", dst.path());
-        unit::restore(&r, &id, "Game.gba", &from.data, None).unwrap_or_else(|e| panic!("{layout}: {e}"));
+        unit::restore(&r, &id, "Game.gba", &from.data, None, None).unwrap_or_else(|e| panic!("{layout}: {e}"));
 
         let written = std::fs::read(dst.path().join("Game.srm")).unwrap();
         assert_eq!(written.len(), len, "{layout}: the length this core's file has");
@@ -554,7 +554,7 @@ fn a_gba_save_pushed_as_a_plain_file_before_sigil_still_restores() {
     for (made_by, plain) in [("gpsp", padded(&chip, GBA_PADDED_LEN, 0xFF)), ("vba_next", padded(&chip, VBA_NEXT_LEN, 0xFF)), ("mgba", chip.clone())] {
         let dst = tempfile::tempdir().unwrap();
         let r = route("vba_next", "gba", dst.path());
-        unit::restore(&r, &id, "Game.gba", &plain, None).unwrap_or_else(|e| panic!("from {made_by}: {e}"));
+        unit::restore(&r, &id, "Game.gba", &plain, None, None).unwrap_or_else(|e| panic!("from {made_by}: {e}"));
 
         let written = std::fs::read(dst.path().join("Game.srm")).unwrap();
         assert_eq!(written.len(), VBA_NEXT_LEN, "from {made_by}");

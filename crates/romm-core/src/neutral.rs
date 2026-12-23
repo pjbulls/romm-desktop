@@ -109,6 +109,14 @@ pub fn check(platform_slug: &str, shape: Shape, members: &[&str]) -> Result<(), 
     Ok(())
 }
 
+/// Whether a one-file save would be restored somewhere else without this name. Sigil puts an unnamed one in pak 1,
+/// port A1 or the main volume, so only the other N64 paks, VMUs and the backup cartridge depend on it.
+pub fn names_a_place(name: &str) -> bool {
+    let off_default = !matches!(name, "pak1" | "vmu_A1.bin" | "backup.ram");
+    let placed = matches!(name, "pak2" | "pak3" | "pak4" | "cart.ram") || Form::Dreamcast.allows(name);
+    off_default && placed
+}
+
 pub fn upload_name(platform_slug: &str, shape: Shape, artifact: &str, game_named: &str) -> String {
     if shape != Shape::Single {
         return game_named.to_string();

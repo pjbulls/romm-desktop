@@ -76,6 +76,22 @@ From `8a2ed92` (26 commits; libchdr and tiny-AES-c did not move).
   `write_from`) for saves too big for memory, `sigil_result_from_id`, and the new CD-i, ARMSX1 and mupen64plus
   goodname handling. None is routed in `route.rs`.
 
+## Notes from the `7d2e26b` bump
+
+From `8dab141` (77 commits, sigil 2.0; libchdr and tiny-AES-c did not move). Sigil's `docs/migrating-to-v2.md`
+has the whole list. What reached this repo:
+
+* **One request and result layout.** Sync calls take only `SIGIL_SYNC_REQUEST_V5`. `mode` is gone and restore
+  always behaves as the old unmanaged one, which is what this app asked for. `holding` and companion units are
+  gone (neither was used). `build.rs` now says version 2.0.0.
+* **One-file saves travel raw.** A lone N64 save type is named `eeprom`, `pakN`, `sram` or `flash`, and no longer
+  zipped. Sigil reads a pak's slot, a VMU's port and a cartridge volume from the stored name, so restore is passed
+  the server's `file_name` as `unit_name`, and a slot upload keeps a name for a non-default place instead of the game's
+  (`neutral::names_a_place`). A state from the old pin still reads as unchanged.
+* **Not taken up yet:** `rename` (all-or-nothing restore), `make_dir` with empty folders in the listing (profile
+  layouts; Mario Kart 7 on 3DS wants its two), `sigil_extract_discs` for `game_ids`, `other_ids` and companions.
+  Saturn and Sega CD discs are now identified by product number.
+
 ## What is still mirrored by hand
 
 Sigil decides what a save *is*. Which emulator and core uses which layout, what the server is told, and

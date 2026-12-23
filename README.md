@@ -5,13 +5,14 @@ A Windows + Linux desktop client for [RomM](https://github.com/rommapp/romm), mo
 ## Features
 
 - **Library**: sync your RomM platforms, cover art, save games, and save states.
-- **Play**: download and install ROMs locally, pull saves, launch emulators, and push changes back to the server.
+- **Play**: download and install ROMs, pull saves, launch emulators, and push changes back to the server.
 - **Emulators**: auto-detect or manually locate installed executables (n.b. this app does *not* manage installs directly), move BIOS files into known folders.   
 Known emulators include:
   + [RetroArch](https://www.retroarch.com/) (200+ cores)
   + [DuckStation](https://duckstation.org/) (Sony PS1)
   + [PPSSPP](https://www.ppsspp.org/) (Sony PSP)
   + [PCSX2](https://pcsx2.net/) (Sony PS2)
+  + [RPCS3](https://rpcs3.net/) (Sony PS3)
   + [Dolphin](https://dolphin-emu.org/) (Nintendo GameCube & Wii)
   + [Azahar](https://azahar-emu.org/) (Nintendo 3DS)
   + [xemu](https://xemu.app/) (Microsoft Xbox)
@@ -35,7 +36,7 @@ You'll need a RomM client API token with these scopes:
 | `firmware.read` | Copying BIOS files. |
 | `me.read` | Viewing achievements. |
 
-`me.write` is optional: it lets the app ask RomM to refresh your [RetroAchievements](https://retroachievements.org/) progress after a game is closed (see next).
+`me.write` is optional and lets the app ask RomM to refresh your [RetroAchievements](https://retroachievements.org/) progress after a game is closed (see next).
 The server connection is managed under **Settings** → **Connection**.
 
 ### Emulators

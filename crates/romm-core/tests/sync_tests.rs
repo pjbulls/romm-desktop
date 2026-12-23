@@ -435,6 +435,49 @@ async fn upload_409_is_reported_as_conflict_not_failure() {
     assert!(rep.uploaded.is_empty());
 }
 
+/// A mupen64plus_next save file holding only a controller pak 2: a valid id block and some bytes of save.
+fn n64_srm_with_pak_2() -> Vec<u8> {
+    let mut srm = vec![0u8; 0x48800];
+    let pak = 0x800 + 0x8000;
+    srm[pak + 0x3E..pak + 0x40].copy_from_slice(&[0xFF, 0xF2]);
+    srm[pak + 0x500..pak + 0x540].fill(0x5A);
+    srm
+}
+
+/// A lone pak's bytes don't say which slot it was in, so the name it is stored under has to.
+#[tokio::test]
+async fn a_lone_controller_pak_keeps_its_slot_through_the_server() {
+    let server = MockServer::start().await;
+    mock_negotiate(&server, vec![op("upload", None, "pak2")]).await;
+    Mock::given(method("POST")).and(path("/api/saves")).respond_with(ResponseTemplate::new(201).set_body_json(save_json(11, "pak2"))).mount(&server).await;
+    mock_complete(&server).await;
+
+    let srm = n64_srm_with_pak_2();
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("a"), "mupen64plus_next");
+    write(&t.path().join("a"), "saves/Game.srm", &srm);
+    let r = rom("Game", "n64");
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+    assert_eq!(rep.uploaded, ["pak2"], "{rep:?}");
+
+    // another device is sent the same bytes under that name
+    let server = MockServer::start().await;
+    mock_negotiate(&server, vec![op("download", Some(11), "pak2")]).await;
+    let pak = srm[0x8800..0x10800].to_vec();
+    Mock::given(method("GET")).and(path("/api/saves/11/content")).respond_with(ResponseTemplate::new(200).set_body_bytes(pak)).mount(&server).await;
+    mock_complete(&server).await;
+
+    let env = retroarch_env(&t.path().join("b"), "mupen64plus_next");
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    let got = std::fs::read(t.path().join("b/saves/Game.srm")).unwrap();
+    assert_eq!(got[0x8800..0x10800], srm[0x8800..0x10800], "pak 2, not pak 1");
+}
+
 #[tokio::test]
 async fn a_game_boy_cart_with_a_clock_travels_as_a_zip_and_without_one_as_the_plain_srm() {
     for (features, expect_name, expect_zip) in [(1u32, "Pokemon Crystal.zip", true), (0, "Pokemon Crystal.srm", false)] {
@@ -446,7 +489,7 @@ async fn a_game_boy_cart_with_a_clock_travels_as_a_zip_and_without_one_as_the_pl
         let t = tempfile::tempdir().unwrap();
         let env = retroarch_env(&t.path().join("ra"), "gambatte");
         write(&t.path().join("ra"), "saves/Pokemon Crystal.srm", &[b'S'; 64]);
-        write(&t.path().join("ra"), "saves/Pokemon Crystal.rtc", &[b'R'; 16]);
+        write(&t.path().join("ra"), "saves/Pokemon Crystal.rtc", &1_700_000_000u64.to_be_bytes()); // gambatte's clock file is 8 bytes
         let r = rom("Pokemon Crystal", "gbc");
         let mut st = State::default();
         with_identity(&mut st, &r, Identity { platform: "gbc".into(), features, ..Default::default() });

@@ -589,7 +589,7 @@ impl Call {
 
     fn request(&self) -> ffi::sigil_sync_request {
         let mut r: ffi::sigil_sync_request = unsafe { std::mem::zeroed() };
-        r.struct_version = ffi::SIGIL_SYNC_REQUEST_V1;
+        r.struct_version = ffi::SIGIL_SYNC_REQUEST_V5;
         r.save.struct_version = ffi::SIGIL_SAVE_REQUEST_V1;
         r.save.layout = self.layout_ptr;
         r.save.platform = self.platform_ptr;
@@ -604,7 +604,6 @@ impl Call {
         r.save.open_ctx = &*self.fs as *const FsCtx as *mut c_void;
         r.save.root_path = self.root_ptr;
         r.save.profile = self.profile_ptr;
-        r.mode = ffi::SIGIL_SYNC_UNMANAGED;
         r.state = if self.state.is_empty() { ptr::null() } else { self.state.as_ptr() };
         r.state_len = self.state.len();
         r.claimed = if self.claimed_ptrs.is_empty() { ptr::null() } else { self.claimed_ptrs.as_ptr() };
@@ -704,12 +703,16 @@ pub fn collect_claiming(route: &Route, id: &Identity, content_name: &str, state:
     Ok(Collected { unit: Some(unit), unowned })
 }
 
-pub fn restore(route: &Route, id: &Identity, content_name: &str, unit: &[u8], state: Option<&[u8]>) -> Result<Restored, UnitError> {
+/// `unit_name` is the file name the server stored the unit under. A one-file unit's bytes say what kind of save it
+/// is but not always where it goes (which N64 controller pak, say), so Sigil reads that from the name.
+pub fn restore(route: &Route, id: &Identity, content_name: &str, unit: &[u8], unit_name: Option<&str>, state: Option<&[u8]>) -> Result<Restored, UnitError> {
     let Some(call) = Call::new(route, id, content_name, state, &[]) else {
         return Err(UnitError::from_code(ffi::SIGIL_ERR_INVALID_ARG, "unusable path or name".into(), 0));
     };
+    let unit_name = unit_name.and_then(|n| CString::new(n).ok());
     let mut req = call.request();
     req.overwrite_local = 1;
+    req.unit_name = unit_name.as_ref().map_or(ptr::null(), |n| n.as_ptr());
     let mut out = Out(ptr::null_mut());
     let rc = unsafe { ffi::sigil_restore(&req, unit.as_ptr(), unit.len(), &mut out.0) };
     if rc != ffi::SIGIL_OK {

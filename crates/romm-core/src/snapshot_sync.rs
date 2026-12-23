@@ -393,7 +393,7 @@ impl<'a> Syncer<'a> {
             return Ok(());
         };
         let bytes = self.client.download_snapshot_save(&save.download_path).await?;
-        let placed = self.place(cx, plan, &bytes)?;
+        let placed = self.place(cx, plan, &bytes, &save.file_name)?;
         self.record(cx, plan, view, &snap, save_hashes(save), placed.marked);
         report.downloaded.push(placed.name);
         Ok(())

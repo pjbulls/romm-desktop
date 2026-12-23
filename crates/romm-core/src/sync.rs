@@ -206,7 +206,7 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
             Ok(Some(LocalUnit {
                 emulator: plan.label.clone(),
                 slot: SLOT.into(),
-                file_name: upload_name(&rom.stem, &u.extension()),
+                file_name: unit_upload_name(&rom.stem, &u),
                 size: u.data.len() as u64,
                 modified,
                 hash: u.content_hash.clone(),
@@ -290,6 +290,13 @@ fn name_base(rom: &LocalRom, plan: Option<&Plan>) -> String {
         }
     }
     rom.stem.clone()
+}
+
+fn unit_upload_name(stem: &str, u: &unit::Unit) -> String {
+    if u.shape == unit::Shape::Single && crate::neutral::names_a_place(&u.artifact) {
+        return u.artifact.clone();
+    }
+    upload_name(stem, &u.extension())
 }
 
 fn upload_name(stem: &str, ext: &str) -> String {
@@ -530,7 +537,7 @@ impl<'a> Syncer<'a> {
             }
             Action::Download => {
                 let id = op.save_id.ok_or_else(|| Error::msg("download operation without save_id"))?;
-                self.download(cx, id, op.server_updated_at.clone(), report).await
+                self.download(cx, id, op, report).await
             }
             Action::Conflict => self.resolve_conflict(op, cx, report).await,
             Action::Delete => {
@@ -586,7 +593,8 @@ impl<'a> Syncer<'a> {
         }
     }
 
-    async fn download(&mut self, cx: &Cx<'_>, save_id: i64, server_updated_at: Option<String>, report: &mut SyncReport) -> Result<()> {
+    async fn download(&mut self, cx: &Cx<'_>, save_id: i64, op: &Operation, report: &mut SyncReport) -> Result<()> {
+        let server_updated_at = op.server_updated_at.clone();
         let plan = cx.plan.ok_or_else(|| Error::msg("this emulator has no save rule"))?;
         precheck(plan)?;
         let bytes = self.client.download_save(save_id, self.device_id, cx.session_id).await?;
@@ -595,13 +603,13 @@ impl<'a> Syncer<'a> {
             self.download_legacy(cx, plan, route, LegacyBundle { save_id, bytes: &bytes, hash: &hash }, report).await?;
             return Ok(());
         }
-        let placed = self.place(cx, plan, &bytes)?;
+        let placed = self.place(cx, plan, &bytes, &op.file_name)?;
         self.remember_download(cx, &plan.label, &hash, save_id, server_updated_at, placed.marked);
         report.downloaded.push(placed.name);
         Ok(())
     }
 
-    pub(crate) fn place(&mut self, cx: &Cx<'_>, plan: &Plan, bytes: &[u8]) -> Result<Placed> {
+    pub(crate) fn place(&mut self, cx: &Cx<'_>, plan: &Plan, bytes: &[u8], server_name: &str) -> Result<Placed> {
         let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
         match &plan.kind {
             Kind::Xbox { image, save_id: title } => {
@@ -636,7 +644,7 @@ impl<'a> Syncer<'a> {
                     local.backup_to(&backup)?;
                 }
                 let blob = self.state.sigil_state(&route.state_key());
-                let restored = unit::restore(route, cx.id, &plan.content_name, bytes, blob.as_deref())?;
+                let restored = unit::restore(route, cx.id, &plan.content_name, bytes, Some(server_name), blob.as_deref())?;
                 self.state.set_sigil_state(&route.state_key(), &restored.state);
                 Ok(Placed { name: upload_name(&cx.rom.stem, &extension_of_unit(bytes)), marked: restored.hardcore_marker })
             }
@@ -698,7 +706,7 @@ impl<'a> Syncer<'a> {
     async fn resolve_conflict(&mut self, op: &Operation, cx: &Cx<'_>, report: &mut SyncReport) -> Result<()> {
         let server_id = op.save_id.ok_or_else(|| Error::msg("conflict without save_id"))?;
         let Some(local) = cx.local else {
-            return self.download(cx, server_id, op.server_updated_at.clone(), report).await;
+            return self.download(cx, server_id, op, report).await;
         };
         if let Some(Plan { kind: Kind::Xbox { image, .. }, .. }) = cx.plan {
             if matches!(self.policy, ConflictPolicy::KeepBoth | ConflictPolicy::ServerWins) {
@@ -715,10 +723,10 @@ impl<'a> Syncer<'a> {
                 });
                 Ok(())
             }
-            ConflictPolicy::ServerWins => self.download(cx, server_id, op.server_updated_at.clone(), report).await,
+            ConflictPolicy::ServerWins => self.download(cx, server_id, op, report).await,
             ConflictPolicy::KeepBoth => {
                 self.upload(cx, local, None, conflict_archive_name(cx, local), None, report).await?;
-                self.download(cx, server_id, op.server_updated_at.clone(), report).await
+                self.download(cx, server_id, op, report).await
             }
             ConflictPolicy::DeviceWins => self.upload(cx, local, Some(local.slot.clone()), local.file_name.clone(), Some(server_id), report).await,
         }

@@ -1,13 +1,3 @@
-# RPCS3 (PlayStation 3). Every flag and folder here was read from RPCS3's source:
-#  - rpcs3/rpcs3.cpp: `--no-gui` runs a game without the main window, `--fullscreen` only applies with
-#    `--no-gui`, and the first positional argument is what gets booted (an EBOOT.BIN, a game folder or an ISO).
-#  - Utilities/File.cpp `fs::get_config_dir()`: `<exe dir>/portable/` when that folder exists; otherwise
-#    on Windows `%RPCS3_CONFIG_DIR%` or the exe's own folder, on Linux `$XDG_CONFIG_HOME/rpcs3` or
-#    `~/.config/rpcs3`. (Flatpak sets XDG_CONFIG_HOME to `~/.var/app/<id>/config`.) The PS3's disc, game
-#    and save storage, `dev_hdd0/`, sits directly under it.
-# Saves are found by Sigil's `rpcs3` layout (`dev_hdd0/home/<user>/savedata/<title id>*`). Save states
-# (`savestates/<title id>/*.SAVESTAT*` in the same folder) and firmware are deliberately not handled yet,
-# see DESIGN.md.
 id = "rpcs3"
 name = "RPCS3"
 platforms = ["ps3"]
@@ -41,7 +31,6 @@ mode = "diff"
 [[settings]]
 id = "fullscreen"
 label = "Screen mode"
-help = "RPCS3 has no flag for windowed, so only Fullscreen can be chosen here; otherwise its own setting applies."
 choices = [
   { value = "on", label = "Fullscreen", apply = [{ type = "args", args = ["--fullscreen"] }] },
 ]

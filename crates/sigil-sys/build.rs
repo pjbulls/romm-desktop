@@ -74,7 +74,7 @@ fn main() {
     b.define("FLAC__NO_DLL", None);
     b.define("FLAC__HAS_OGG", "0");
     b.define("AES128", "1").define("CBC", "0").define("CTR", "1").define("ECB", "1");
-    b.define("SIGIL_VERSION_STRING", "\"1.0.0\"");
+    b.define("SIGIL_VERSION_STRING", "\"2.0.0\"");
     if target_os == "linux" {
         b.define("_POSIX_C_SOURCE", "200809L");
         b.define("_DEFAULT_SOURCE", None);

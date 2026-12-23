@@ -23,16 +23,15 @@ pub const SIGIL_ERR_KEYS_INCOMPATIBLE: c_int = -17;
 
 pub const SIGIL_RESULT_V4: u32 = 4;
 pub const SIGIL_SAVE_REQUEST_V1: u32 = 1;
-pub const SIGIL_SYNC_REQUEST_V1: u32 = 1;
-pub const SIGIL_SYNC_REQUEST_V2: u32 = 2;
-pub const SIGIL_SYNC_REQUEST_V3: u32 = 3;
-pub const SIGIL_SYNC_RESULT_V3: u32 = 3;
+pub const SIGIL_SYNC_REQUEST_V5: u32 = 5;
+pub const SIGIL_SYNC_RESULT_V4: u32 = 4;
 
 pub const SIGIL_SAVE_PATH_MAX: usize = 512;
 pub const SIGIL_SAVE_ENTRY_MAX: usize = 256;
 pub const SIGIL_PROFILE_ID_MAX: usize = 64;
 pub const SIGIL_PROFILE_NAME_MAX: usize = 64;
 pub const SIGIL_CARD_NAME_MAX: usize = 64;
+pub const SIGIL_CARD_OWNER_MAX: usize = 16;
 
 pub type sigil_platform = c_int;
 pub const SIGIL_PLATFORM_AUTO: sigil_platform = 0;
@@ -47,9 +46,6 @@ pub const SIGIL_SAVE_SHAPE_NONE: c_int = 0;
 pub const SIGIL_SAVE_SHAPE_SINGLE: c_int = 1;
 pub const SIGIL_SAVE_SHAPE_MULTI: c_int = 2;
 pub const SIGIL_SAVE_SHAPE_FOLDER: c_int = 3;
-
-pub const SIGIL_SYNC_MANAGED: c_int = 0;
-pub const SIGIL_SYNC_UNMANAGED: c_int = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -174,17 +170,12 @@ pub type sigil_save_remove_fn = Option<unsafe extern "C" fn(ctx: *mut c_void, re
 pub struct sigil_sync_companion {
     pub game_ids: *const *const c_char,
     pub game_id_count: usize,
-    pub unit: *const u8,
-    pub unit_len: usize,
 }
 
 #[repr(C)]
-pub struct sigil_sync_companion_result {
-    pub data: *mut u8,
-    pub len: usize,
-    pub content_hash: [c_char; 33],
-    pub identity_hash: [c_char; 33],
-    pub changed: c_int,
+pub struct sigil_sync_other_id {
+    pub id: [c_char; SIGIL_CARD_OWNER_MAX],
+    pub saves: usize,
 }
 
 #[repr(C)]
@@ -193,7 +184,6 @@ pub struct sigil_sync_request {
     pub save: sigil_save_request,
     pub game_ids: *const *const c_char,
     pub game_id_count: usize,
-    pub mode: c_int,
     pub state: *const u8,
     pub state_len: usize,
     pub overwrite_local: c_int,
@@ -206,8 +196,11 @@ pub struct sigil_sync_request {
     pub companion_count: usize,
     pub repair: c_int,
     pub write_at: Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, offset: u64, data: *const u8, len: usize) -> c_int>,
-    /// Read when `struct_version` is `SIGIL_SYNC_REQUEST_V3` or later; left null here.
     pub write_from: Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, src: *const sigil_io) -> c_int>,
+    /// Restore: the name the server stored the unit under. A hint for where a one-file save goes.
+    pub unit_name: *const c_char,
+    pub rename: Option<unsafe extern "C" fn(ctx: *mut c_void, from: *const c_char, to: *const c_char) -> c_int>,
+    pub make_dir: Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char) -> c_int>,
 }
 
 #[repr(C)]
@@ -223,13 +216,9 @@ pub struct sigil_sync_result {
     pub conflict: c_int,
     pub state: *mut u8,
     pub state_len: usize,
-    pub holding: *mut u8,
-    pub holding_len: usize,
     pub unowned: *mut [c_char; SIGIL_CARD_NAME_MAX],
     pub unowned_count: usize,
     pub restore_again: c_int,
-    pub companions: *mut sigil_sync_companion_result,
-    pub companion_count: usize,
     pub problem: [c_char; SIGIL_SAVE_PATH_MAX],
     pub blocks_short: u32,
     pub profiles: *mut sigil_save_profile,
@@ -240,8 +229,10 @@ pub struct sigil_sync_result {
     pub hardcore_marker: c_int,
     pub unowned_changed: usize,
     pub maker_profile: [c_char; SIGIL_PROFILE_ID_MAX],
-    /// `struct_version >= SIGIL_SYNC_RESULT_V3`, collect: the unit's length in bytes.
+    /// Collect: the unit's length in bytes.
     pub unit_size: u64,
+    pub other_ids: *mut sigil_sync_other_id,
+    pub other_id_count: usize,
 }
 
 extern "C" {
@@ -324,43 +315,45 @@ mod layout_tests {
 
     #[test]
     fn sync_request_layout() {
-        assert_eq!(size_of::<sigil_sync_request>(), 256);
-        assert_eq!(offset_of!(sigil_sync_request, write_at), 240);
+        assert_eq!(size_of::<sigil_sync_request>(), 272);
         assert_eq!(offset_of!(sigil_sync_request, save), 8);
         assert_eq!(offset_of!(sigil_sync_request, game_ids), 128);
-        assert_eq!(offset_of!(sigil_sync_request, mode), 144);
-        assert_eq!(offset_of!(sigil_sync_request, state), 152);
-        assert_eq!(offset_of!(sigil_sync_request, overwrite_local), 168);
-        assert_eq!(offset_of!(sigil_sync_request, write), 176);
-        assert_eq!(offset_of!(sigil_sync_request, claimed), 192);
-        assert_eq!(offset_of!(sigil_sync_request, remove), 208);
-        assert_eq!(offset_of!(sigil_sync_request, companions), 216);
-        assert_eq!(offset_of!(sigil_sync_request, repair), 232);
-        assert_eq!(offset_of!(sigil_sync_request, write_from), 248);
+        assert_eq!(offset_of!(sigil_sync_request, state), 144);
+        assert_eq!(offset_of!(sigil_sync_request, overwrite_local), 160);
+        assert_eq!(offset_of!(sigil_sync_request, write), 168);
+        assert_eq!(offset_of!(sigil_sync_request, claimed), 184);
+        assert_eq!(offset_of!(sigil_sync_request, remove), 200);
+        assert_eq!(offset_of!(sigil_sync_request, companions), 208);
+        assert_eq!(offset_of!(sigil_sync_request, repair), 224);
+        assert_eq!(offset_of!(sigil_sync_request, write_at), 232);
+        assert_eq!(offset_of!(sigil_sync_request, write_from), 240);
+        assert_eq!(offset_of!(sigil_sync_request, unit_name), 248);
+        assert_eq!(offset_of!(sigil_sync_request, rename), 256);
+        assert_eq!(offset_of!(sigil_sync_request, make_dir), 264);
     }
 
     #[test]
     fn sync_result_layout() {
-        assert_eq!(size_of::<sigil_sync_result>(), 1136);
-        assert_eq!(offset_of!(sigil_sync_result, maker_profile), 1064);
+        assert_eq!(size_of::<sigil_sync_result>(), 1112);
         assert_eq!(offset_of!(sigil_sync_result, artifact), 4);
         assert_eq!(offset_of!(sigil_sync_result, shape), 260);
         assert_eq!(offset_of!(sigil_sync_result, data), 264);
         assert_eq!(offset_of!(sigil_sync_result, content_hash), 280);
         assert_eq!(offset_of!(sigil_sync_result, changed), 348);
         assert_eq!(offset_of!(sigil_sync_result, state), 360);
-        assert_eq!(offset_of!(sigil_sync_result, holding), 376);
-        assert_eq!(offset_of!(sigil_sync_result, unowned), 392);
-        assert_eq!(offset_of!(sigil_sync_result, restore_again), 408);
-        assert_eq!(offset_of!(sigil_sync_result, companions), 416);
-        assert_eq!(offset_of!(sigil_sync_result, problem), 432);
-        assert_eq!(offset_of!(sigil_sync_result, blocks_short), 944);
-        assert_eq!(offset_of!(sigil_sync_result, profiles), 952);
-        assert_eq!(offset_of!(sigil_sync_result, profile), 968);
-        assert_eq!(offset_of!(sigil_sync_result, alternates), 1032);
-        assert_eq!(offset_of!(sigil_sync_result, hardcore_marker), 1048);
-        assert_eq!(offset_of!(sigil_sync_result, unowned_changed), 1056);
-        assert_eq!(offset_of!(sigil_sync_result, unit_size), 1128);
+        assert_eq!(offset_of!(sigil_sync_result, unowned), 376);
+        assert_eq!(offset_of!(sigil_sync_result, restore_again), 392);
+        assert_eq!(offset_of!(sigil_sync_result, problem), 396);
+        assert_eq!(offset_of!(sigil_sync_result, blocks_short), 908);
+        assert_eq!(offset_of!(sigil_sync_result, profiles), 912);
+        assert_eq!(offset_of!(sigil_sync_result, profile), 928);
+        assert_eq!(offset_of!(sigil_sync_result, alternates), 992);
+        assert_eq!(offset_of!(sigil_sync_result, hardcore_marker), 1008);
+        assert_eq!(offset_of!(sigil_sync_result, unowned_changed), 1016);
+        assert_eq!(offset_of!(sigil_sync_result, maker_profile), 1024);
+        assert_eq!(offset_of!(sigil_sync_result, unit_size), 1088);
+        assert_eq!(offset_of!(sigil_sync_result, other_ids), 1096);
+        assert_eq!(offset_of!(sigil_sync_result, other_id_count), 1104);
     }
 
     #[test]
@@ -369,8 +362,8 @@ mod layout_tests {
         assert_eq!(size_of::<sigil_save_profile>(), 128);
         assert_eq!(size_of::<sigil_save_option>(), 16);
         assert_eq!(size_of::<sigil_save_alternate>(), 560);
-        assert_eq!(size_of::<sigil_sync_companion>(), 32);
-        assert_eq!(size_of::<sigil_sync_companion_result>(), 88);
+        assert_eq!(size_of::<sigil_sync_companion>(), 16);
+        assert_eq!(size_of::<sigil_sync_other_id>(), 24);
         assert_eq!(size_of::<sigil_io>(), 32);
         assert_eq!(size_of::<sigil_support>(), 40);
         assert_eq!(size_of::<sigil_options>(), 24);
