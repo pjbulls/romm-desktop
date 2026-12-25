@@ -22,7 +22,7 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP"
           file="cargo-audit-x86_64-unknown-linux-musl-v${VERSION}.tgz"
-          curl -fsSL -o "$file" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${VERSION}/${file}"
+          curl -fsSL --retry 5 --retry-all-errors -o "$file" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${VERSION}/${file}"
           echo "${SHA256}  ${file}" | sha256sum -c -
           tar xzf "$file"
           echo "$RUNNER_TEMP/${file%.tgz}" >> "$GITHUB_PATH"
