@@ -1,5 +1,6 @@
 pub mod achievements;
 pub mod api;
+mod argosy_states;
 pub mod browse;
 pub mod config;
 pub mod covers;

@@ -43,6 +43,21 @@ fn the_port_answers_as_romm_5_5_0_does_for_every_recorded_case() {
     assert_replays(include_str!("fixtures/romm_neutral_cases_5_5_0.json"));
 }
 
+/// 5.5.3 dropped the member names, so the port is stricter than it. What matters is one direction: a unit the port
+/// takes (and so a name this app picks) is still taken. An upload with no member at all is never made.
+#[test]
+fn nothing_the_port_takes_is_refused_by_the_rules_after_5_5_2() {
+    let cases: Vec<(String, String, Vec<String>, String)> = serde_json::from_str(include_str!("fixtures/romm_neutral_cases_5_5_3.json")).unwrap();
+    assert!(cases.len() > 1000, "{}", cases.len());
+    for (platform, shape, members, expected) in cases.iter().filter(|c| !c.2.is_empty()) {
+        let shape = if shape == "SINGLE" { Shape::Single } else { Shape::Multi };
+        let members: Vec<&str> = members.iter().map(String::as_str).collect();
+        if check(platform, shape, &members).is_ok() {
+            assert_eq!(expected, "ok", "{platform} {shape:?} {members:?}");
+        }
+    }
+}
+
 #[test]
 fn a_stem_srm_is_a_single_unit_where_the_form_has_the_pattern() {
     for p in ["gb", "gbc", "gba", "genesis", "sms", "gamegear", "sega32", "nds"] {
@@ -130,7 +145,7 @@ fn a_game_boy_cart_with_and_without_a_clock_is_taken_by_romm() {
             std::fs::write(saves.join("Game.rtc"), [3u8; 48]).unwrap();
         }
         let id = unit::identify(&rom, slug);
-        let route = Route { layout: "gambatte".into(), platform: slug.into(), root: saves, options: vec![] };
+        let route = Route { layout: "gambatte".into(), platform: slug.into(), root: saves, options: vec![], sd_card: None };
         let u = unit::collect(&route, &id, &format!("Game.{slug}"), None).unwrap().expect(label);
 
         assert_eq!(u.shape, if clock { Shape::Multi } else { Shape::Single }, "{label}");
@@ -148,7 +163,7 @@ fn a_dreamcast_vmu_save_is_taken_by_romm() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
     let id = Identity { platform: "dreamcast".into(), ..Default::default() };
-    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![] };
+    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![], sd_card: None };
     let u = unit::collect_claiming(&r, &id, "Some Game.gdi", None, &["MYGAME_SAV".to_string()]).unwrap().unit.expect("the claimed save");
 
     let members = members_romm_sees("dc", &u, "Some Game.bin");
@@ -167,7 +182,7 @@ fn an_n64_unit_holds_only_the_names_romm_allows() {
     file[..2048].fill(7); // an EEPROM game
     std::fs::write(saves.join("Game.srm"), &file).unwrap();
     let id = Identity { platform: "n64".into(), ..Default::default() };
-    let route = Route { layout: "mupen64plus_next".into(), platform: "n64".into(), root: saves, options: vec![] };
+    let route = Route { layout: "mupen64plus_next".into(), platform: "n64".into(), root: saves, options: vec![], sd_card: None };
     let Some(u) = unit::collect(&route, &id, "Game.z64", None).unwrap() else { panic!("no N64 unit from a save with an EEPROM's worth of data") };
 
     let members = members_romm_sees("n64", &u, "Game.zip");

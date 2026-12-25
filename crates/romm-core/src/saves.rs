@@ -226,9 +226,17 @@ pub fn unpack_bundle(bytes: &[u8], root: &Path, backup_dir: &Path) -> Result<Vec
     unpack_bundle_within(bytes, root, backup_dir, MAX_ARCHIVE_ENTRIES, MAX_BUNDLE_BYTES)
 }
 
+pub(crate) fn unpack_bundle_with(bytes: &[u8], dest_of: impl Fn(&str) -> PathBuf, backup_dir: &Path) -> Result<Vec<String>> {
+    unpack_bundle_by(bytes, dest_of, backup_dir, MAX_ARCHIVE_ENTRIES, MAX_BUNDLE_BYTES)
+}
+
 const MAX_BUNDLE_BYTES: u64 = 1 << 30;
 
 fn unpack_bundle_within(bytes: &[u8], root: &Path, backup_dir: &Path, max_entries: usize, max_bytes: u64) -> Result<Vec<String>> {
+    unpack_bundle_by(bytes, |rel| root.join(rel), backup_dir, max_entries, max_bytes)
+}
+
+fn unpack_bundle_by(bytes: &[u8], dest_of: impl Fn(&str) -> PathBuf, backup_dir: &Path, max_entries: usize, max_bytes: u64) -> Result<Vec<String>> {
     let mut ar = ZipArchive::new(Cursor::new(bytes))?;
     let manifest: Manifest = {
         let mut m = ar
@@ -258,7 +266,7 @@ fn unpack_bundle_within(bytes: &[u8], root: &Path, backup_dir: &Path, max_entrie
     }
     let mut written = Vec::new();
     for (f, data) in manifest.files.iter().zip(contents) {
-        let dest = root.join(safe_rel(f).expect("validated"));
+        let dest = dest_of(&safe_rel(f).expect("validated").to_string_lossy().replace('\\', "/"));
         if dest.is_file() && fs::read(&dest)? != data {
             backup_file(&dest, backup_dir, f)?;
         }

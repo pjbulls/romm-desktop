@@ -99,12 +99,20 @@ A game that exists as several files on your server (USA / Europe / Japan, revisi
 
 | | Saves | Save states |
 |---|---|---|
-| Protocol | RomM (negotiate → apply → complete) | Plain `/api/states` calls; RomM doesn't cover states |
+| Protocol | RomM (negotiate → apply → complete) | Plain `/api/states` calls; Argosy's states are also taken in, including those in 5.5 snapshots (below) |
 | RetroArch | `<rom>.srm` (or `.sav`), uploaded as-is; Game Boy, N64, Dreamcast and Mega-CD cores as Argosy's *save units* | `<rom>.state`, `.state1…`, `.state.auto` |
 | Others | one *save unit* per game, cut out of the emulator's own files by game id (see below) | one file per slot in the emulator's state folder, synced individually |
 | Change detection | RomM's `content_hash` vs. server, plus Sigil's own change marker | local MD5 + server `updated_at`/size |
 
 **Not every RetroArch platform syncs saves.** The RetroArch rule looks for `<rom>.srm` / `.sav`, so a core that keeps its saves in other files plays without having them synced. That is the case for the arcade cores (their NVRAM) and for Neo Geo AES, where Geolith writes `.nv` (NVRAM) and `.mcr` (memory card) files. Syncing one of these needs a save rule for that platform and core, with the file names confirmed against a real install.
+
+**Save states from Argosy.** Argosy uploads states labelled with the core and named `<game> [date_time].state1`, and on RomM 5.5 its built-in emulator also banks them in the game's snapshot. For RetroArch, the newest of these for each slot and for the same core is written into that slot here; what it replaces is backed up. It isn't uploaded again until you save over it. If the slot has also changed here since the two last matched, the conflict policy decides. Argosy dropping a state never deletes one here. RetroArch loads Argosy's bare state as it is (read from its `task_save.c`; not yet tried with a real pair of devices). Not taken: states in a named Argosy channel, states from RomM's browser player, and states for other emulators.
+
+The other direction is not solved. This app uploads RetroArch's files as they are, under `retroarch`, and writes nothing into the snapshot. Argosy does list and download them, but by default RetroArch writes a compressed `RASTATE` file, and Argosy's code has no handling for either, so its built-in emulator is unlikely to load one. Fixing that means unpacking states before upload.
+
+RetroArch sorts states into per-core folders by default. A state for an empty slot goes into the core's folder only once RetroArch has made it (save any state with that core). With sorting by content folder it isn't placed, and the sync says why.
+
+**Sega Saturn is not offered.** `CORES` lists no RetroArch core for `saturn` and no emulator profile names it, so a Saturn game can't be launched from here and neither its saves nor its states are synced. Saturn does appear in the save code (the unit cores `mednafen_saturn`, `kronos`, `yabause` and `yabasanshiro` in `route.rs`, the neutral names in `neutral.rs`, and save claiming): that mirrors Argosy, takes effect only once a core is listed, and has not been run with a Saturn save.
 
 ### Saves match Argosy's, byte for byte
 
@@ -125,7 +133,9 @@ The `emulator` RomM records is what Argosy records: the libretro core's name for
 
 **Sigil reads a game's id from its ROM** (disc id, title id, cart header) once and keeps it in the state file. A ROM it can't read falls back to the id in the file name (`Daxter [ULUS10064].iso`). With neither, a game whose saves are found by id (PSP, GameCube/Wii, PS1/PS2, 3DS, Xbox 360) can't have its saves located, and that game's sync reports the problem (naming the file with its id fixes it) instead of guessing; playtime is still recorded.
 
-**Shared volumes with no game id.** Sega CD backup RAM, Dreamcast VMUs and Saturn cards hold saves that name no game, so Sigil can't say whose they are until one is *claimed*. Like Argosy, this app notes which such saves exist before a game starts and, after the session, claims the ones that newly appeared for the game that was played. Nothing is claimed the first time a volume is seen, or outside a session launched here, so another game's saves are never taken.
+**Shared volumes with no game id.** Sega CD backup RAM, Dreamcast VMUs and Saturn cards (Saturn once it is offered; see above) hold saves that name no game, so Sigil can't say whose they are until one is *claimed*. Like Argosy, this app notes which such saves exist before a game starts and, after the session, claims the ones that newly appeared for the game that was played. Nothing is claimed the first time a volume is seen, or outside a session launched here, so another game's saves are never taken.
+
+**Azahar's custom SD card folder.** With `use_custom_storage` on in `[Data Storage]` of `qt-config.ini`, 3DS saves are read and written in `sdmc_directory` rather than `<data>/sdmc` (read from Azahar's `config.cpp`). If that folder is missing Azahar itself falls back to its default one; this app leaves the game's saves alone and says so, because an old save in the default folder would look like a change. On a 5.5 server, what was last synced from another folder is not taken to describe this one, so the first sync after a move adopts an identical save and reports a conflict for a different one. Not yet run against a real Azahar.
 
 **Older versions of this app** uploaded a zip with a `romm-bundle.json` manifest and folder-relative paths, which nothing else could read. Those still restore, and the server's copy is replaced with the same save in Argosy's form straight away.
 
@@ -145,6 +155,8 @@ The `emulator` RomM records is what Argosy records: the libretro core's name for
 - **Save states.** RPCS3 does have them (`savestates/<title id>/*.SAVESTAT*`, `--savestate` and `--last-savestate`), but they are large, tied to the RPCS3 build that wrote them, and kept in a per-game subfolder where the state sync expects one flat folder. No state rule is declared, so none are offered.
 - **Encrypted ISOs** need their disc key (a `.dkey` or `.key` with the ISO's name, next to it) and **`.pkg` files** need installing into RPCS3 first; neither has been tried here. Trophies aren't synced.
 - Sigil marks its PS3 support experimental, and none of this has run against a real RPCS3 or a real PS3 library, only against its source and test fixtures.
+
+**An empty file is not a save** (Argosy's rule). A 0-byte `.srm` / `.sav` is never uploaded, and the server's save refills it. A 0-byte save already on the server is never written over one on this device, and on a 5.5 server the next sync pushes the device's save over it.
 
 Deletions never propagate. A state deleted locally won't resync unless the server's copy changes; one removed from the server isn't re-uploaded unless changed again.
 
@@ -220,9 +232,9 @@ tests/smoke/states_smoke.sh                               # save states, two dev
 - Versions: the whole library is held in memory, so a very large library takes a moment to load the first time (progress is shown) and changes made on the server show up after ↻ or 10 minutes. The Installed list works offline and therefore shows only what is installed, with no dropdown for versions you haven't. `romm games` (CLI) lists every file, not one per game. RomM links "siblings" by any shared provider id, so now and then it chains in an unrelated game (Argosy documents HeartGold/SoulSilver); such a game appears in the dropdown, with its full file name when its label would clash. The version labels are read from file names; a file with no tags is labelled by its whole name. The search is local, over names and file names, and doesn't use RomM's alternative titles.
 - Keyboard shortcuts are minimal (`/` focuses search, `Esc` closes the panel).
 - Nintendo pads are labelled as printed (their A/B are swapped relative to Xbox) but "accept" is always the bottom button; there is no swap option yet.
-- RetroArch states only interoperate when both devices use the same core and version. (Saves do interoperate with Argosy; see above.)
+- RetroArch states only interoperate when both devices use the same core and version, and with Argosy only from Argosy to here (see above). Saves interoperate both ways.
 - No in-app conflict-resolution dialog yet. "Leave it alone" reports conflicts without acting; the other policies resolve them automatically.
 - The token lives in the OS keychain (Windows Credential Manager; the Secret Service on Linux, i.e. GNOME Keyring, KWallet, KeePassXC), not in a file: see "Where the token is kept" below. Where there is no keychain it falls back to a 0600 file, which is not encrypted, and the user is told so. macOS has no keychain support yet and uses the file.
-- Unclaimed saves (above) are only claimed automatically, for sessions launched from here. Argosy also lets you claim one by hand; there is no equivalent yet. The claim logic is exercised against a Dreamcast VMU; Sega CD and Saturn take the same path but no BRAM/Saturn image was available to test with.
+- Unclaimed saves (above) are only claimed automatically, for sessions launched from here. Argosy also lets you claim one by hand; there is no equivalent yet. The claim logic is exercised against a Dreamcast VMU; Sega CD takes the same path but no BRAM image was available to test with.
 - PS2: PCSX2's card is built and read by the same code as Argosy's, but it is the one emulator whose real card images the tests could not reproduce (a valid PS2 card needs ECC-protected data), so it is checked only for routing and the "nothing saved yet" case.
 - RetroArch core options (`.opt`) are read only for cores that travel as units, where Sigil's layout can depend on them (Genesis Plus GX's backup-RAM mode, Flycast's per-game VMUs). Argosy doesn't read them at all, so a non-default setting is honoured here but not there.

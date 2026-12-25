@@ -10,7 +10,7 @@ fn psp_identity() -> Identity {
 }
 
 fn psp_route(root: &std::path::Path) -> Route {
-    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![] }
+    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None }
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn sync_state_marks_a_save_unchanged_until_it_really_changes() {
 }
 
 fn route(layout: &str, platform: &str, root: &std::path::Path) -> Route {
-    Route { layout: layout.into(), platform: platform.into(), root: root.to_path_buf(), options: vec![] }
+    Route { layout: layout.into(), platform: platform.into(), root: root.to_path_buf(), options: vec![], sd_card: None }
 }
 
 fn entries(u: &unit::Unit) -> Vec<String> {
@@ -348,7 +348,7 @@ fn dreamcast_saves_on_a_shared_vmu_belong_to_no_game_until_claimed() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
     let id = Identity { platform: "dreamcast".into(), ..Default::default() };
-    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![] };
+    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![], sd_card: None };
 
     let first = unit::collect_claiming(&r, &id, "Some Game.gdi", None, &[]).unwrap();
     assert!(first.unit.is_none(), "nothing is the game's yet");
@@ -589,4 +589,50 @@ fn a_ticking_gba_clock_is_not_a_new_save() {
     assert_eq!(second.identity_hash, first.identity_hash, "the identity covers the chip only");
     assert_ne!(second.content_hash, first.content_hash, "the bytes did differ");
     assert!(!second.changed, "a clock that ticked is not a change Sigil reports");
+}
+
+#[test]
+fn an_empty_folder_inside_a_3ds_save_travels_with_it() {
+    let ghost = "sdmc/Nintendo 3DS/00000000000000000000000000000000/00000000000000000000000000000000/title/00040000/0017c400/data/00000001/ghost";
+    let id = Identity { platform: "3ds".into(), title_id: "000400000017C400".into(), save_id: "00040000/0017c400".into(), ..Default::default() };
+    let src = tempfile::tempdir().unwrap();
+    azahar_sdmc(src.path());
+    std::fs::create_dir_all(src.path().join(ghost)).unwrap();
+
+    let u = unit::collect(&route("azahar", "3ds", src.path()), &id, "g.3ds", None).unwrap().unwrap();
+    assert!(zip_entries(&u.data).iter().any(|n| n.ends_with("ghost/")), "{:?}", zip_entries(&u.data));
+
+    let dst = tempfile::tempdir().unwrap();
+    let there = route("azahar", "3ds", dst.path());
+    let restored = unit::restore(&there, &id, "g.3ds", &u.data, None, None).unwrap();
+    assert!(dst.path().join(ghost).is_dir());
+    let back = unit::collect(&there, &id, "g.3ds", Some(&restored.state)).unwrap().unwrap();
+    assert_eq!(back.identity_hash, u.identity_hash);
+    assert!(!back.changed);
+
+    std::fs::remove_dir(dst.path().join(ghost)).unwrap();
+    unit::restore(&there, &id, "g.3ds", &u.data, None, None).unwrap();
+    assert!(dst.path().join(ghost).is_dir(), "made again even though every file already matches");
+}
+
+#[test]
+fn a_3ds_save_on_a_custom_sd_card_is_collected_from_and_restored_to_that_folder() {
+    let id = Identity { platform: "3ds".into(), title_id: "000400000017C400".into(), save_id: "00040000/0017c400".into(), ..Default::default() };
+    let usual = tempfile::tempdir().unwrap();
+    azahar_sdmc(usual.path());
+    let expected = unit::collect(&route("azahar", "3ds", usual.path()), &id, "g.3ds", None).unwrap().unwrap();
+
+    let t = tempfile::tempdir().unwrap();
+    let (data, card) = (t.path().join("azahar-emu"), t.path().join("elsewhere"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&card).unwrap();
+    let moved = Route { sd_card: Some(card.clone()), ..route("azahar", "3ds", &data) };
+    let restored = unit::restore(&moved, &id, "g.3ds", &expected.data, None, None).unwrap();
+    assert!(card.join("Nintendo 3DS").is_dir(), "the card folder stands in for sdmc/");
+    assert!(!data.join("sdmc").exists(), "nothing is written to the folder Azahar isn't using");
+
+    let back = unit::collect(&moved, &id, "g.3ds", Some(&restored.state)).unwrap().unwrap();
+    assert_eq!(back.content_hash, expected.content_hash);
+    assert!(unit::newest_mtime(&moved, &id, "g.3ds").is_some());
+    assert_ne!(moved.state_key(), route("azahar", "3ds", &data).state_key());
 }

@@ -1033,3 +1033,131 @@ async fn the_overview_shows_a_name_collision_as_the_conflict_a_sync_would_report
     let off = overview(None, &db, &rom("Zelda"), &env).await.unwrap();
     assert_eq!(off[0].status, StateStatus::LocalOnly, "offline, nothing is known about the server");
 }
+
+fn core_env(root: &Path) -> EmuEnv {
+    EmuEnv { core: Some("snes9x".into()), ..ra_env(root) }
+}
+
+/// A state the way Argosy uploads it: the core for an emulator, and the time in the name.
+fn argosy(id: i64, stamp: &str, ext: &str) -> Value {
+    st(id, &format!("Zelda (U) [{stamp}].{ext}"), 3, "2026-12-01T00:00:00+00:00", "snes9x")
+}
+
+async fn argosy_run(server: &MockServer, db: &mut State, env: &EmuEnv, root: &Path, policy: ConflictPolicy) -> romm_core::states::StateReport {
+    sync_states(&client(server), db, &root.join("bak"), &rom("Zelda"), env, policy, &opts()).await.unwrap()
+}
+
+#[tokio::test]
+async fn argosys_states_are_taken_into_their_slots_and_not_sent_back() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![
+        argosy(1, "2026-12-20_10-00-00", "state0"),
+        argosy(2, "2026-12-19_10-00-00", "state1"),
+        argosy(3, "2026-12-20_10-00-00", "state1"),
+    ]).await;
+    mock_content(&server, 1, b"s00").await;
+    mock_content(&server, 3, b"s01").await;
+    let t = tempfile::tempdir().unwrap();
+    let env = core_env(&t.path().join("ra"));
+    let mut db = State::default();
+
+    let before = overview(Some(&client(&server)), &db, &rom("Zelda"), &env).await.unwrap();
+    assert_eq!(before.iter().map(|v| (v.name.as_str(), v.status)).collect::<Vec<_>>(), [("Zelda.state", StateStatus::ServerOnly), ("Zelda.state1", StateStatus::ServerOnly)]);
+
+    let rep = argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::Ask).await;
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(rep.downloaded, ["Zelda.state", "Zelda.state1"]);
+    assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state1")).unwrap(), b"s01", "the newest for the slot");
+
+    let again = argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::Ask).await;
+    assert_eq!((again.downloaded.len(), again.uploaded.len(), again.unchanged), (0, 0, 2), "{again:?}");
+    assert!(reqs(&server, "POST", "/api/states").await.is_empty());
+    let after = overview(Some(&client(&server)), &db, &rom("Zelda"), &env).await.unwrap();
+    assert!(after.iter().all(|v| v.status == StateStatus::InSync), "{after:?}");
+}
+
+#[tokio::test]
+async fn saving_over_a_slot_taken_from_argosy_uploads_it_as_this_apps_own() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![argosy(1, "2026-12-20_10-00-00", "state1")]).await;
+    mock_content(&server, 1, b"one").await;
+    Mock::given(method("POST")).and(path("/api/states"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(st(9, "Zelda.state1", 4, "T9", "retroarch"))).mount(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = core_env(&t.path().join("ra"));
+    let mut db = State::default();
+    argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::Ask).await;
+
+    write(&t.path().join("ra/states/Zelda.state1"), b"mine");
+    let rep = argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::Ask).await;
+    assert_eq!(rep.uploaded, ["Zelda.state1"], "{rep:?}");
+    assert_eq!(q(&reqs(&server, "POST", "/api/states").await[0])["emulator"], "retroarch");
+    assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state1")).unwrap(), b"mine");
+}
+
+#[tokio::test]
+async fn a_newer_argosy_state_does_not_silently_replace_one_made_here() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![argosy(1, "2030-01-01_10-00-00", "state1")]).await;
+    mock_content(&server, 1, b"their").await;
+    let t = tempfile::tempdir().unwrap();
+    let env = core_env(&t.path().join("ra"));
+    let slot = t.path().join("ra/states/Zelda.state1");
+    write(&slot, b"mine");
+    let mut db = State::default();
+
+    let asked = argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::Ask).await;
+    assert_eq!(asked.conflicts.len(), 1, "{asked:?}");
+    assert_eq!(std::fs::read(&slot).unwrap(), b"mine");
+    assert!(reqs(&server, "POST", "/api/states").await.is_empty());
+
+    let taken = argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::ServerWins).await;
+    assert_eq!(taken.downloaded, ["Zelda.state1"], "{taken:?}");
+    assert_eq!(std::fs::read(&slot).unwrap(), b"their");
+    let stamped = std::fs::read_dir(t.path().join("bak")).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read(stamped.join("retroarch/states/Zelda.state1")).unwrap(), b"mine", "what was there is backed up");
+}
+
+#[tokio::test]
+async fn states_argosy_banked_in_the_channel_are_taken() {
+    let server = MockServer::start().await;
+    let mut banked = st(3, "Zelda (U).state.auto", 4, "2026-12-20T10:00:00+00:00", "libretro");
+    banked["channel_id"] = json!("chan-1");
+    let mut superseded = st(2, "Zelda (U) old.state.auto", 3, "2026-12-19T10:00:00+00:00", "libretro");
+    superseded["channel_id"] = json!("chan-1");
+    mock_list(&server, vec![superseded, banked]).await;
+    mock_content(&server, 3, b"auto").await;
+    for (at, body) in [
+        ("/api/heartbeat", json!({"SYSTEM": {"VERSION": "5.5.2"}, "SAVE_SYNC": {}})),
+        ("/api/roms/7", json!({"id": 7, "name": "Zelda", "fs_name": "Zelda.sfc", "platform_id": 1, "platform_slug": "snes", "platform_fs_slug": "snes",
+            "files": [{"id": 70, "rom_id": 7, "file_name": "Zelda.sfc", "category": null, "missing_from_fs": false, "is_top_level": true}]})),
+        ("/api/channels", json!([{"id": "chan-1", "label": "default", "is_own": true, "is_hardcore": false, "rom_file_id": 70,
+            "current": {"id": 5, "channel_id": "chan-1", "states": {"snes9x": {"auto": {"id": 3}}}}}])),
+    ] {
+        Mock::given(method("GET")).and(path(at)).respond_with(ResponseTemplate::new(200).set_body_json(body)).mount(&server).await;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let env = core_env(&t.path().join("ra"));
+    let mut db = State::default();
+
+    let rep = argosy_run(&server, &mut db, &env, t.path(), ConflictPolicy::Ask).await;
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(rep.downloaded, ["Zelda.state.auto"]);
+    assert_eq!(std::fs::read(t.path().join("ra/states/Zelda.state.auto")).unwrap(), b"auto");
+}
+
+#[tokio::test]
+async fn a_new_state_goes_into_the_core_folder_retroarch_already_made() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![argosy(1, "2026-12-20_10-00-00", "state1")]).await;
+    mock_content(&server, 1, b"one").await;
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("ra");
+    write(&root.join("retroarch.cfg"), b"sort_savestates_enable = \"true\"\n");
+    std::fs::create_dir_all(root.join("states/Snes9x")).unwrap();
+    let mut db = State::default();
+
+    let rep = argosy_run(&server, &mut db, &core_env(&root), t.path(), ConflictPolicy::Ask).await;
+    assert_eq!(rep.downloaded, ["Zelda.state1"], "{rep:?}");
+    assert!(root.join("states/Snes9x/Zelda.state1").is_file());
+}

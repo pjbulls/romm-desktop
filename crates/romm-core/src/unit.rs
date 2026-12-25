@@ -228,11 +228,31 @@ pub struct Route {
     pub platform: String,
     pub root: PathBuf,
     pub options: Vec<(String, String)>,
+    /// The folder that stands in for the layout's `sdmc/`, when the emulator is set to keep its SD card elsewhere.
+    pub sd_card: Option<PathBuf>,
 }
 
 impl Route {
     pub fn state_key(&self) -> String {
-        format!("{}|{}|{}", self.platform, self.layout, self.root.to_string_lossy())
+        let key = format!("{}|{}|{}", self.platform, self.layout, self.root.to_string_lossy());
+        match &self.sd_card {
+            Some(dir) => format!("{key}|{}", dir.to_string_lossy()),
+            None => key,
+        }
+    }
+
+    /// The configured SD card folder, if it isn't there (a drive that isn't plugged in).
+    pub fn missing_sd_card(&self) -> Option<&Path> {
+        self.sd_card.as_deref().filter(|d| !d.is_dir())
+    }
+}
+
+/// Where the file `rel` of a save root is, with `sd_card` standing in for `sdmc/`.
+pub(crate) fn file_in(root: &Path, sd_card: Option<&Path>, rel: &str) -> PathBuf {
+    match (sd_card, rel.strip_prefix("sdmc/")) {
+        (Some(dir), Some(rest)) => dir.join(rest),
+        (Some(dir), None) if rel == "sdmc" => dir.to_path_buf(),
+        _ => root.join(rel),
     }
 }
 
@@ -410,26 +430,31 @@ fn bases_below(root: &Path, top: &str) -> Vec<String> {
     out
 }
 
-fn list_recursive(dir: &Path, rel: &str, depth: u32, out: &mut Vec<String>) {
+/// Lists the files under `dir`. With `empty_folders` a folder holding nothing is listed too, its path ending in '/',
+/// as Sigil's own folder reader does for layouts with profiles. Returns whether `dir` was read and holds nothing.
+fn list_recursive(dir: &Path, rel: &str, depth: u32, empty_folders: bool, out: &mut Vec<String>) -> bool {
     if depth == 0 {
-        return;
+        return false;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
     let mut entries: Vec<_> = rd.flatten().collect();
     entries.sort_by_key(|e| e.file_name());
+    let empty = entries.is_empty();
     for e in entries {
         let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
         let rel_path = format!("{rel}/{name}");
         let Ok(meta) = std::fs::metadata(e.path()) else { continue };
         if meta.is_file() {
             out.push(rel_path);
-        } else if meta.is_dir() {
-            list_recursive(&e.path(), &rel_path, depth - 1, out);
+        } else if meta.is_dir() && list_recursive(&e.path(), &rel_path, depth - 1, empty_folders, out) && empty_folders {
+            out.push(format!("{rel_path}/"));
         }
     }
+    empty
 }
 
-fn list_save_root(root: &Path, layout: &CStr) -> Vec<String> {
+fn list_save_root(fs: &FsCtx, layout: &CStr) -> Vec<String> {
+    let root = fs.root.as_path();
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {
         let mut names: Vec<String> = rd
@@ -443,7 +468,7 @@ fn list_save_root(root: &Path, layout: &CStr) -> Vec<String> {
     let top = layout_top(layout);
     let mut bases = vec![String::new()];
     if let Some(top) = &top {
-        if !is_dir(&root.join(top)) {
+        if !is_dir(&fs.path(top)) {
             let found = bases_below(root, top);
             if !found.is_empty() {
                 bases = found;
@@ -453,7 +478,7 @@ fn list_save_root(root: &Path, layout: &CStr) -> Vec<String> {
     for base in &bases {
         for sub in layout_subdirs(layout) {
             let rel = if base.is_empty() { sub.clone() } else { format!("{base}/{sub}") };
-            list_recursive(&root.join(&rel), &rel, SUBDIR_LIST_DEPTH, &mut out);
+            list_recursive(&fs.path(&rel), &rel, SUBDIR_LIST_DEPTH, top.is_some(), &mut out);
         }
     }
     out
@@ -461,13 +486,20 @@ fn list_save_root(root: &Path, layout: &CStr) -> Vec<String> {
 
 struct FsCtx {
     root: PathBuf,
+    sd_card: Option<PathBuf>,
+}
+
+impl FsCtx {
+    fn path(&self, rel: &str) -> PathBuf {
+        file_in(&self.root, self.sd_card.as_deref(), rel)
+    }
 }
 
 unsafe extern "C" fn open_cb(ctx: *mut c_void, rel: *const c_char) -> *mut ffi::sigil_io {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let ctx = &*(ctx as *const FsCtx);
         let rel = CStr::from_ptr(rel).to_str().ok()?;
-        let path = path_cstring(&ctx.root.join(rel))?;
+        let path = path_cstring(&ctx.path(rel))?;
         Some(ffi::sigil_io_open_file(path.as_ptr()))
     }));
     match r {
@@ -481,7 +513,7 @@ unsafe extern "C" fn write_cb(ctx: *mut c_void, rel: *const c_char, data: *const
         let ctx = &*(ctx as *const FsCtx);
         let rel = CStr::from_ptr(rel).to_str().ok()?;
         let bytes: &[u8] = if len == 0 { &[] } else { std::slice::from_raw_parts(data, len) };
-        crate::fsio::write_atomic(&ctx.root.join(rel), bytes).ok()
+        crate::fsio::write_atomic(&ctx.path(rel), bytes).ok()
     }));
     if matches!(r, Ok(Some(()))) {
         0
@@ -494,9 +526,22 @@ unsafe extern "C" fn remove_cb(ctx: *mut c_void, rel: *const c_char) -> c_int {
     let r = catch_unwind(AssertUnwindSafe(|| {
         let ctx = &*(ctx as *const FsCtx);
         let rel = CStr::from_ptr(rel).to_str().ok()?;
-        let path = ctx.root.join(rel.trim_end_matches('/'));
+        let path = ctx.path(rel.trim_end_matches('/'));
         let res = if rel.ends_with('/') { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
         res.ok()
+    }));
+    if matches!(r, Ok(Some(()))) {
+        0
+    } else {
+        -1
+    }
+}
+
+unsafe extern "C" fn make_dir_cb(ctx: *mut c_void, rel: *const c_char) -> c_int {
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        let ctx = &*(ctx as *const FsCtx);
+        let rel = CStr::from_ptr(rel).to_str().ok()?;
+        std::fs::create_dir_all(ctx.path(rel)).ok()
     }));
     if matches!(r, Ok(Some(()))) {
         0
@@ -535,7 +580,8 @@ impl Call {
 
         let (root, implied_profile) = save_base(&layout, &route.root);
         let root_c = path_cstring(&root)?;
-        let listing: Vec<CString> = list_save_root(&root, &layout).into_iter().filter_map(|p| CString::new(p).ok()).collect();
+        let fs = Box::new(FsCtx { root, sd_card: route.sd_card.clone() });
+        let listing: Vec<CString> = list_save_root(&fs, &layout).into_iter().filter_map(|p| CString::new(p).ok()).collect();
         let mut listing_ptrs: Vec<*const c_char> = listing.iter().map(|c| c.as_ptr()).collect();
         listing_ptrs.push(ptr::null());
 
@@ -563,7 +609,6 @@ impl Call {
         put(&mut result.n64_md5_n64, &id.n64_md5_n64);
 
         let profile = implied_profile.and_then(|p| CString::new(p).ok());
-        let fs = Box::new(FsCtx { root });
         Some(Call {
             layout_ptr: layout.as_ptr(),
             platform_ptr: platform.as_ptr(),
@@ -611,6 +656,7 @@ impl Call {
         r.write = Some(write_cb);
         r.write_ctx = &*self.fs as *const FsCtx as *mut c_void;
         r.remove = Some(remove_cb);
+        r.make_dir = Some(make_dir_cb);
         r
     }
 }
@@ -737,17 +783,17 @@ pub fn newest_mtime(route: &Route, id: &Identity, content_name: &str) -> Option<
     let members: &[ffi::sigil_save_member] = if u.members.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(u.members, u.member_count) } };
     let unkeyed: &[[c_char; ffi::SIGIL_SAVE_PATH_MAX]] = if u.unkeyed.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(u.unkeyed, u.unkeyed_count) } };
 
-    let root = &call.fs.root;
+    let fs = &call.fs;
     let own = members.iter().filter(|m| m.present != 0).map(|m| get(&m.path));
-    let newest = newest_of(root, own)
-        .or_else(|| newest_of(root, unkeyed.iter().map(|p| get(p))))
-        .or_else(|| newest_of(root, call.listing.iter().filter_map(|p| p.to_str().ok().map(str::to_string))));
+    let newest = newest_of(fs, own)
+        .or_else(|| newest_of(fs, unkeyed.iter().map(|p| get(p))))
+        .or_else(|| newest_of(fs, call.listing.iter().filter_map(|p| p.to_str().ok().map(str::to_string))));
     unsafe { ffi::sigil_save_unit_free(unit) };
     newest
 }
 
-fn newest_of(root: &Path, paths: impl IntoIterator<Item = String>) -> Option<std::time::SystemTime> {
-    paths.into_iter().filter_map(|p| std::fs::metadata(root.join(p)).ok()?.modified().ok()).max()
+fn newest_of(fs: &FsCtx, paths: impl IntoIterator<Item = String>) -> Option<std::time::SystemTime> {
+    paths.into_iter().filter(|p| !p.ends_with('/')).filter_map(|p| std::fs::metadata(fs.path(&p)).ok()?.modified().ok()).max()
 }
 
 #[cfg(test)]

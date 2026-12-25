@@ -28,7 +28,7 @@ fn a_clock_carts_identity_is_the_hash_of_its_save_ram_as_romm_computes_it() {
 
     let id = identify(&rom, "gb");
     assert_eq!(id.platform, "gb");
-    let route = Route { layout: "gambatte".into(), platform: "gb".into(), root: saves.clone(), options: vec![] };
+    let route = Route { layout: "gambatte".into(), platform: "gb".into(), root: saves.clone(), options: vec![], sd_card: None };
     let unit = collect(&route, &id, "Game.gb", None).expect("collect").expect("a unit: there is a save");
 
     assert_eq!(unit.identity_hash, md5_bytes(&sram), "RomM would hash the save RAM alone, the clock set aside");

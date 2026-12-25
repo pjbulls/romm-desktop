@@ -78,6 +78,9 @@ pub struct State {
     pub saves: BTreeMap<String, SaveRecord>,
     #[serde(default)]
     pub states: BTreeMap<String, StateRecord>,
+    /// Argosy's states that have been looked at, by the slot's state key.
+    #[serde(default)]
+    pub incoming_states: BTreeMap<String, IncomingState>,
     #[serde(default)]
     pub state_names: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -113,6 +116,16 @@ pub fn channel_key(rom_id: i64) -> String {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IncomingState {
+    /// Which server state it was.
+    pub source: String,
+    pub written: String,
+    /// The hash of the copy put in the slot, or empty if none was.
+    #[serde(default)]
+    pub local_hash: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChannelRecord {
     pub channel_id: String,
     pub rom_file_id: i64,
@@ -126,6 +139,10 @@ pub struct ChannelRecord {
     pub held_hardcore: bool,
     #[serde(default)]
     pub pending_hardcore: bool,
+    /// Where the held save lives, for a save folder the emulator's settings moved. What was held in one folder
+    /// says nothing about the save in another.
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 pub fn state_key(rom_id: i64, emulator: &str, name: &str) -> String {

@@ -3,15 +3,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::api::types::StateInfo;
+use crate::api::types::{StateBank, StateInfo};
 use crate::api::{RommClient, StateUpload};
+use crate::argosy_states::{self, Candidate, Here, Step};
 use crate::error::{Error, Result};
 use crate::profiles::SaveMode;
 use crate::report::{PendingConflict, TransferReport};
 use crate::retroarch;
 use crate::saves::{self, backup_file, conflict_name, md5_file, mtime_ns, CONFLICT_MARK};
-use crate::state::{save_key, state_key, LocalRom, State, StateRecord};
-use crate::sync::{ConflictPolicy, EmuEnv};
+use crate::state::{save_key, state_key, IncomingState, LocalRom, State, StateRecord};
+use crate::sync::{snapshots, ConflictPolicy, EmuEnv};
 
 #[derive(Debug, Clone)]
 pub struct StateOptions {
@@ -108,10 +109,17 @@ impl EmuEnv {
     fn state_destination(&self, name: &str) -> Result<PathBuf> {
         if let Some(l) = &self.retroarch {
             if l.sort_states_by_core || l.sort_states_by_content {
-                return Err(Error::msg(
-                    "RetroArch sorts save states into subfolders, so a new state can't be placed correctly. \
-                     Turn off Settings → Directory → Sort Save States into Folders, or play the game once to create it",
-                ));
+                // Sorted by core alone, a folder RetroArch has already made for this core is where it looks.
+                let made = self.core.as_deref().filter(|_| !l.sort_states_by_content)
+                    .map(|c| l.states.join(retroarch::core_dir_name(l, c)))
+                    .filter(|d| d.is_dir());
+                return made.map(|d| d.join(name)).ok_or_else(|| {
+                    Error::msg(
+                        "RetroArch sorts save states into subfolders, so a new state can't be placed correctly. \
+                         Save a state with this core once so that its folder exists, or turn off Settings → Directory → \
+                         Sort Save States into Folders",
+                    )
+                });
             }
         }
         let dir = self.states_dir().ok_or_else(|| Error::msg("this emulator has no save-state folder"))?;
@@ -176,6 +184,9 @@ struct Ctx<'a> {
 struct ServerStates {
     ours: BTreeMap<String, StateInfo>,
     others: BTreeMap<String, StateInfo>,
+    /// Argosy's state for each slot that has one, under the slot's name here. RetroArch only.
+    argosy: BTreeMap<String, Candidate>,
+    bank_unread: Option<String>,
 }
 
 impl ServerStates {
@@ -196,12 +207,24 @@ fn collision_conflict(rom: &LocalRom, name: &str, other: &StateInfo) -> PendingC
     }
 }
 
-async fn server_states(client: &RommClient, rom: &LocalRom, emu: &str) -> Result<ServerStates> {
+async fn server_states(client: &RommClient, db: &State, rom: &LocalRom, env: &EmuEnv) -> Result<ServerStates> {
     let mut out = ServerStates::default();
-    for s in client.list_states(rom.rom_id).await? {
-        if s.missing_from_fs || s.file_name.contains(CONFLICT_MARK) {
-            continue;
-        }
+    let emu = env.profile.id.as_str();
+    let mut all = client.list_states(rom.rom_id).await?;
+    all.retain(|s| !s.missing_from_fs && !s.file_name.contains(CONFLICT_MARK));
+    if let Some(core) = env.retroarch.as_ref().and(env.core.as_deref()) {
+        // Only a game with states from a channel can have any in a bank, so only then is the channel asked for.
+        let bank = if all.iter().any(StateInfo::is_channel_managed) {
+            snapshots::state_bank(client, db, rom).await.unwrap_or_else(|e| {
+                out.bank_unread = Some(e.to_string());
+                StateBank::new()
+            })
+        } else {
+            StateBank::new()
+        };
+        out.argosy = argosy_states::candidates(&all, &bank, core, &rom.stem);
+    }
+    for s in all {
         let side = if s.emulator.as_deref() == Some(emu) { &mut out.ours } else { &mut out.others };
         side.insert(s.file_name.clone(), s);
     }
@@ -222,12 +245,24 @@ pub async fn sync_states(
         return Ok(report);
     }
     let emu = env.profile.id.clone();
-    let server = server_states(client, rom, &emu).await?;
+    let server = server_states(client, db, rom, env).await?;
+    if let Some(why) = &server.bank_unread {
+        report.failed.push(format!("Argosy's save states on RomM couldn't be read: {why}"));
+    }
     let locals = local_states(env, rom, db);
-    let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).cloned().collect();
+    let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).chain(server.argosy.keys()).cloned().collect();
 
     let ctx = Ctx { client, backup_dir, rom, env, policy, opts, emu };
     for name in names {
+        match take_from_argosy(&ctx, db, &name, locals.get(&name), server.ours.get(&name), server.argosy.get(&name), &mut report).await {
+            Ok(true) => continue,
+            Ok(false) if !locals.contains_key(&name) && !server.ours.contains_key(&name) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                report.failed.push(format!("{name}: {e}"));
+                continue;
+            }
+        }
         if let (true, Some(other)) = (locals.contains_key(&name), server.collision(&name)) {
             report.conflicts.push(collision_conflict(rom, &name, other));
             continue;
@@ -290,6 +325,130 @@ async fn sync_one(
         Plan::Conflict => {
             let (path, h, s) = (local.expect("local"), hashed.as_ref().expect("local"), server.expect("server"));
             resolve_conflict(ctx, db, &LocalState { name, path, hashed: h }, s, None, report).await?;
+        }
+    }
+    Ok(())
+}
+
+fn here<'a>(hashed: Option<&'a Hashed>, modified: &'a str) -> Option<Here<'a>> {
+    hashed.map(|h| Here { hash: &h.hash, modified })
+}
+
+fn modified_of(path: Option<&PathBuf>) -> Option<String> {
+    path.and_then(|p| std::fs::metadata(p).ok()?.modified().ok()).map(saves::iso)
+}
+
+/// Remembers that Argosy's state `found` has been looked at, keeping what the slot was last given.
+fn note_argosy(db: &mut State, key: &str, found: &Candidate) {
+    let local_hash = db.incoming_states.get(key).map(|s| s.local_hash.clone()).unwrap_or_default();
+    db.incoming_states.insert(key.to_string(), IncomingState { source: found.source(), written: found.written.clone(), local_hash });
+}
+
+/// Deals with what Argosy holds for a slot. `true` when that settles the slot, so the ordinary rules are not applied.
+async fn take_from_argosy(
+    ctx: &Ctx<'_>,
+    db: &mut State,
+    name: &str,
+    local: Option<&PathBuf>,
+    ours: Option<&StateInfo>,
+    found: Option<&Candidate>,
+    report: &mut StateReport,
+) -> Result<bool> {
+    let key = state_key(ctx.rom.rom_id, &ctx.emu, name);
+    if found.is_none() && !db.incoming_states.contains_key(&key) {
+        return Ok(false);
+    }
+    if saves::safe_component(name).is_none() {
+        return Ok(false);
+    }
+    let base = db.states.get(&key).cloned();
+    let hashed = local.map(|p| hash_local(p, base.as_ref())).transpose()?;
+    let modified = modified_of(local).unwrap_or_default();
+    let step = |db: &State| argosy_states::step(here(hashed.as_ref(), &modified), ours, base.as_ref(), found, db.incoming_states.get(&key));
+
+    let mut next = step(db);
+    if let (Step::Stale, Some(found)) = (next, found) {
+        note_argosy(db, &key, found);
+        next = step(db);
+    }
+    let slot = local.zip(hashed.as_ref()).map(|(p, h)| (p.as_path(), h));
+    match next {
+        Step::Pass | Step::Stale => return Ok(false),
+        Step::Keep => report.unchanged += 1,
+        Step::TakeOurs => adopt_server(ctx, db, name, ours.expect("step implies ours"), slot, None, report).await?,
+        Step::Apply => place_argosy_state(ctx, db, name, found.expect("step implies found"), ours, slot, report).await?,
+        Step::Conflict => {
+            let found = found.expect("step implies found");
+            match ctx.policy {
+                ConflictPolicy::Ask => report.conflicts.push(PendingConflict {
+                    rom_id: ctx.rom.rom_id,
+                    file_name: name.to_string(),
+                    server_updated_at: Some(found.info.updated_at.clone()).filter(|u| !u.is_empty()),
+                    reason: Some("Argosy has a newer state for this slot, and the one here has changed too".into()),
+                }),
+                ConflictPolicy::DeviceWins => {
+                    note_argosy(db, &key, found);
+                    return Ok(false);
+                }
+                ConflictPolicy::ServerWins => place_argosy_state(ctx, db, name, found, ours, slot, report).await?,
+                ConflictPolicy::KeepBoth => {
+                    let (path, h) = slot.expect("a conflict implies a local state");
+                    let archive = conflict_name(name);
+                    upload(ctx, db, &LocalState { name, path, hashed: h }, None, Some(&archive), report).await?;
+                    if report.skipped.last().map(String::as_str) != Some(name) {
+                        place_argosy_state(ctx, db, name, found, ours, slot, report).await?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Writes Argosy's state into the slot, keeping a copy of what it replaces. The slot is then not uploaded until
+/// something here changes it.
+async fn place_argosy_state(
+    ctx: &Ctx<'_>,
+    db: &mut State,
+    name: &str,
+    found: &Candidate,
+    ours: Option<&StateInfo>,
+    local: Option<(&Path, &Hashed)>,
+    report: &mut StateReport,
+) -> Result<()> {
+    if found.info.file_size_bytes > ctx.opts.max_bytes {
+        report.skipped.push(name.to_string());
+        return Ok(());
+    }
+    let key = state_key(ctx.rom.rom_id, &ctx.emu, name);
+    let target = match local {
+        Some((p, _)) => p.to_path_buf(),
+        None => ctx.env.state_destination(name)?,
+    };
+    let tmp = temp_path(&target);
+    ctx.client.download_state(found.info.id, &tmp, &mut |_, _| {}).await?;
+    if std::fs::metadata(&tmp)?.len() == 0 {
+        let _ = std::fs::remove_file(&tmp);
+        note_argosy(db, &key, found);
+        report.skipped.push(name.to_string());
+        return Ok(());
+    }
+    if local.map(|(_, here)| md5_file(&tmp).map(|h| h == here.hash)).transpose()? == Some(true) {
+        let _ = std::fs::remove_file(&tmp);
+        report.unchanged += 1;
+    } else {
+        if target.is_file() {
+            backup_file(&target, &saves::backup_dir_for(ctx.backup_dir, &ctx.emu).join("states"), name)?;
+        }
+        crate::fsio::rename_durable(&tmp, &target)?;
+        report.downloaded.push(name.to_string());
+    }
+    let h = hash_local(&target, None)?;
+    db.incoming_states.insert(key.clone(), IncomingState { source: found.source(), written: found.written.clone(), local_hash: h.hash.clone() });
+    match ours {
+        Some(ours) => record(db, &key, ours, &h),
+        None => {
+            db.states.remove(&key);
         }
     }
     Ok(())
@@ -497,39 +656,63 @@ pub struct StateView {
     pub status: StateStatus,
 }
 
+/// How a slot this app holds on both sides is shown.
+fn ordinary_status(plan: Plan, server: Option<&StateInfo>) -> StateStatus {
+    match plan {
+        Plan::Unchanged | Plan::Forget => StateStatus::InSync,
+        Plan::Update if server.is_some_and(StateInfo::is_channel_managed) => StateStatus::Managed,
+        Plan::Update | Plan::Upload => StateStatus::LocalNewer,
+        Plan::Download => StateStatus::ServerNewer,
+        Plan::Verify => StateStatus::Unverified,
+        Plan::Conflict => StateStatus::Conflict,
+    }
+}
+
 pub async fn overview(client: Option<&RommClient>, db: &State, rom: &LocalRom, env: &EmuEnv) -> Result<Vec<StateView>> {
     if env.profile.states.is_none() {
         return Ok(vec![]);
     }
     let emu = env.profile.id.clone();
     let server = match client {
-        Some(c) => server_states(c, rom, &emu).await?,
+        Some(c) => server_states(c, db, rom, env).await?,
         None => ServerStates::default(),
     };
     let locals = local_states(env, rom, db);
-    let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).cloned().collect();
+    let names: BTreeSet<String> = server.ours.keys().chain(locals.keys()).chain(server.argosy.keys()).cloned().collect();
     let mut out = Vec::new();
     for name in names {
-        let base = db.states.get(&state_key(rom.rom_id, &emu, &name));
+        let key = state_key(rom.rom_id, &emu, &name);
+        let base = db.states.get(&key);
         let local = locals.get(&name);
         let hashed = local.map(|p| hash_local(p, base)).transpose()?;
         let srv = server.ours.get(&name);
-        let status = match (local.is_some(), client.is_some() && srv.is_some()) {
-            (true, false) if server.collision(&name).is_some() => StateStatus::Conflict,
-            (true, false) => StateStatus::LocalOnly,
-            (false, _) => StateStatus::ServerOnly,
-            (true, true) => match plan(hashed.as_ref().map(|h| h.hash.as_str()), srv, base) {
-                Plan::Unchanged | Plan::Forget => StateStatus::InSync,
-                Plan::Update if srv.is_some_and(StateInfo::is_channel_managed) => StateStatus::Managed,
-                Plan::Update | Plan::Upload => StateStatus::LocalNewer,
-                Plan::Download => StateStatus::ServerNewer,
-                Plan::Verify => StateStatus::Unverified,
-                Plan::Conflict => StateStatus::Conflict,
+        let found = server.argosy.get(&name);
+        let modified = modified_of(local).unwrap_or_default();
+        let local_here = here(hashed.as_ref(), &modified);
+        let seen = db.incoming_states.get(&key).filter(|_| client.is_some());
+        let argosy = match argosy_states::step(local_here, srv, base, found, seen) {
+            Step::Stale => argosy_states::holding(local_here, srv, base, seen),
+            step => step,
+        };
+        // Argosy's state is shown for a slot that would take it, or has a real disagreement with it.
+        let shown = found.filter(|_| matches!(argosy, Step::Apply | Step::Conflict)).map(|f| &f.info);
+        if local.is_none() && srv.is_none() && shown.is_none() {
+            continue;
+        }
+        let status = match argosy {
+            Step::Apply if local.is_none() => StateStatus::ServerOnly,
+            Step::Apply | Step::TakeOurs => StateStatus::ServerNewer,
+            Step::Conflict => StateStatus::Conflict,
+            Step::Keep => StateStatus::InSync,
+            Step::Stale | Step::Pass => match (local.is_some(), client.is_some() && srv.is_some()) {
+                (true, false) if server.collision(&name).is_some() => StateStatus::Conflict,
+                (true, false) => StateStatus::LocalOnly,
+                (false, _) => StateStatus::ServerOnly,
+                (true, true) => ordinary_status(plan(hashed.as_ref().map(|h| h.hash.as_str()), srv, base), srv),
             },
         };
-        let local_modified = local
-            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
-            .map(crate::saves::iso);
+        let local_modified = modified_of(local);
+        let srv = shown.or(srv);
         out.push(StateView {
             name,
             local_size: hashed.as_ref().map(|h| h.size),

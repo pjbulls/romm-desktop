@@ -90,7 +90,60 @@ fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
         ("rpcs3", "ps3") => ("rpcs3", vec![]),
         _ => return None,
     };
-    Some(Route { layout: layout.into(), platform, root, options })
+    let sd_card = (layout == "azahar").then(|| azahar_sd_card(&root, env.xdg_config.as_deref())).flatten();
+    Some(Route { layout: layout.into(), platform, root, options, sd_card })
+}
+
+fn azahar_config_candidates(root: &Path, xdg_config: Option<&Path>) -> Vec<PathBuf> {
+    const FILE: &str = "qt-config.ini";
+    if root.components().any(|c| c.as_os_str() == ".var") {
+        let app = root.parent().and_then(Path::parent);
+        return app.map(|a| a.join("config/azahar-emu").join(FILE)).into_iter().collect();
+    }
+    let own = Some(root.join("config").join(FILE));
+    [own, xdg_config.map(|c| c.join("azahar-emu").join(FILE))].into_iter().flatten().collect()
+}
+
+/// A value as Qt's INI writer leaves it: maybe quoted, with backslash escapes.
+fn qt_string(value: &str) -> String {
+    let value = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(value);
+    let mut out = String::new();
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('x') => {
+                let mut code = 0u32;
+                while let Some(d) = chars.peek().and_then(|d| d.to_digit(16)) {
+                    code = code.saturating_mul(16).saturating_add(d);
+                    chars.next();
+                }
+                out.extend(char::from_u32(code));
+            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// The SD card folder Azahar is set to use instead of its own `sdmc/`, from `[Data Storage]` in its
+/// `qt-config.ini`. A key whose `\default` twin is `true` holds its default, whatever it says.
+fn azahar_sd_card(root: &Path, xdg_config: Option<&Path>) -> Option<PathBuf> {
+    let text = azahar_config_candidates(root, xdg_config).iter().find_map(|p| read(p))?;
+    let map = ini_section(&text, "Data%20Storage");
+    let set = |key: &str| {
+        let by_default = map.get(&format!("{key}\\default")).is_some_and(|v| v == "true");
+        map.get(key).filter(|_| !by_default).map(|v| qt_string(v))
+    };
+    if set("use_custom_storage")? != "true" {
+        return None;
+    }
+    let dir = PathBuf::from(set("sdmc_directory")?);
+    dir.is_absolute().then_some(dir)
 }
 
 pub fn ini_section(text: &str, section: &str) -> BTreeMap<String, String> {
@@ -172,7 +225,7 @@ fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: Str
 
     if is_unit_core(&platform, &core) {
         let options = retroarch::core_options(layout, &core);
-        let mk = |root: &Path| Route { layout: core.clone(), platform: platform.clone(), root: root.to_path_buf(), options: options.clone() };
+        let mk = |root: &Path| Route { layout: core.clone(), platform: platform.clone(), root: root.to_path_buf(), options: options.clone(), sd_card: None };
         let existing: Vec<&PathBuf> = dirs.iter().filter(|d| d.is_dir()).collect();
         let root = if existing.len() > 1 {
             existing
@@ -188,7 +241,10 @@ fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: Str
 
     let exts = env.profile.saves.as_ref().map(|r| r.extensions.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| vec!["srm".into()]);
     let (path, exists) = match retroarch::find_raw_save(layout, &rom.stem, &exts) {
-        Some(p) => (p, true),
+        Some(p) => {
+            let holds_data = std::fs::metadata(&p).map_or(true, |m| m.len() > 0);
+            (p, holds_data)
+        }
         None => (dirs[0].join(format!("{}.{}", rom.stem, exts[0])), false),
     };
     Some(Plan { label: core, kind: Kind::Raw { path, exists }, content_name })
@@ -281,6 +337,45 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = plan(&env("ppsspp", t.path()), &rom("Daxter (USA)", "psp"), &Identity::default()).unwrap();
         assert_eq!(p.content_name, "Daxter (USA).rom");
+    }
+
+    fn azahar_card(config: &str, root: &Path) -> Option<PathBuf> {
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::write(root.join("config/qt-config.ini"), config).unwrap();
+        let p = plan(&env("azahar", root), &rom("Zelda", "3ds"), &Identity::default()).unwrap();
+        unit_route(&p).sd_card.clone()
+    }
+
+    #[test]
+    fn azahars_custom_sd_card_folder_is_used_only_when_it_is_switched_on() {
+        let t = tempfile::tempdir().unwrap();
+        let card = t.path().join("my card");
+        let ini = |switch: &str, switch_default: &str, dir_default: &str| {
+            format!(
+                "[Data%20Storage]\nuse_custom_storage\\default={switch_default}\nuse_custom_storage={switch}\n\
+                 sdmc_directory\\default={dir_default}\nsdmc_directory=\"{}\"\n",
+                card.to_string_lossy().replace('\\', "\\\\")
+            )
+        };
+        assert_eq!(azahar_card(&ini("true", "false", "false"), t.path()), Some(card.clone()));
+        assert_eq!(azahar_card(&ini("false", "false", "false"), t.path()), None, "switched off");
+        assert_eq!(azahar_card(&ini("true", "true", "false"), t.path()), None, "a default switch is off");
+        assert_eq!(azahar_card(&ini("true", "false", "true"), t.path()), None, "a default folder is no folder");
+        assert_eq!(azahar_card("[Renderer]\nresolution_factor=2\n", t.path()), None);
+    }
+
+    #[test]
+    fn azahars_config_is_looked_for_where_each_kind_of_install_keeps_it() {
+        let cfg = Path::new("/home/u/.config");
+        let found = |root: &str| azahar_config_candidates(Path::new(root), Some(cfg));
+        assert_eq!(
+            found("/home/u/.local/share/azahar-emu"),
+            [PathBuf::from("/home/u/.local/share/azahar-emu/config/qt-config.ini"), cfg.join("azahar-emu/qt-config.ini")]
+        );
+        assert_eq!(
+            found("/home/u/.var/app/org.azahar_emu.Azahar/data/azahar-emu"),
+            [PathBuf::from("/home/u/.var/app/org.azahar_emu.Azahar/config/azahar-emu/qt-config.ini")]
+        );
     }
 
     #[test]
@@ -411,6 +506,21 @@ mod tests {
         match p.kind {
             Kind::Raw { path, exists } => {
                 assert_eq!(path, t.path().join("saves/Zelda.srm"));
+                assert!(!exists);
+            }
+            k => panic!("{k:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_raw_save_counts_as_no_save_but_keeps_its_place() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("saves/Snes9x")).unwrap();
+        std::fs::write(t.path().join("saves/Snes9x/Zelda.srm"), "").unwrap();
+        let p = plan(&env("retroarch", t.path()), &rom("Zelda", "snes"), &Identity::default()).unwrap();
+        match p.kind {
+            Kind::Raw { path, exists } => {
+                assert_eq!(path, t.path().join("saves/Snes9x/Zelda.srm"));
                 assert!(!exists);
             }
             k => panic!("{k:?}"),

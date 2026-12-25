@@ -388,6 +388,17 @@ pub struct Snapshot {
     pub created_at: Option<String>,
     #[serde(default)]
     pub save: Option<SnapshotSave>,
+    #[serde(default)]
+    pub states: StateBank,
+}
+
+/// The save states a snapshot carries, by core and then by slot (`auto`, `0`, `1`…).
+pub type StateBank = std::collections::BTreeMap<String, std::collections::BTreeMap<String, BankedState>>;
+
+/// A banked state is an ordinary state, which `/api/states` also lists under this id.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BankedState {
+    pub id: i64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

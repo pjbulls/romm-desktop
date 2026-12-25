@@ -16,7 +16,7 @@ use crate::unit::{self, Identity};
 use crate::xbox;
 
 #[path = "snapshot_sync.rs"]
-mod snapshots;
+pub(crate) mod snapshots;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -200,6 +200,7 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
             }))
         }
         Kind::Unit(route) => {
+            sd_card_present(route)?;
             ensure_identified(route, id, rom)?;
             let Some(u) = unit::collect(route, id, &plan.content_name, sigil_state)? else { return Ok(None) };
             let modified = unit::newest_mtime(route, id, &plan.content_name).unwrap_or_else(SystemTime::now);
@@ -383,7 +384,21 @@ pub(crate) struct Placed {
     pub(crate) marked: bool,
 }
 
+fn sd_card_present(route: &unit::Route) -> Result<()> {
+    match route.missing_sd_card() {
+        Some(dir) => Err(Error::msg(format!(
+            "Azahar is set to keep its SD card in {}, which isn't there, so its saves were left alone. \
+             Connect that drive or change the folder in Azahar, then sync again",
+            dir.display()
+        ))),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn precheck(plan: &Plan) -> Result<()> {
+    if let Kind::Unit(route) = &plan.kind {
+        sd_card_present(route)?;
+    }
     if let Kind::Xbox { image, .. } = &plan.kind {
         xbox::check_writable(image).map_err(|e| Error::msg(format!("the server's save was not applied: {e}. Close xemu and sync again")))?;
     }
@@ -632,6 +647,9 @@ impl<'a> Syncer<'a> {
                     )));
                 }
                 let fname = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if *exists && body.is_empty() {
+                    return Err(Error::msg("the server's save is empty, so it wasn't applied over the one on this device"));
+                }
                 if *exists {
                     saves::backup_file(path, &backup, &fname)?;
                 }
@@ -664,7 +682,9 @@ impl<'a> Syncer<'a> {
     async fn download_legacy(&mut self, cx: &Cx<'_>, plan: &Plan, route: &unit::Route, bundle: LegacyBundle<'_>, report: &mut SyncReport) -> Result<()> {
         let LegacyBundle { save_id, bytes, hash: legacy_hash } = bundle;
         let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
-        saves::unpack_bundle(bytes, &cx.env.data_root, &backup)?;
+        sd_card_present(route)?;
+        let dest = |rel: &str| unit::file_in(&cx.env.data_root, route.sd_card.as_deref(), rel);
+        saves::unpack_bundle_with(bytes, dest, &backup)?;
         let converted = if ensure_identified(route, cx.id, cx.rom).is_ok() { unit::collect(route, cx.id, &plan.content_name, None)? } else { None };
         let Some(u) = converted else {
             self.remember_download(cx, &plan.label, legacy_hash, save_id, None, false);

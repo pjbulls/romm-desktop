@@ -145,7 +145,7 @@ fn body_text(r: &Request) -> String {
 }
 
 fn psp_route(root: &Path) -> Route {
-    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![] }
+    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None }
 }
 
 #[tokio::test]
@@ -533,7 +533,7 @@ impl Dc {
         write(&self.t.path().join("ra"), "saves/vmu_save_A1.bin", vmu);
     }
     fn key(&self) -> String {
-        Route { layout: "flycast".into(), platform: "dreamcast".into(), root: self.t.path().join("ra/saves"), options: vec![] }.state_key()
+        Route { layout: "flycast".into(), platform: "dreamcast".into(), root: self.t.path().join("ra/saves"), options: vec![], sd_card: None }.state_key()
     }
 }
 
@@ -1954,6 +1954,7 @@ fn holding(st: &mut State, snapshot_id: i64, hash: &str) {
             held_identity_hash: Some(hash.into()),
             held_hardcore: false,
             pending_hardcore: false,
+            location: None,
         },
     );
 }
@@ -3370,4 +3371,157 @@ async fn a_failed_hardcore_push_is_retried_as_a_plain_hardcore_push() {
 #[tokio::test]
 async fn a_failed_hardcore_push_is_remembered_by_both_engines_and_retried_as_hardcore_by_a_device_that_holds_the_channel() {
     assert_retry_pushes_cleanly(Start::HoldingTheChannel, true).await;
+}
+
+#[tokio::test]
+async fn an_empty_save_file_is_refilled_from_the_server_not_pushed() {
+    let server = snapshot_server().await;
+    mock_rom_7(&server).await;
+    let good = saves::md5_bytes(b"GOOD PROGRESS");
+    mock_channels(&server, vec![channel_json(Some(snap_json(5, &good, false)), false)]).await;
+    mock_get_snapshot(&server, snap_json(5, &good, false)).await;
+    mock_save_content(&server, 55, b"GOOD PROGRESS".to_vec()).await;
+    let t = tempfile::tempdir().unwrap();
+    let (env, srm) = snes_game(t.path(), b"");
+    let mut st = State::default();
+    holding(&mut st, 5, &good);
+
+    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
+    assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty(), "{rep:?}");
+    assert_eq!(std::fs::read(&srm).unwrap(), b"GOOD PROGRESS");
+}
+
+#[tokio::test]
+async fn an_empty_current_save_is_not_applied_and_the_good_one_is_pushed_over_it() {
+    let server = snapshot_server().await;
+    mock_rom_7(&server).await;
+    let (good, empty) = (saves::md5_bytes(b"GOOD PROGRESS"), saves::md5_bytes(b""));
+    mock_channels(&server, vec![channel_json(Some(snap_json(6, &empty, false)), false)]).await;
+    mock_get_snapshot(&server, snap_json(6, &empty, false)).await;
+    mock_push_ok(&server, snap_json(7, &good, false)).await;
+    let t = tempfile::tempdir().unwrap();
+    let (env, srm) = snes_game(t.path(), b"GOOD PROGRESS");
+    let mut st = State::default();
+    holding(&mut st, 5, &good);
+    let bak = t.path().join("bak");
+
+    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &bak).await;
+    assert_eq!(std::fs::read(&srm).unwrap(), b"GOOD PROGRESS", "{rep:?}");
+    assert!(rep.downloaded.is_empty() && rep.failed.is_empty(), "{rep:?}");
+
+    run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &bak).await;
+    let pushes = reqs(&server, "POST", "/api/snapshots").await;
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(manifest_of(&pushes[0])["expected_current_id"], json!(6));
+}
+
+#[tokio::test]
+async fn an_empty_save_file_is_not_offered_to_an_older_server() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"SYSTEM": {"VERSION": "5.4.1"}}))).mount(&server).await;
+    mock_negotiate(&server, vec![]).await;
+    mock_complete(&server).await;
+    let t = tempfile::tempdir().unwrap();
+    let (env, _) = snes_game(t.path(), b"");
+
+    let mut st = State::default();
+    run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::KeepBoth, None, &t.path().join("bak")).await;
+    let asked = reqs(&server, "POST", "/api/sync/negotiate").await;
+    let body: Value = serde_json::from_slice(&asked[0].body).unwrap();
+    assert_eq!(body["saves"], json!([]));
+}
+
+#[tokio::test]
+async fn an_empty_save_file_of_a_unit_core_is_not_pushed() {
+    let chip = gba_chip();
+    let hash = saves::md5_bytes(&chip);
+    let t = tempfile::tempdir().unwrap();
+    let r = rom_file(&t.path().join("roms"), "Pokemon Emerald.gba", "gba");
+    let ra = t.path().join("ra");
+    write(&ra, "saves/Pokemon Emerald.srm", b"");
+    let server = snapshot_server().await;
+    mock_gba_rom_7(&server).await;
+    let mut snap = snap_json(5, &hash, false);
+    snap["save"]["file_name"] = json!("save.sram");
+    snap["save"]["format"] = json!("neutral");
+    mock_channels(&server, vec![channel_json(Some(snap.clone()), false)]).await;
+    mock_get_snapshot(&server, snap).await;
+    mock_save_content(&server, 55, chip.clone()).await;
+    let env = retroarch_env(&ra, "gpsp");
+    let mut st = State::default();
+    with_identity(&mut st, &r, gba_sram_identity());
+    holding(&mut st, 5, &hash);
+
+    let c = client(&server);
+    let bak = t.path().join("bak");
+    let rep = syncer(&c, &mut st, &bak, ConflictPolicy::Ask).sync_rom(&r, &env, None).await.unwrap();
+    assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty(), "{rep:?}");
+    assert_eq!(&std::fs::read(ra.join("saves/Pokemon Emerald.srm")).unwrap()[..chip.len()], &chip[..], "{rep:?}");
+}
+
+fn azahar_with_card(t: &Path, card: &Path) -> (EmuEnv, PathBuf) {
+    let data = t.join("azahar-emu");
+    write(&data, "config/qt-config.ini", format!(
+        "[Data%20Storage]\nuse_custom_storage=true\nsdmc_directory={}\n",
+        card.to_string_lossy().replace('\\', "/")
+    ).as_bytes());
+    (standalone_env("azahar", &data), data)
+}
+
+fn three_ds_identity() -> Identity {
+    Identity { platform: "3ds".into(), title_id: "000400000017C400".into(), save_id: "00040000/0017c400".into(), ..Default::default() }
+}
+
+#[tokio::test]
+async fn a_custom_sd_card_that_is_not_there_stops_the_games_saves_syncing() {
+    let server = snapshot_server().await;
+    let t = tempfile::tempdir().unwrap();
+    let r = rom_file(&t.path().join("roms"), "Game.3ds", "3ds");
+    let (env, data) = azahar_with_card(t.path(), &t.path().join("unplugged"));
+    azahar_sdmc(&data);
+    let mut st = State::default();
+    with_identity(&mut st, &r, three_ds_identity());
+
+    let c = client(&server);
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::DeviceWins).sync_rom(&r, &env, None).await.unwrap();
+    assert!(rep.failed.iter().any(|f| f.contains("isn't there")), "{rep:?}");
+    assert!(reqs(&server, "GET", "/api/channels").await.is_empty());
+    assert!(!t.path().join("unplugged").exists());
+}
+
+#[tokio::test]
+async fn what_was_held_in_the_usual_folder_is_not_taken_to_describe_a_moved_one() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rom_file(&t.path().join("roms"), "Game.3ds", "3ds");
+    let card = t.path().join("card");
+    let (env, _) = azahar_with_card(t.path(), &card);
+    write(&card, "Nintendo 3DS/00000000000000000000000000000000/00000000000000000000000000000000/title/00040000/0017c400/data/00000001/save.bin", b"OLD ON THE CARD");
+    let synced = saves::md5_bytes(b"WHAT THE USUAL FOLDER HELD");
+    let server = snapshot_server().await;
+    mock_rom_7_on(&server, "3ds", "Game.3ds").await;
+    mock_channels(&server, vec![channel_json(Some(snap_json(5, &synced, false)), false)]).await;
+    let mut st = State::default();
+    with_identity(&mut st, &r, three_ds_identity());
+    holding(&mut st, 5, &synced);
+
+    let c = client(&server);
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::Ask).sync_rom(&r, &env, None).await.unwrap();
+    assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty(), "{rep:?}");
+    assert_eq!(rep.conflicts.len(), 1, "{rep:?}");
+}
+
+#[tokio::test]
+async fn a_save_romm_says_its_core_cannot_read_is_reported_and_not_taken_as_synced() {
+    let server = snapshot_server().await;
+    mock_rom_7(&server).await;
+    mock_channels(&server, vec![]).await;
+    mock_push_once(&server, 422, json!({"detail": "Zelda.srm isn't a snes9x save: unsupported format"})).await;
+    let t = tempfile::tempdir().unwrap();
+    let (env, srm) = snes_game(t.path(), b"ODD");
+
+    let mut st = State::default();
+    let rep = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
+    assert!(rep.failed.iter().any(|f| f.contains("isn't a snes9x save")), "{rep:?}");
+    assert!(st.channels.is_empty(), "nothing is held, so the next sync tries again");
+    assert_eq!(std::fs::read(srm).unwrap(), b"ODD");
 }

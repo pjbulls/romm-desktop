@@ -88,8 +88,9 @@ has the whole list. What reached this repo:
   zipped. Sigil reads a pak's slot, a VMU's port and a cartridge volume from the stored name, so restore is passed
   the server's `file_name` as `unit_name`, and a slot upload keeps a name for a non-default place instead of the game's
   (`neutral::names_a_place`). A state from the old pin still reads as unchanged.
-* **Not taken up yet:** `rename` (all-or-nothing restore), `make_dir` with empty folders in the listing (profile
-  layouts; Mario Kart 7 on 3DS wants its two), `sigil_extract_discs` for `game_ids`, `other_ids` and companions.
+* **Empty folders** travel on profile layouts (Mario Kart 7 on 3DS wants its two): `unit.rs` lists them with a
+  trailing `/`, as `sigil_save_folder_open` does, and restore makes them through `make_dir`.
+* **Not taken up yet:** `rename` (all-or-nothing restore), `sigil_extract_discs` for `game_ids`, `other_ids` and companions.
   Saturn and Sega CD discs are now identified by product number.
 
 ## What is still mirrored by hand
@@ -110,6 +111,10 @@ and `sync.rs`. They are small, but they can drift. When bumping the pin, compare
   N64 and Dreamcast through the same rule; it also fails if the vendored Sigil stops spelling a name RomM expects.
   After a RomM change to those rules, regenerate the cases with `tests/tools/romm_neutral_oracle.py`
   (its docstring has the command), and look at what fails.
+  RomM's 5.5.3 rules (not released when recorded) drop the member names and refuse only an empty unit, or one for
+  FDS or arcade. The port stays at 5.5.2's rules, which are stricter, so the names still pass both; the same test
+  file checks that. 5.5.3 also refuses (422) a one-file native save that the named core can't read, which is shown
+  to the person as RomM words it.
 * The standalone layout ids and the settings read for them (`Card1Type`, `SlotA`, `Slot1_Filename`, ...).
 * The `emulator` label rule (`toServerEmulator`): core name for RetroArch, emulator id otherwise.
 * Whether Argosy still runs Sigil unmanaged, and how it claims unowned saves (`claimNewSaves`).

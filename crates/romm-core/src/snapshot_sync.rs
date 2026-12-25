@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::types::StateBank;
 use crate::neutral;
 use crate::report::PendingConflict;
 use crate::state::{channel_key, ChannelRecord, DEFAULT_CHANNEL};
@@ -122,7 +123,21 @@ fn native_shape(bytes: &[u8]) -> &'static str {
     if in_folder { "FOLDER" } else { "MULTI" }
 }
 
+fn moved_location(plan: &Plan) -> Option<String> {
+    match &plan.kind {
+        Kind::Unit(r) if r.sd_card.is_some() => Some(r.state_key()),
+        _ => None,
+    }
+}
+
+fn is_empty_save(s: &SnapshotSave) -> bool {
+    s.content_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&saves::md5_bytes(b"")))
+}
+
 fn save_hashes(s: &SnapshotSave) -> Option<Hashes> {
+    if is_empty_save(s) {
+        return None;
+    }
     let content = s.content_hash.clone().filter(|h| !h.is_empty())?;
     Some(Hashes { identity: s.identity_hash.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| content.clone()), content })
 }
@@ -155,6 +170,26 @@ pub(crate) fn known_form(plain: Hashes, marked: impl FnOnce() -> Option<Hashes>,
 
 fn newest_first(c: &Channel) -> String {
     c.current.as_ref().and_then(|s| s.created_at.clone()).unwrap_or_default()
+}
+
+/// The channel a game syncs with: the one it synced with last, else the user's own default one.
+fn sync_target<'c>(channels: &'c [Channel], stored: Option<&ChannelRecord>) -> Option<&'c Channel> {
+    stored
+        .and_then(|s| channels.iter().find(|c| c.id == s.channel_id))
+        .or_else(|| channels.iter().filter(|c| c.is_own && c.label.eq_ignore_ascii_case(DEFAULT_CHANNEL)).max_by_key(|c| newest_first(c)))
+}
+
+/// The save states banked in the current snapshot of the channel this game syncs with.
+pub(crate) async fn state_bank(client: &RommClient, db: &State, rom: &LocalRom) -> Result<StateBank> {
+    if !client.capabilities().await?.snapshots {
+        return Ok(StateBank::new());
+    }
+    let files = client.rom_files(rom.rom_id).await?;
+    let launched = rom.launch_path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let Some(file) = channel_file(&files, launched.as_deref()) else { return Ok(StateBank::new()) };
+    let channels = client.channels(&[file.id]).await?;
+    let stored = db.channels.get(&channel_key(rom.rom_id)).filter(|c| c.rom_file_id == file.id);
+    Ok(sync_target(&channels, stored).and_then(|c| c.current.as_ref()).map(|s| s.states.clone()).unwrap_or_default())
 }
 
 struct View {
@@ -236,16 +271,14 @@ impl<'a> Syncer<'a> {
 
         let channels = self.client.channels(&[file.id]).await?;
         let stored = self.state.channels.get(&channel_key(rom_id)).filter(|c| c.rom_file_id == file.id).cloned();
-        let found = stored
-            .as_ref()
-            .and_then(|s| channels.iter().find(|c| c.id == s.channel_id))
-            .or_else(|| channels.iter().filter(|c| c.is_own && c.label.eq_ignore_ascii_case(DEFAULT_CHANNEL)).max_by_key(|c| newest_first(c)));
+        let location = moved_location(plan);
+        let found = sync_target(&channels, stored.as_ref());
         let view = View {
             file_id: file.id,
             channel_id: found.map_or_else(|| uuid::Uuid::new_v4().to_string(), |c| c.id.clone()),
             is_new: found.is_none(),
             current: found.and_then(|c| c.current.clone()),
-            held: stored.filter(|s| found.is_some_and(|c| c.id == s.channel_id)),
+            held: stored.filter(|s| found.is_some_and(|c| c.id == s.channel_id) && s.location == location),
         };
 
         let local = cx.local;
@@ -271,7 +304,7 @@ impl<'a> Syncer<'a> {
             (_, h) => (h, false),
         };
         let held = held.or_else(|| {
-            if self.state.channels.contains_key(&channel_key(rom_id)) {
+            if location.is_some() || self.state.channels.contains_key(&channel_key(rom_id)) {
                 return None;
             }
             seed_held(last_synced.as_deref()?, current.as_ref(), local_h.as_ref())
@@ -388,7 +421,7 @@ impl<'a> Syncer<'a> {
         precheck(plan)?;
         readable_save(plan, listed.save.as_ref())?;
         let snap = self.client.snapshot(listed.id, self.device_id, true).await?;
-        let Some(save) = &snap.save else {
+        let Some(save) = snap.save.as_ref().filter(|s| !is_empty_save(s)) else {
             self.record(cx, plan, view, &snap, None, false);
             return Ok(());
         };
@@ -461,6 +494,7 @@ impl<'a> Syncer<'a> {
             held_identity_hash: hashes.as_ref().map(|h| h.identity.clone()),
             held_hardcore: snap.is_hardcore || marked,
             pending_hardcore: false,
+            location: moved_location(plan),
         };
         let saved = hashes.as_ref().map(|h| (h.content.as_str(), snap.save.as_ref().map(|s| s.id), snap.created_at.clone()));
         self.state.snapshot_held(cx.rom.rom_id, &plan.label, held, saved);
@@ -493,7 +527,7 @@ mod tests {
 
     #[test]
     fn only_a_plan_sigil_runs_takes_a_neutral_save() {
-        let unit = plan_of(Kind::Unit(crate::unit::Route { layout: "gambatte".into(), platform: "gb".into(), root: PathBuf::new(), options: vec![] }));
+        let unit = plan_of(Kind::Unit(crate::unit::Route { layout: "gambatte".into(), platform: "gb".into(), root: PathBuf::new(), options: vec![], sd_card: None }));
         let raw = plan_of(Kind::Raw { path: PathBuf::from("Game.srm"), exists: false });
         let xbox = plan_of(Kind::Xbox { image: PathBuf::new(), save_id: String::new() });
         let folder = plan_of(Kind::Folder { content: PathBuf::new(), title_id: String::new() });
