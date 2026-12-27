@@ -198,9 +198,13 @@ class FakeRomm(BaseHTTPRequestHandler):
         m = re.match(r"/api/saves/(\d+)/content", p)
         if m:
             sv = self.saves[int(m.group(1))]
-            if q.get("device_id"):
+            if q.get("device_id") and q.get("optimistic") != "false":
                 self.seen[(q["device_id"], sv["rom_id"], sv["emulator"])] = sv["hash"]
             return self.send(200, raw=sv["data"])
+        m = re.fullmatch(r"/api/saves/(\d+)", p)
+        if m and int(m.group(1)) in self.saves:
+            sv = self.saves[int(m.group(1))]
+            return self.send(200, {"id": int(m.group(1)), "rom_id": sv["rom_id"], "file_name": sv["name"], "content_hash": sv["hash"]})
         self.send(404, {"detail": "nope"})
 
     def do_PUT(self):
@@ -244,6 +248,12 @@ class FakeRomm(BaseHTTPRequestHandler):
             return self._post_state(q, data)
         if p == "/api/saves":
             return self._post_save(q, data)
+        m = re.fullmatch(r"/api/saves/(\d+)/downloaded", p)
+        if m and int(m.group(1)) in self.saves:
+            sv = self.saves[int(m.group(1))]
+            self.seen[(json.loads(data)["device_id"], sv["rom_id"], sv["emulator"])] = sv["hash"]
+            self.note(f"  SAVE-CONFIRMED id={m.group(1)}")
+            return self.send(200, {})
         if p == "/api/sync/negotiate":
             return self._negotiate(json.loads(data))
         if re.match(r"/api/sync/sessions/\d+/complete", p):

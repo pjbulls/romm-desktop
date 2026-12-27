@@ -40,6 +40,9 @@ pub struct SaveRecord {
     pub hardcore: bool,
     #[serde(default)]
     pub pending_hardcore: bool,
+    /// The save was written here but RomM has not been told yet.
+    #[serde(default)]
+    pub unconfirmed: bool,
 }
 
 impl SaveRecord {
@@ -51,6 +54,7 @@ impl SaveRecord {
         self.server_updated_at = server_updated_at.or_else(|| Some(saves::iso(SystemTime::now())));
         self.dirty = false;
         self.pending_hardcore = false;
+        self.unconfirmed = false;
     }
 }
 

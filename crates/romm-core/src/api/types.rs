@@ -78,6 +78,9 @@ pub struct Rom {
     pub platform_fs_slug: String,
     #[serde(default)]
     pub has_multiple_files: bool,
+    /// A folder with one file of its own, beside subfolders such as `update/` or nothing at all.
+    #[serde(default)]
+    pub has_nested_single_file: bool,
     #[serde(default)]
     pub files: Vec<RomFile>,
     #[serde(default)]

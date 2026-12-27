@@ -760,6 +760,7 @@ async fn a_save_uploaded_by_an_older_romm_desktop_is_restored_then_replaced_with
         .respond_with(ResponseTemplate::new(200).set_body_json(stored_json(3, "Crisis Core [ULUS10064].zip", &expected)))
         .mount(&server)
         .await;
+    mock_confirm(&server, 3, 200).await;
     mock_complete(&server).await;
 
     let root = t.path().join("ppsspp/PSP");
@@ -770,6 +771,8 @@ async fn a_save_uploaded_by_an_older_romm_desktop_is_restored_then_replaced_with
     assert!(rep.is_clean(), "{rep:?}");
 
     assert_eq!(std::fs::read(root.join("SAVEDATA/ULUS10064DATA00/DATA.BIN")).unwrap(), vec![b'L'; 40]);
+    let writes: Vec<String> = server.received_requests().await.unwrap().iter().filter(|r| r.url.path().starts_with("/api/saves/3")).map(|r| r.method.to_string()).collect();
+    assert_eq!(writes, ["GET", "POST", "PUT"], "confirmed once unpacked, then stored again");
     let put = &reqs(&server, "PUT", "/api/saves/3").await[0];
     let body = body_text(put);
     assert!(body.contains("ULUS10064DATA00/DATA.BIN"), "{body}");
@@ -3524,4 +3527,99 @@ async fn a_save_romm_says_its_core_cannot_read_is_reported_and_not_taken_as_sync
     assert!(rep.failed.iter().any(|f| f.contains("isn't a snes9x save")), "{rep:?}");
     assert!(st.channels.is_empty(), "nothing is held, so the next sync tries again");
     assert_eq!(std::fs::read(srm).unwrap(), b"ODD");
+}
+
+async fn mock_confirm(server: &MockServer, id: i64, status: u16) {
+    Mock::given(method("POST"))
+        .and(path(format!("/api/saves/{id}/downloaded")))
+        .respond_with(ResponseTemplate::new(status).set_body_json(json!({})))
+        .mount(server)
+        .await;
+}
+
+#[tokio::test]
+async fn a_download_is_confirmed_only_after_it_is_asked_for_without_marking_the_device() {
+    let server = MockServer::start().await;
+    mock_negotiate(&server, vec![op("download", Some(99), "Zelda.srm")]).await;
+    mock_save_content(&server, 99, b"SERVERSAVE".to_vec()).await;
+    mock_confirm(&server, 99, 200).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+
+    assert_eq!(query(&reqs(&server, "GET", "/api/saves/99/content").await[0])["optimistic"], "false");
+    let sent = reqs(&server, "POST", "/api/saves/99/downloaded").await;
+    assert_eq!(sent.len(), 1);
+    let body: Value = sent[0].body_json().unwrap();
+    assert_eq!(body, json!({"device_id": DEVICE, "content_hash": saves::md5_bytes(b"SERVERSAVE")}));
+}
+
+#[tokio::test]
+async fn a_save_that_is_refused_or_cannot_be_written_is_not_confirmed() {
+    for what in ["refused", "unwritable"] {
+        let t = tempfile::tempdir().unwrap();
+        let env = retroarch_env(&t.path().join("ra"), "snes9x");
+        std::fs::create_dir_all(t.path().join("ra")).unwrap();
+        let bytes = if what == "refused" {
+            b"PK\x03\x04 a unit from another core".to_vec()
+        } else {
+            std::fs::write(t.path().join("ra/saves"), b"a file where the save folder should be").unwrap();
+            b"SERVERSAVE".to_vec()
+        };
+        let server = MockServer::start().await;
+        mock_negotiate(&server, vec![op("download", Some(99), "Zelda.srm")]).await;
+        mock_save_content(&server, 99, bytes).await;
+        mock_confirm(&server, 99, 200).await;
+        mock_complete(&server).await;
+
+        let c = client(&server);
+        let mut st = State::default();
+        let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
+
+        assert_eq!(rep.failed.len(), 1, "{what}: {rep:?}");
+        assert!(reqs(&server, "POST", "/api/saves/99/downloaded").await.is_empty(), "{what}");
+    }
+}
+
+/// Downloads save 99 while the confirmation fails, then syncs twice more against a server whose
+/// save 99 answers with `held`. Returns the number of confirmations sent after each sync.
+async fn confirmations_after_a_failed_one(held: ResponseTemplate) -> [usize; 3] {
+    let server = MockServer::start().await;
+    mock_negotiate_once(&server, vec![op("download", Some(99), "Zelda.srm")]).await;
+    mock_negotiate(&server, vec![]).await;
+    mock_save_content(&server, 99, b"SERVERSAVE".to_vec()).await;
+    Mock::given(method("POST")).and(path("/api/saves/99/downloaded")).respond_with(ResponseTemplate::new(400)).up_to_n_times(1).mount(&server).await;
+    mock_confirm(&server, 99, 200).await;
+    Mock::given(method("GET")).and(path("/api/saves/99")).respond_with(held).mount(&server).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let env = retroarch_env(&t.path().join("ra"), "snes9x");
+    let c = client(&server);
+    let mut st = State::default();
+    let mut sent = [0; 3];
+    for n in &mut sent {
+        let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&rom("Zelda", "snes"), &env, None).await.unwrap();
+        assert!(rep.is_clean(), "the save is on disk either way: {rep:?}");
+        *n = reqs(&server, "POST", "/api/saves/99/downloaded").await.len();
+    }
+    sent
+}
+
+#[tokio::test]
+async fn a_confirmation_that_fails_is_sent_again_until_it_gets_through() {
+    let same = stored_json(99, "Zelda.srm", &saves::md5_bytes(b"SERVERSAVE"));
+    assert_eq!(confirmations_after_a_failed_one(ResponseTemplate::new(200).set_body_json(same)).await, [1, 2, 2]);
+}
+
+#[tokio::test]
+async fn a_waiting_confirmation_is_dropped_once_the_server_save_has_changed_or_gone() {
+    let changed = stored_json(99, "Zelda.srm", &saves::md5_bytes(b"NEWER"));
+    assert_eq!(confirmations_after_a_failed_one(ResponseTemplate::new(200).set_body_json(changed)).await, [1, 1, 1]);
+    assert_eq!(confirmations_after_a_failed_one(ResponseTemplate::new(404)).await, [1, 1, 1]);
 }

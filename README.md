@@ -50,7 +50,7 @@ Most emulator settings should be set in their respective applications though.
 Requires Rust 1.91+, Node 22.12+, and a C compiler for [`argosy-sigil`](https://github.com/rommapp/argosy-sigil).
 
 ```sh
-sudo apt-get install build-essentials pkg-config \
+sudo apt-get install build-essential pkg-config \
   libgtk-3-dev libwebkit2gtk-4.1-dev libdbus-1-dev
 
 cd app

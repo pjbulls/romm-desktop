@@ -19,6 +19,39 @@ const LAUNCH_PRIORITY: &[&str] = &[
 
 const BOOT_FILE: &str = "default.xex";
 
+/// Track sheets. A dump in one of these is several files and one disc.
+const SHEETS: &[&str] = &["cue", "gdi", "ccd", "mds"];
+
+/// Single-file game formats that are never one disc of a set.
+const CARTRIDGE: &[&str] = &[
+    "nes", "unf", "unif", "sfc", "smc", "swc", "fig", "bs", "gb", "gbc", "sgb", "cgb", "gba", "n64", "z64", "v64", "ndd",
+    "nds", "dsi", "srl", "3ds", "3dsx", "cci", "cxi", "cia", "app", "zcci", "zcia", "zcxi", "z3ds", "z3dsx", "md", "smd",
+    "gen", "68k", "sms", "sg", "sc", "gg", "32x", "pce", "sgx", "ws", "wsc", "ngp", "ngc", "lnx", "lyx", "a26", "a52",
+    "a78", "j64", "jag", "col", "int", "vec", "min", "sv", "vb", "vboy", "uze", "chf", "mx1", "mx2", "rom", "nsp", "xci",
+    "nsz", "xcz", "wua", "wux", "wud", "rpx", "vpk", "pkg", "wad", "dol", "elf", "tic", "p8", "car",
+];
+
+/// Disk, tape and disc formats that `LAUNCH_PRIORITY` doesn't list. A playlist may swap between them.
+const MEDIA: &[&str] = &[
+    "fds", "adf", "adz", "dsk", "d64", "d71", "d80", "d81", "d82", "d88", "g64", "nib", "fdi", "fdd", "hdm", "hdf", "hdi",
+    "hdv", "xdf", "dim", "ipf", "st", "stx", "atr", "woz", "po", "do", "2mg", "t64", "tap", "tzx", "cdt", "cas", "crt",
+    "prg", "p00", "cdi", "gcm", "ciso", "zso", "nrg", "toc", "mdx", "xiso",
+];
+
+/// What a game folder carries that no emulator boots.
+const DOCUMENTS: &[&str] = &[
+    "pdf", "txt", "nfo", "diz", "htm", "html", "url", "rtf", "doc", "docx", "epub", "cbz", "cbr", "jpg", "jpeg", "png",
+    "gif", "bmp", "webp", "tif", "tiff", "svg", "mp3", "flac", "ogg", "m4a", "wav", "mp4", "mkv", "avi", "webm", "sfv",
+    "md5", "sha1", "crc", "json", "xml", "yml", "yaml", "ini", "cfg", "log", "dat", "sub", "sbi", "srm", "sav", "state",
+    "ips", "bps", "ups", "xdelta", "ppf",
+];
+
+/// The subfolders RomM files as something other than the game itself, also as `…s` and `…es`.
+const EXTRAS: &[&str] = &[
+    "dlc", "hack", "manual", "walkthrough", "patch", "update", "mod", "demo", "translation", "prototype", "cheat",
+    "soundtrack", "screenshot",
+];
+
 /// A PS3 game folder is booted through its `EBOOT.BIN`, which lives in a `USRDIR` (`PS3_GAME/USRDIR` on a disc
 /// dump, `<title id>/USRDIR` on an installed package). Other `.bin` files in the folder are game data.
 fn is_ps3_boot(path: &Path) -> bool {
@@ -26,13 +59,64 @@ fn is_ps3_boot(path: &Path) -> bool {
     name_is(path.file_name(), "EBOOT.BIN") && name_is(path.parent().and_then(Path::file_name), "USRDIR")
 }
 
+fn extension(path: &Path) -> String {
+    path.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase()
+}
+
+/// Whether `rel`, a path inside a game's folder, is under one of the `EXTRAS` folders. As on the
+/// server, only the first folder counts.
+fn is_extra(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    let (Some(Component::Normal(top)), Some(_)) = (parts.next(), parts.next()) else { return false };
+    let top = top.to_string_lossy().to_ascii_lowercase();
+    EXTRAS.iter().any(|e| top.strip_prefix(e).is_some_and(|plural| matches!(plural, "" | "s" | "es")))
+}
+
+fn is_document(path: &Path) -> bool {
+    let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if name.ends_with(".p8.png") {
+        return false; // a PICO-8 cart
+    }
+    let stem = name.rsplit_once('.').map_or(name.as_str(), |(stem, _)| stem);
+    // `.md` is a Mega Drive ROM as well as Markdown, so these go by name.
+    matches!(stem, "readme" | "changelog" | "license") || DOCUMENTS.contains(&extension(path).as_str())
+}
+
+/// Whether a playlist is the thing to launch. RomM adds one to every zip that has none, naming every
+/// file, so it may list a lone cartridge ROM, its hacks and its manual. It has to start on a disc, and
+/// either name a second one or be for a cue or gdi dump: those have always launched through it, so
+/// their saves are named after it. One that can't be read, or names nothing, is taken at its word.
+fn is_launchable_playlist(playlist: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(playlist) else { return true };
+    let mut entries = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| PathBuf::from(l.replace('\\', "/")));
+    let is_disc = |e: &Path| !is_extra(e) && !is_document(e) && !CARTRIDGE.contains(&extension(e).as_str());
+    let Some(first) = entries.next() else { return true };
+    is_disc(&first) && (SHEETS.contains(&extension(&first).as_str()) || entries.any(|e| is_disc(&e)))
+}
+
+/// How `find_launch_file` ranks a file, lowest first.
+type LaunchKey = (bool, bool, bool, usize, usize);
+
+/// The file to hand the emulator. In order: not a document or a pointless playlist, not from an
+/// extras folder, a boot file, the best kind of file, the one nearest the top, the first by name.
 pub fn find_launch_file(dir: &Path) -> Option<PathBuf> {
-    let mut best: Option<((u8, usize, usize), PathBuf)> = None;
+    let mut best: Option<(LaunchKey, PathBuf)> = None;
     for e in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file()) {
-        let ext = e.path().extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-        let rank = LAUNCH_PRIORITY.iter().position(|x| *x == ext).unwrap_or(LAUNCH_PRIORITY.len());
+        let ext = extension(e.path());
+        let ext = ext.as_str();
+        let rank = LAUNCH_PRIORITY.iter().position(|x| *x == ext).unwrap_or_else(|| {
+            let known = CARTRIDGE.contains(&ext) || MEDIA.contains(&ext) || e.path().to_string_lossy().to_ascii_lowercase().ends_with(".p8.png");
+            LAUNCH_PRIORITY.len() + if known { 0 } else if matches!(ext, "zip" | "7z") { 1 } else { 2 }
+        });
         let is_boot = e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(BOOT_FILE)) || is_ps3_boot(e.path());
-        let key = if is_boot { (0, rank, e.depth()) } else { (1, rank, 0) };
+        let unwanted = is_document(e.path()) || (ext == "m3u" && !is_launchable_playlist(e.path()));
+        let extra = e.path().strip_prefix(dir).is_ok_and(is_extra);
+        let key = (unwanted, extra, !is_boot, rank, e.depth());
         let better = match &best {
             None => true,
             Some((k, p)) => key < *k || (key == *k && e.path() < p.as_path()),
@@ -112,6 +196,11 @@ fn remove_any(path: &Path) {
     }
 }
 
+/// Whether the file an earlier install left is all there.
+fn has_size(path: &Path, size: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| size > 0 && m.len() == size)
+}
+
 pub async fn install_rom(
     client: &RommClient,
     rom: &Rom,
@@ -122,11 +211,25 @@ pub async fn install_rom(
         safe_component(&rom.platform_fs_slug)
             .ok_or_else(|| Error::msg(format!("the server gave an unsafe platform folder name ({:?}); nothing was downloaded", rom.platform_fs_slug)))?,
     );
-    let (path, launch_path) = if rom.has_multiple_files {
-        let folder_name = if rom.fs_name_no_ext.is_empty() { &rom.fs_name } else { &rom.fs_name_no_ext };
-        let folder_name = local_component(folder_name)
-            .ok_or_else(|| Error::msg(format!("the server gave an unsafe folder name for this ROM ({folder_name:?}); nothing was downloaded")))?;
-        let folder_name = folder_name.to_string_lossy().into_owned();
+    let folder_name = || -> Result<String> {
+        let name = if rom.fs_name_no_ext.is_empty() { &rom.fs_name } else { &rom.fs_name_no_ext };
+        let name = local_component(name)
+            .ok_or_else(|| Error::msg(format!("the server gave an unsafe folder name for this ROM ({name:?}); nothing was downloaded")))?;
+        Ok(name.to_string_lossy().into_owned())
+    };
+    let file_name = |name: &str| {
+        local_component(name).ok_or_else(|| Error::msg(format!("the server gave an unsafe file name for this ROM ({name:?}); nothing was downloaded")))
+    };
+    // RomM answers with a zip it builds whenever a game has more than one file. `has_multiple_files`
+    // only counts those at the top of its folder.
+    let zipped = rom.has_multiple_files || rom.files.len() > 1;
+    // A folder's only file is sent as it is, and keeps its own name.
+    let only_in_folder = match rom.files.as_slice() {
+        [f] if !zipped && (rom.has_nested_single_file || f.file_name != rom.fs_name) => Some(f),
+        _ => None,
+    };
+    let (path, launch_path) = if zipped {
+        let folder_name = folder_name()?;
         let folder = platform_dir.join(&folder_name);
         let tmp_zip = platform_dir.join(format!(".{folder_name}.download.zip"));
         client.download_rom(rom, &tmp_zip, progress).await?;
@@ -139,12 +242,24 @@ pub async fn install_rom(
         let launch = find_launch_file(&folder)
             .ok_or_else(|| Error::msg(format!("no playable file found in {}", folder.display())))?;
         (folder, launch)
+    } else if let Some(file) = only_in_folder {
+        let folder_name = folder_name()?;
+        let folder = platform_dir.join(&folder_name);
+        let dest = folder.join(file_name(&file.file_name)?);
+        if !has_size(&dest, file.file_size_bytes) {
+            let tmp = platform_dir.join(format!(".{folder_name}.download"));
+            client.download_rom(rom, &tmp, progress).await?;
+            // Earlier versions saved this file under the folder's own name.
+            if fs::symlink_metadata(&folder).is_ok_and(|m| m.is_file()) {
+                fs::remove_file(&folder)?;
+            }
+            fs::create_dir_all(&folder)?;
+            crate::fsio::rename_durable(&tmp, &dest)?;
+        }
+        (folder, dest)
     } else {
-        let dest = platform_dir.join(
-            local_component(&rom.fs_name).ok_or_else(|| Error::msg(format!("the server gave an unsafe file name for this ROM ({:?}); nothing was downloaded", rom.fs_name)))?,
-        );
-        let already = fs::metadata(&dest).map(|m| rom.fs_size_bytes > 0 && m.len() == rom.fs_size_bytes).unwrap_or(false);
-        if !already {
+        let dest = platform_dir.join(file_name(&rom.fs_name)?);
+        if !has_size(&dest, rom.fs_size_bytes) {
             client.download_rom(rom, &dest, progress).await?;
         }
         (dest.clone(), dest)
@@ -368,6 +483,59 @@ mod tests {
         let u = tempfile::tempdir().unwrap();
         touch_all(u.path(), &["X/notes.txt", "X/game.xex"]);
         assert_eq!(find_launch_file(&u.path().join("X")).unwrap(), u.path().join("X/game.xex"));
+    }
+
+    /// The file picked from a game folder holding `files`, each with its text.
+    fn picked(files: &[(&str, &str)]) -> String {
+        let t = tempfile::tempdir().unwrap();
+        let game = t.path().join("Game");
+        for (f, text) in files {
+            let p = game.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        }
+        let launch = find_launch_file(&game).unwrap();
+        launch.strip_prefix(&game).unwrap().to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn a_manual_or_note_never_beats_the_game() {
+        assert_eq!(picked(&[("Game (Manual).pdf", ""), ("Game.sfc", "")]), "Game.sfc");
+        assert_eq!(picked(&[("README.md", ""), ("sonic.md", "")]), "sonic.md");
+        assert_eq!(picked(&[("aaa.txt", ""), ("cover.png", ""), ("zelda.z64", "")]), "zelda.z64");
+        assert_eq!(picked(&[("aaa.pdf", ""), ("game.unheard-of", "")]), "game.unheard-of");
+        assert_eq!(picked(&[("cart.p8.png", ""), ("manual.pdf", "")]), "cart.p8.png");
+        assert_eq!(picked(&[("manual.pdf", "")]), "manual.pdf", "something is still returned");
+    }
+
+    #[test]
+    fn a_hack_update_or_dlc_never_beats_the_base_game() {
+        assert_eq!(picked(&[("hack/redux.z64", ""), ("zelda.z64", "")]), "zelda.z64");
+        assert_eq!(picked(&[("Updates/v1.nsp", ""), ("dlc/a.nsp", ""), ("zelda.nsp", "")]), "zelda.nsp");
+        assert_eq!(picked(&[("Hacks/redux.iso", ""), ("zelda.z64", "")]), "zelda.z64", "even a disc image");
+        assert_eq!(picked(&[("mods/default.xex", ""), ("game.iso", "")]), "game.iso", "even a boot file");
+        assert_eq!(picked(&[("aaa/bonus.z64", ""), ("zelda.z64", "")]), "zelda.z64", "the nearest the top");
+        assert_eq!(picked(&[("hack/redux.z64", ""), ("readme.txt", "")]), "hack/redux.z64", "the only game there is");
+        assert_eq!(picked(&[("modern/game.z64", ""), ("x/y/z.z64", "")]), "modern/game.z64", "`modern` is not `mod`");
+    }
+
+    #[test]
+    fn a_playlist_is_launched_only_for_a_set_of_discs_or_a_track_sheet() {
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[("G.m3u", "d1.chd\nd2.chd\n"), ("d1.chd", ""), ("d2.chd", "")], "G.m3u"),
+            (&[("G.m3u", "\u{feff}#x\r\n.hidden\\d1.cue\r\n.hidden\\d2.cue\r\n"), (".hidden/d1.cue", "")], "G.m3u"),
+            (&[("G.m3u", "a.d64\nb.d64\n"), ("a.d64", ""), ("b.d64", "")], "G.m3u"),
+            (&[("G.m3u", "g.chd\nmanual.pdf\nupdate/u.chd\n"), ("g.chd", ""), ("manual.pdf", ""), ("update/u.chd", "")], "g.chd"),
+            (&[("G.m3u", "g (Europe).sfc\ng (USA).sfc\n"), ("g (Europe).sfc", ""), ("g (USA).sfc", "")], "g (Europe).sfc"),
+            (&[("G.m3u", "game.iso\n"), ("game.iso", "")], "game.iso"),
+            (&[("G.m3u", "g.cue\n"), ("g.cue", ""), ("g.bin", "")], "G.m3u"),
+            (&[("G.m3u", "disc.gdi\n"), ("disc.gdi", ""), ("track01.bin", "")], "G.m3u"),
+            (&[("G.m3u", "g.bin\nmanual.pdf\n"), ("g.bin", ""), ("manual.pdf", "")], "g.bin"),
+            (&[("G.m3u", "art.pdf\ng.cue\n"), ("art.pdf", ""), ("g.cue", "")], "g.cue"),
+        ];
+        for (files, want) in cases {
+            assert_eq!(picked(files), *want, "{files:?}");
+        }
     }
 
     fn installed(root: Option<&Path>, path: &Path) -> LocalRom {

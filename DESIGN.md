@@ -95,6 +95,12 @@ A game that exists as several files on your server (USA / Europe / Japan, revisi
 
 **Why the whole library is fetched.** Like Argosy, which syncs everything and browses locally, the app loads the grouped library (500 per page, no file lists, progress shown) and filters, searches and pages in memory. That makes the counts exact, platform switching and search instant, and a search finds a game through any of its versions (as RomM's does). The copy is reused for 10 minutes when you open a list from the top, never while you scroll, and **↻** next to the search box reloads it. If a reload fails, the previous copy stays in use.
 
+## Games kept in a folder
+
+RomM answers a download of more than one file with a zip, so that is what the app unpacks, whatever `has_multiple_files` says (it only counts the files at the top of the folder). A folder holding a single file is saved as that file, under its own name.
+
+The launch file is picked in `find_launch_file`. Documents lose to everything, and RomM's `dlc/`, `hack/`, `update/` and similar folders lose to the rest of the game. RomM adds a `.m3u` naming every file to a zip that has none, so a playlist is launched only if it starts on a disc and either names a second one or is for a cue or gdi dump. An installed game keeps the launch file chosen when it was installed, so one installed wrongly before needs uninstalling and installing again.
+
 ## Save and state syncing
 
 | | Saves | Save states |
@@ -103,6 +109,8 @@ A game that exists as several files on your server (USA / Europe / Japan, revisi
 | RetroArch | `<rom>.srm` (or `.sav`), uploaded as-is; Game Boy, N64, Dreamcast and Mega-CD cores as Argosy's *save units* | `<rom>.state`, `.state1…`, `.state.auto` |
 | Others | one *save unit* per game, cut out of the emulator's own files by game id (see below) | one file per slot in the emulator's state folder, synced individually |
 | Change detection | RomM's `content_hash` vs. server, plus Sigil's own change marker | local MD5 + server `updated_at`/size |
+
+**A download is confirmed once it is on disk** (before RomM 5.5). The save is asked for with `optimistic=false`, then reported with `/api/saves/{id}/downloaded`. A save that is refused or can't be written stays unconfirmed, so RomM offers it again, and refuses this device's uploads to that slot in the meantime. A confirmation that fails is sent again by the next sync.
 
 **Not every RetroArch platform syncs saves.** The RetroArch rule looks for `<rom>.srm` / `.sav`, so a core that keeps its saves in other files plays without having them synced. That is the case for the arcade cores (their NVRAM) and for Neo Geo AES, where Geolith writes `.nv` (NVRAM) and `.mcr` (memory card) files. Syncing one of these needs a save rule for that platform and core, with the file names confirmed against a real install.
 

@@ -798,14 +798,30 @@ impl RommClient {
         Ok(())
     }
 
+    pub async fn save(&self, id: i64) -> Result<Save> {
+        self.get_json(&["saves", &id.to_string()], &[]).await
+    }
+
+    /// Fetches a save's bytes without telling RomM that this device now holds it: that is
+    /// [`Self::confirm_download`], once they are on disk.
     pub async fn download_save(&self, save_id: i64, device_id: &str, session_id: i64) -> Result<Vec<u8>> {
         let q = [
             ("device_id", device_id.to_string()),
             ("session_id", session_id.to_string()),
-            ("optimistic", "true".to_string()),
+            ("optimistic", "false".to_string()),
         ];
         let url = self.url(&["saves", &save_id.to_string(), "content"])?;
         Ok(self.get_bytes(self.authed(self.http.get(url).query(&q)), Lane::Queued).await?.0)
+    }
+
+    /// Records that this device holds the save. RomM keeps `content_hash` as what both sides last
+    /// agreed on when it matches its own; a server too old to know the field ignores it.
+    pub async fn confirm_download(&self, save_id: i64, device_id: &str, content_hash: &str) -> Result<()> {
+        let url = self.url(&["saves", &save_id.to_string(), "downloaded"])?;
+        let body = serde_json::json!({ "device_id": device_id, "content_hash": content_hash });
+        let resp = self.send_retrying(self.authed(self.http.post(url).json(&body))).await?;
+        Self::check(resp).await?;
+        Ok(())
     }
 }
 

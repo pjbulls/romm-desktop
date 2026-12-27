@@ -34,6 +34,10 @@ pub(crate) fn when(time: &str) -> String {
 
 fn core_key(core: &str) -> String {
     let core = core.to_ascii_lowercase();
+    // Argosy 3.12 banks Virtual Boy states under the name RomM's web player gives the core.
+    if core == "beetle_vb" {
+        return "mednafen_vb".into();
+    }
     core.strip_suffix("_gles2").or_else(|| core.strip_suffix("_gles3")).map(str::to_string).unwrap_or(core)
 }
 
@@ -227,6 +231,15 @@ mod tests {
         .collect();
         let found = candidates(&all, &bank, "mupen64plus_next_gles3", "Zelda");
         assert_eq!(names(&found), [("Zelda.state.auto", 1), ("Zelda.state1", 4)], "the newer upload beats the banked one; a web player's is left");
+    }
+
+    #[test]
+    fn virtual_boy_states_are_found_under_either_name_argosy_gives_the_core() {
+        let mut all = vec![info(1, "a", "libretro", "2026-12-20T10:00:00+00:00"), info(2, "Red [2026-12-21_10-00-00].state2", "mednafen_vb", "x")];
+        all[0].channel_id = Some("chan".into());
+        let bank: StateBank = [("beetle_vb".to_string(), [("1".to_string(), BankedState { id: 1 })].into_iter().collect())].into_iter().collect();
+        let found = candidates(&all, &bank, "mednafen_vb", "Red");
+        assert_eq!(names(&found), [("Red.state1", 1), ("Red.state2", 2)]);
     }
 
     #[test]

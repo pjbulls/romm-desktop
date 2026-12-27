@@ -438,6 +438,8 @@ impl<'a> Syncer<'a> {
             return Err(Error::msg(format!("couldn't tell which save API this RomM server has ({e}), so its saves were left alone")));
         }
 
+        self.retry_confirm(rom.rom_id, &label).await;
+
         let mut saves_list = Vec::new();
         if let Some(l) = &local {
             let (hash, updated_at) = reported(l, self.state.saves.get(&save_key(rom.rom_id, &label)));
@@ -621,7 +623,38 @@ impl<'a> Syncer<'a> {
         let placed = self.place(cx, plan, &bytes, &op.file_name)?;
         self.remember_download(cx, &plan.label, &hash, save_id, server_updated_at, placed.marked);
         report.downloaded.push(placed.name);
+        let confirmed = self.confirm(save_id, &hash).await;
+        self.state.save_record(cx.rom.rom_id, &plan.label).unconfirmed = !confirmed;
         Ok(())
+    }
+
+    /// Tells RomM this device holds a save that is now on disk. A failure doesn't undo the
+    /// download, so the caller keeps it for [`Self::retry_confirm`].
+    async fn confirm(&self, save_id: i64, hash: &str) -> bool {
+        match self.client.confirm_download(save_id, self.device_id, hash).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("could not tell RomM that save {save_id} was downloaded: {e}");
+                false
+            }
+        }
+    }
+
+    /// Sends a confirmation an earlier sync could not. Until RomM has it, it refuses this device's
+    /// next upload to the slot, so this goes before the negotiation.
+    async fn retry_confirm(&mut self, rom_id: i64, label: &str) {
+        let Some(rec) = self.state.saves.get(&save_key(rom_id, label)).filter(|r| r.unconfirmed) else { return };
+        let (Some(save_id), Some(hash)) = (rec.server_save_id, rec.last_hash.clone()) else { return };
+        // RomM records whatever the save holds now, so only confirm it while that is still what
+        // was downloaded. Otherwise the negotiation offers the newer version.
+        let done = match self.client.save(save_id).await {
+            Ok(save) if save.content_hash.as_deref() == Some(hash.as_str()) => self.confirm(save_id, &hash).await,
+            Ok(_) => true,
+            Err(e) => e.status() == Some(404),
+        };
+        if done {
+            self.state.save_record(rom_id, label).unconfirmed = false;
+        }
     }
 
     pub(crate) fn place(&mut self, cx: &Cx<'_>, plan: &Plan, bytes: &[u8], server_name: &str) -> Result<Placed> {
@@ -685,9 +718,12 @@ impl<'a> Syncer<'a> {
         sd_card_present(route)?;
         let dest = |rel: &str| unit::file_in(&cx.env.data_root, route.sd_card.as_deref(), rel);
         saves::unpack_bundle_with(bytes, dest, &backup)?;
+        // The files are on disk. A converted save is stored again below, which records it too.
+        let confirmed = self.confirm(save_id, legacy_hash).await;
         let converted = if ensure_identified(route, cx.id, cx.rom).is_ok() { unit::collect(route, cx.id, &plan.content_name, None)? } else { None };
         let Some(u) = converted else {
             self.remember_download(cx, &plan.label, legacy_hash, save_id, None, false);
+            self.state.save_record(cx.rom.rom_id, &plan.label).unconfirmed = !confirmed;
             report.downloaded.push(upload_name(&cx.rom.stem, "zip"));
             return Ok(());
         };

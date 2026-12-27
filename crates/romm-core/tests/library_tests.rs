@@ -583,3 +583,87 @@ async fn a_rom_name_that_is_not_one_files_name_is_still_refused_however_it_could
     }
     assert!(!root.path().parent().unwrap().join("y: z").exists());
 }
+
+/// A ROM kept in a folder, with `files` as RomM lists them, each given by its path inside the folder.
+fn folder_rom(nested_single: bool, files: &[&str]) -> Rom {
+    let files: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| json!({"id": i + 1, "rom_id": 30, "file_name": f.rsplit('/').next(), "file_size_bytes": 4}))
+        .collect();
+    serde_json::from_value(json!({
+        "id": 30, "name": "Zelda", "fs_name": "Zelda", "fs_name_no_ext": "Zelda", "fs_size_bytes": 4,
+        "platform_id": 3, "platform_slug": "n64", "platform_fs_slug": "n64",
+        "has_multiple_files": false, "has_nested_single_file": nested_single, "files": files
+    }))
+    .unwrap()
+}
+
+async fn folder_server(body: Vec<u8>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET")).and(path("/api/roms/30/content/Zelda")).respond_with(ResponseTemplate::new(200).set_body_bytes(body)).mount(&server).await;
+    server
+}
+
+#[tokio::test]
+async fn a_folder_with_one_top_level_file_is_unpacked_and_launches_that_file() {
+    let files = ["zelda.z64", "hack/redux.z64", "update/v1.z64", "dlc/extra.z64"];
+    // RomM 5.4 adds a playlist naming every file to a zip that has none
+    let playlist: &[u8] = b"dlc/extra.z64\nhack/redux.z64\nupdate/v1.z64\nzelda.z64\n";
+    let mut entries: Vec<(&str, &[u8])> = files.iter().map(|f| (*f, b"data".as_slice())).collect();
+    entries.push(("Zelda.m3u", playlist));
+    let server = folder_server(zip_with(&entries, false)).await;
+    let t = tempfile::tempdir().unwrap();
+
+    let l = install_rom(&client(&server), &folder_rom(true, &files), t.path(), &mut |_, _| {}).await.unwrap();
+
+    assert_eq!(l.path, t.path().join("n64/Zelda"));
+    assert_eq!(l.launch_path, l.path.join("zelda.z64"));
+    assert_eq!(l.stem, "zelda");
+    assert!(l.path.join("update/v1.z64").is_file());
+}
+
+#[tokio::test]
+async fn a_folder_with_no_top_level_file_is_still_unpacked() {
+    let files = ["base/zelda.z64", "update/v1.z64"];
+    let entries: Vec<(&str, &[u8])> = files.iter().map(|f| (*f, b"data".as_slice())).collect();
+    let server = folder_server(zip_with(&entries, false)).await;
+    let t = tempfile::tempdir().unwrap();
+
+    let l = install_rom(&client(&server), &folder_rom(false, &files), t.path(), &mut |_, _| {}).await.unwrap();
+
+    assert_eq!(l.launch_path, t.path().join("n64/Zelda/base/zelda.z64"));
+}
+
+#[tokio::test]
+async fn the_only_file_of_a_folder_keeps_its_own_name_and_is_not_fetched_twice() {
+    let server = folder_server(b"DATA".to_vec()).await;
+    let t = tempfile::tempdir().unwrap();
+    let rom = folder_rom(true, &["Zelda (USA).z64"]);
+
+    install_rom(&client(&server), &rom, t.path(), &mut |_, _| {}).await.unwrap();
+    let l = install_rom(&client(&server), &rom, t.path(), &mut |_, _| {}).await.unwrap();
+
+    assert_eq!(l.path, t.path().join("n64/Zelda"));
+    assert_eq!(l.launch_path, l.path.join("Zelda (USA).z64"));
+    assert_eq!(l.stem, "Zelda (USA)");
+    assert_eq!(std::fs::read(&l.launch_path).unwrap(), b"DATA");
+    assert_eq!(names_in(&t.path().join("n64")), ["Zelda"], "no temporary file is left");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_an_earlier_version_left_under_the_folders_name_is_replaced() {
+    let zipped = zip_with(&[("zelda.z64", b"data"), ("update/v1.z64", b"data")], false);
+    for (body, rom) in [(b"DATA".to_vec(), folder_rom(true, &["zelda.z64"])), (zipped, folder_rom(true, &["zelda.z64", "update/v1.z64"]))] {
+        let server = folder_server(body).await;
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("n64")).unwrap();
+        std::fs::write(t.path().join("n64/Zelda"), b"what the old version wrote").unwrap();
+
+        let l = install_rom(&client(&server), &rom, t.path(), &mut |_, _| {}).await.unwrap();
+
+        assert_eq!(l.launch_path, t.path().join("n64/Zelda/zelda.z64"));
+        assert!(l.launch_path.is_file());
+    }
+}
