@@ -1,0 +1,39 @@
+id = "eden"
+name = "Eden"
+platforms = ["switch"]
+
+[detect]
+linux_bins = ["eden", "Eden.AppImage"]
+windows_exes = [
+  "{localappdata}/Eden/eden.exe",
+  "{localappdata}/Programs/Eden/eden.exe",
+  "{programfiles}/Eden/eden.exe",
+]
+flatpak_id = "dev.eden_emu.eden"
+
+[launch]
+args = ["-g", "{rom}"]
+
+# On Linux, Eden's portable `user` folder is looked for in the working directory, not beside the
+# program, so a game launched from here doesn't use one.
+[data]
+linux = ["{xdg_data}/eden"]
+flatpak = ["{home}/.var/app/dev.eden_emu.eden/data/eden"]
+windows = [
+  { path = "{exe_dir}/user", requires = "{exe_dir}/user" },
+  "{appdata}/eden",
+]
+
+[saves]
+mode = "diff"
+
+[bios]
+dir = "keys"
+
+[[settings]]
+id = "fullscreen"
+label = "Screen mode"
+help = "Eden opens games in a window when they are launched from here, unless this is set."
+choices = [
+  { value = "on", label = "Fullscreen", apply = [{ type = "args", args = ["-f"] }] },
+]

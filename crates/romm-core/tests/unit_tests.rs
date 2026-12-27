@@ -10,7 +10,7 @@ fn psp_identity() -> Identity {
 }
 
 fn psp_route(root: &std::path::Path) -> Route {
-    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None }
+    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![] }
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn sync_state_marks_a_save_unchanged_until_it_really_changes() {
 }
 
 fn route(layout: &str, platform: &str, root: &std::path::Path) -> Route {
-    Route { layout: layout.into(), platform: platform.into(), root: root.to_path_buf(), options: vec![], sd_card: None }
+    Route { layout: layout.into(), platform: platform.into(), root: root.to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![] }
 }
 
 fn entries(u: &unit::Unit) -> Vec<String> {
@@ -348,7 +348,7 @@ fn dreamcast_saves_on_a_shared_vmu_belong_to_no_game_until_claimed() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
     let id = Identity { platform: "dreamcast".into(), ..Default::default() };
-    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![], sd_card: None };
+    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![] };
 
     let first = unit::collect_claiming(&r, &id, "Some Game.gdi", None, &[]).unwrap();
     assert!(first.unit.is_none(), "nothing is the game's yet");

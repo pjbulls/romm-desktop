@@ -1,0 +1,40 @@
+# Ryubing is the maintained fork of Ryujinx. The id stays `ryujinx`: it is the save layout's name
+# and the label Argosy gives these saves on the server.
+id = "ryujinx"
+name = "Ryubing"
+platforms = ["switch"]
+
+[detect]
+linux_bins = ["Ryujinx.sh", "Ryujinx", "ryujinx"]
+windows_exes = [
+  "{localappdata}/Programs/Ryujinx/Ryujinx.exe",
+  "{programfiles}/Ryujinx/Ryujinx.exe",
+]
+flatpak_id = "app.ryujinx.Ryujinx"
+
+[launch]
+args = ["{rom}"]
+
+[data]
+linux = [
+  { path = "{exe_dir}/portable", requires = "{exe_dir}/portable" },
+  "{xdg_config}/Ryujinx",
+]
+flatpak = ["{home}/.var/app/app.ryujinx.Ryujinx/config/Ryujinx"]
+windows = [
+  { path = "{exe_dir}/portable", requires = "{exe_dir}/portable" },
+  "{appdata}/Ryujinx",
+]
+
+[saves]
+mode = "diff"
+
+[bios]
+dir = "system"
+
+[[settings]]
+id = "fullscreen"
+label = "Screen mode"
+choices = [
+  { value = "on", label = "Fullscreen", apply = [{ type = "args", args = ["--fullscreen"] }] },
+]

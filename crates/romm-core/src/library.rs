@@ -14,8 +14,10 @@ use crate::sync::EmuEnv;
 
 const LAUNCH_PRIORITY: &[&str] = &[
     "m3u", "cue", "gdi", "chd", "cso", "iso", "zar", "rvz", "gcz", "wia", "wbfs", "pbp", "img", "bin", "ccd", "mds",
-    "xex",
+    "xex", "xci", "xcz", "nsp", "nsz",
 ];
+
+const SWITCH_PACKAGES: &[&str] = &["xci", "xcz", "nsp", "nsz"];
 
 const BOOT_FILE: &str = "default.xex";
 
@@ -72,6 +74,21 @@ fn is_extra(rel: &Path) -> bool {
     EXTRAS.iter().any(|e| top.strip_prefix(e).is_some_and(|plural| matches!(plural, "" | "s" | "es")))
 }
 
+/// A Switch update or DLC that lies beside its game instead of in one of the `EXTRAS` folders, told apart by name.
+fn is_switch_addon(path: &Path) -> bool {
+    if !SWITCH_PACKAGES.contains(&extension(path).as_str()) {
+        return false;
+    }
+    let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let tags: Vec<&str> = name.split('[').skip(1).filter_map(|t| t.split_once(']')).map(|(tag, _)| tag).collect();
+    let title_id = tags.iter().filter(|t| t.len() == 16).find_map(|t| u64::from_str_radix(t, 16).ok());
+    match title_id {
+        // A game's own id is a multiple of 0x2000; its update is 0x800 above it and its DLC from 0x1001.
+        Some(id) => id % 0x2000 != 0,
+        None => tags.iter().any(|t| matches!(*t, "upd" | "update" | "dlc")),
+    }
+}
+
 fn is_document(path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if name.ends_with(".p8.png") {
@@ -115,7 +132,7 @@ pub fn find_launch_file(dir: &Path) -> Option<PathBuf> {
         });
         let is_boot = e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(BOOT_FILE)) || is_ps3_boot(e.path());
         let unwanted = is_document(e.path()) || (ext == "m3u" && !is_launchable_playlist(e.path()));
-        let extra = e.path().strip_prefix(dir).is_ok_and(is_extra);
+        let extra = is_switch_addon(e.path()) || e.path().strip_prefix(dir).is_ok_and(is_extra);
         let key = (unwanted, extra, !is_boot, rank, e.depth());
         let better = match &best {
             None => true,
@@ -517,6 +534,17 @@ mod tests {
         assert_eq!(picked(&[("aaa/bonus.z64", ""), ("zelda.z64", "")]), "zelda.z64", "the nearest the top");
         assert_eq!(picked(&[("hack/redux.z64", ""), ("readme.txt", "")]), "hack/redux.z64", "the only game there is");
         assert_eq!(picked(&[("modern/game.z64", ""), ("x/y/z.z64", "")]), "modern/game.z64", "`modern` is not `mod`");
+    }
+
+    #[test]
+    fn a_switch_update_or_dlc_beside_the_game_never_beats_it() {
+        // sorted by name alone, each of these would lose to the file beside it
+        let flat = [("G [0100F2C0115B6800][v65536].nsp", ""), ("G [0100F2C0115B7001].nsp", ""), ("Z [0100F2C0115B6000][v0].nsp", "")];
+        assert_eq!(picked(&flat), "Z [0100F2C0115B6000][v0].nsp");
+        assert_eq!(picked(&[("A [UPD].nsp", ""), ("B [DLC].nsp", ""), ("Game.nsp", "")]), "Game.nsp");
+        assert_eq!(picked(&[("A.nsp", ""), ("Game.xci", "")]), "Game.xci");
+        // RomM's own playlist names all of them; it isn't a set of discs
+        assert_eq!(picked(&[("G.m3u", "A [UPD].nsp\nGame.nsp\n"), ("A [UPD].nsp", ""), ("Game.nsp", "")]), "Game.nsp");
     }
 
     #[test]

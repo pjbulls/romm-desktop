@@ -223,6 +223,8 @@ const BUILTIN: &[&str] = &[
     include_str!("xemu.toml"),
     include_str!("xenia.toml"),
     include_str!("rpcs3.toml"),
+    include_str!("eden.toml"),
+    include_str!("ryujinx.toml"),
 ];
 
 pub const RETROARCH: &str = "retroarch";
@@ -246,6 +248,9 @@ mod tests {
 
     const SAVES_ONLY: &[&str] = &["xemu", "xenia", "rpcs3"];
 
+    // Switch emulators have no save states; their "BIOS" folder is where the keys go.
+    const NO_STATES: &[&str] = &["eden", "ryujinx"];
+
     #[test]
     fn the_emulators_marked_as_unable_to_open_playlists() {
         let marked: Vec<String> = builtin().into_iter().filter(|p| p.launch.no_playlists).map(|p| p.id).collect();
@@ -262,7 +267,7 @@ mod tests {
     fn all_builtin_profiles_parse_and_are_complete() {
         let ps = builtin();
         let ids: Vec<_> = ps.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["retroarch", "dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "xemu", "xenia", "rpcs3"]);
+        assert_eq!(ids, ["retroarch", "dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "xemu", "xenia", "rpcs3", "eden", "ryujinx"]);
         for p in &ps {
             assert!(p.launch.args.iter().any(|a| a == "{rom}"), "{} launch has no {{rom}}", p.id);
             if LAUNCH_ONLY.contains(&p.id.as_str()) {
@@ -274,6 +279,9 @@ mod tests {
             } else if SAVES_ONLY.contains(&p.id.as_str()) {
                 assert!(p.saves.is_some(), "{} has no save rule", p.id);
                 assert!(p.states.is_none() && p.bios.is_none(), "{} is listed as saves-only but has state/bios rules", p.id);
+            } else if NO_STATES.contains(&p.id.as_str()) {
+                assert!(p.saves.is_some() && p.bios.is_some(), "{} lacks a save or keys rule", p.id);
+                assert!(p.states.is_none(), "{} has no save states to declare", p.id);
             } else {
                 assert!(p.saves.is_some(), "{} has no save rule", p.id);
                 assert!(p.states.is_some(), "{} has no state rule", p.id);
@@ -285,7 +293,7 @@ mod tests {
 
     #[test]
     fn standalone_emulators_use_their_own_layout_and_retroarch_uses_stems() {
-        for id in ["dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "rpcs3"] {
+        for id in ["dolphin", "ppsspp", "duckstation", "pcsx2", "azahar", "rpcs3", "eden", "ryujinx"] {
             assert_eq!(get(id).unwrap().saves.unwrap().mode, SaveMode::Diff, "{id}");
         }
         let ra = get("retroarch").unwrap().saves.unwrap();

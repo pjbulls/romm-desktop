@@ -126,6 +126,11 @@ fn identity_source(launch: PathBuf, platform: &str) -> PathBuf {
 }
 
 pub fn identify(rom: &Path, romm_platform: &str) -> Identity {
+    identify_with_keys(rom, romm_platform, None)
+}
+
+/// `prod_keys` is a Switch emulator's `prod.keys`. An XCI, and some NSPs, can only be read with it.
+pub fn identify_with_keys(rom: &Path, romm_platform: &str, prod_keys: Option<&Path>) -> Identity {
     let platform = platform_slug(romm_platform);
     let mut id = Identity { source: rom.to_string_lossy().into_owned(), platform: platform.clone(), ..Default::default() };
     let Some(path) = path_cstring(&identity_source(resolve_playlist(rom), &platform)) else { return id };
@@ -133,6 +138,13 @@ pub fn identify(rom: &Path, romm_platform: &str) -> Identity {
     let mut opts: ffi::sigil_options = unsafe { std::mem::zeroed() };
     opts.struct_version = 1; // SIGIL_OPTIONS_V1
     opts.flags = 1; // SIGIL_FLAG_FILENAME_FALLBACK
+    let prod_keys = prod_keys.and_then(path_cstring);
+    let mut support: ffi::sigil_support = unsafe { std::mem::zeroed() };
+    support.struct_version = 1; // SIGIL_SUPPORT_V1
+    if let Some(keys) = &prod_keys {
+        support.switch_prod_keys_path = keys.as_ptr();
+        opts.support = &support;
+    }
     let mut out: ffi::sigil_result = unsafe { std::mem::zeroed() };
     out.struct_version = ffi::SIGIL_RESULT_V4;
     let rc = unsafe { ffi::sigil_extract_from_path(path.as_ptr(), platform_enum(&platform), &opts, &mut out) };
@@ -230,15 +242,35 @@ pub struct Route {
     pub options: Vec<(String, String)>,
     /// The folder that stands in for the layout's `sdmc/`, when the emulator is set to keep its SD card elsewhere.
     pub sd_card: Option<PathBuf>,
+    /// The user whose saves to take, on a layout that keeps them per user.
+    pub profile: Option<String>,
+    /// Parts of the layout the emulator is set to keep outside its data folder.
+    pub moved: Vec<Moved>,
+}
+
+/// The layout's `prefix/`, which is really `folder/sub/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub prefix: &'static str,
+    pub folder: PathBuf,
+    pub sub: &'static str,
 }
 
 impl Route {
     pub fn state_key(&self) -> String {
         let key = format!("{}|{}|{}", self.platform, self.layout, self.root.to_string_lossy());
-        match &self.sd_card {
-            Some(dir) => format!("{key}|{}", dir.to_string_lossy()),
-            None => key,
-        }
+        let folders = self.sd_card.iter().chain(self.moved.iter().map(|m| &m.folder)).map(|d| d.to_string_lossy().into_owned());
+        std::iter::once(key).chain(folders).chain(self.profile.clone()).collect::<Vec<_>>().join("|")
+    }
+
+    /// Whether the saves are somewhere other than the root's own tree for one user.
+    pub fn is_relocated(&self) -> bool {
+        self.sd_card.is_some() || self.profile.is_some() || !self.moved.is_empty()
+    }
+
+    /// A folder the emulator is set to keep part of its saves in, if it isn't there.
+    pub fn missing_moved_folder(&self) -> Option<&Path> {
+        self.moved.iter().map(|m| m.folder.as_path()).find(|d| !d.is_dir())
     }
 
     /// The configured SD card folder, if it isn't there (a drive that isn't plugged in).
@@ -468,7 +500,7 @@ fn list_save_root(fs: &FsCtx, layout: &CStr) -> Vec<String> {
     let top = layout_top(layout);
     let mut bases = vec![String::new()];
     if let Some(top) = &top {
-        if !is_dir(&fs.path(top)) {
+        if fs.moved.is_empty() && !is_dir(&fs.path(top)) {
             let found = bases_below(root, top);
             if !found.is_empty() {
                 bases = found;
@@ -487,10 +519,18 @@ fn list_save_root(fs: &FsCtx, layout: &CStr) -> Vec<String> {
 struct FsCtx {
     root: PathBuf,
     sd_card: Option<PathBuf>,
+    moved: Vec<Moved>,
 }
 
 impl FsCtx {
     fn path(&self, rel: &str) -> PathBuf {
+        for m in &self.moved {
+            match rel.strip_prefix(m.prefix) {
+                Some("") => return m.folder.join(m.sub),
+                Some(rest) if rest.starts_with('/') => return m.folder.join(m.sub).join(&rest[1..]),
+                _ => {}
+            }
+        }
         file_in(&self.root, self.sd_card.as_deref(), rel)
     }
 }
@@ -580,7 +620,7 @@ impl Call {
 
         let (root, implied_profile) = save_base(&layout, &route.root);
         let root_c = path_cstring(&root)?;
-        let fs = Box::new(FsCtx { root, sd_card: route.sd_card.clone() });
+        let fs = Box::new(FsCtx { root, sd_card: route.sd_card.clone(), moved: route.moved.clone() });
         let listing: Vec<CString> = list_save_root(&fs, &layout).into_iter().filter_map(|p| CString::new(p).ok()).collect();
         let mut listing_ptrs: Vec<*const c_char> = listing.iter().map(|c| c.as_ptr()).collect();
         listing_ptrs.push(ptr::null());
@@ -608,7 +648,7 @@ impl Call {
         put(&mut result.n64_md5, &id.n64_md5);
         put(&mut result.n64_md5_n64, &id.n64_md5_n64);
 
-        let profile = implied_profile.and_then(|p| CString::new(p).ok());
+        let profile = implied_profile.or_else(|| route.profile.clone()).and_then(|p| CString::new(p).ok());
         Some(Call {
             layout_ptr: layout.as_ptr(),
             platform_ptr: platform.as_ptr(),

@@ -145,7 +145,7 @@ fn body_text(r: &Request) -> String {
 }
 
 fn psp_route(root: &Path) -> Route {
-    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None }
+    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![] }
 }
 
 #[tokio::test]
@@ -533,7 +533,7 @@ impl Dc {
         write(&self.t.path().join("ra"), "saves/vmu_save_A1.bin", vmu);
     }
     fn key(&self) -> String {
-        Route { layout: "flycast".into(), platform: "dreamcast".into(), root: self.t.path().join("ra/saves"), options: vec![], sd_card: None }.state_key()
+        Route { layout: "flycast".into(), platform: "dreamcast".into(), root: self.t.path().join("ra/saves"), options: vec![], sd_card: None, profile: None, moved: vec![] }.state_key()
     }
 }
 
@@ -616,6 +616,80 @@ async fn a_claimed_save_whose_upload_fails_is_still_sent_next_time() {
     let third: Value = reqs(&server, "POST", "/api/sync/negotiate").await[2].body_json().unwrap();
     assert_eq!(third["saves"][0]["content_hash"], VMU_CLAIMED_HASH, "not the stale OLDHASH");
     assert!(!dc.st.saves[&save_key(7, "flycast")].dirty);
+}
+
+#[tokio::test]
+async fn a_switch_save_is_uploaded_labelled_with_the_emulator_argosy_names() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("eden");
+    // one Eden user, with a save for the game
+    let mut users = vec![0u8; 0x10 + 8 * 0xC8];
+    users[0x10..0x20].fill(0xAB);
+    write(&root, "nand/system/save/8000000000000010/su/avators/profiles.dat", &users);
+    write(&root, &format!("nand/user/save/0000000000000000/{}/0100000000010000/save.bin", "AB".repeat(16)), b"mine");
+    let r = rom_file(&t.path().join("roms"), "Odyssey [0100000000010000].nsp", "switch");
+    let name = "Odyssey [0100000000010000].zip";
+
+    let server = MockServer::start().await;
+    mock_negotiate_once(&server, vec![op("upload", None, name)]).await;
+    Mock::given(method("POST"))
+        .and(path("/api/saves"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(stored_json(21, name, "h")))
+        .mount(&server)
+        .await;
+    mock_complete(&server).await;
+
+    let env = standalone_env("eden", &root);
+    let c = client(&server);
+    let mut st = State::default();
+    let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&r, &env, None).await.unwrap();
+    assert!(rep.failed.is_empty(), "{rep:?}");
+
+    let up = &reqs(&server, "POST", "/api/saves").await[0];
+    assert!(body_text(up).contains("0100000000010000/save.bin"));
+    assert_eq!(query(up)["emulator"], "eden");
+    assert_eq!(st.saves[&save_key(7, "eden")].server_save_id, Some(21));
+}
+
+#[tokio::test]
+async fn the_run_the_game_first_advice_is_given_only_to_an_emulator_that_has_never_been_run() {
+    // a console export (JKSV): flat, with its own metadata file, which Sigil has nowhere to put
+    let mut export = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (file, bytes) in [(".nx_save_meta.bin", b"meta".as_slice()), ("save.bin", b"theirs".as_slice())] {
+        export.start_file(file, zip::write::SimpleFileOptions::default()).unwrap();
+        std::io::Write::write_all(&mut export, bytes).unwrap();
+    }
+    let export = export.finish().unwrap().into_inner();
+    let name = "Odyssey [0100000000010000].zip";
+    let server = MockServer::start().await;
+    mock_negotiate(&server, vec![op("download", Some(99), name)]).await;
+    Mock::given(method("GET"))
+        .and(path("/api/saves/99/content"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(export))
+        .mount(&server)
+        .await;
+    mock_complete(&server).await;
+    let c = client(&server);
+
+    for has_a_user in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("eden");
+        std::fs::create_dir_all(&root).unwrap();
+        if has_a_user {
+            let mut users = vec![0u8; 0x10 + 8 * 0xC8];
+            users[0x10..0x20].fill(0xAB);
+            write(&root, "nand/system/save/8000000000000010/su/avators/profiles.dat", &users);
+        }
+        let r = rom_file(&t.path().join("roms"), "Odyssey [0100000000010000].nsp", "switch");
+        let mut st = State::default();
+        let rep = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth)
+            .sync_rom(&r, &standalone_env("eden", &root), None)
+            .await
+            .unwrap();
+        assert_eq!(rep.failed.len(), 1, "{rep:?}");
+        assert_eq!(rep.failed[0].contains("Run the game once"), !has_a_user, "{}", rep.failed[0]);
+        assert!(!root.join("nand/user").exists(), "nothing was written");
+    }
 }
 
 #[cfg(unix)]

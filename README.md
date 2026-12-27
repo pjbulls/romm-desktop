@@ -15,6 +15,7 @@ Known emulators include:
   + [RPCS3](https://rpcs3.net/) (Sony PS3)
   + [Dolphin](https://dolphin-emu.org/) (Nintendo GameCube & Wii)
   + [Azahar](https://azahar-emu.org/) (Nintendo 3DS)
+  + [Eden](https://eden-emu.dev/) and [Ryubing](https://git.ryujinx.app/projects/Ryubing) (Nintendo Switch)
   + [xemu](https://xemu.app/) (Microsoft Xbox)
   + [Xenia Canary](https://github.com/xenia-canary/xenia-canary) (Microsoft Xbox 360)
   + More can be configured via additional [profiles](./crates/romm-core/src/profiles)

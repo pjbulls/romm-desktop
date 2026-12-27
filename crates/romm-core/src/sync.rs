@@ -37,11 +37,18 @@ pub struct EmuEnv {
     pub xdg_config: Option<PathBuf>,
 }
 
-pub fn identity_for(state: &mut State, rom: &LocalRom) -> Identity {
+impl EmuEnv {
+    /// A Switch emulator's `prod.keys`, if it has been given one. It lives in the profile's BIOS folder.
+    pub fn switch_keys(&self) -> Option<PathBuf> {
+        self.profile.platforms.iter().any(|p| p == "switch").then(|| self.bios_dir().ok())?.map(|d| d.join("prod.keys")).filter(|k| k.is_file())
+    }
+}
+
+pub fn identity_for(state: &mut State, rom: &LocalRom, prod_keys: Option<&Path>) -> Identity {
     if let Some(id) = cached_identity(state, rom) {
         return id;
     }
-    let id = unit::identify(&rom.launch_path, &rom.platform_slug);
+    let id = unit::identify_with_keys(&rom.launch_path, &rom.platform_slug, prod_keys);
     let found = !id.title_id.is_empty() || !id.save_id.is_empty() || id.features != 0 || !id.n64_md5.is_empty();
     if found {
         if let Some(r) = state.roms.get_mut(&rom.rom_id) {
@@ -200,7 +207,7 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
             }))
         }
         Kind::Unit(route) => {
-            sd_card_present(route)?;
+            save_folders_present(route)?;
             ensure_identified(route, id, rom)?;
             let Some(u) = unit::collect(route, id, &plan.content_name, sigil_state)? else { return Ok(None) };
             let modified = unit::newest_mtime(route, id, &plan.content_name).unwrap_or_else(SystemTime::now);
@@ -253,6 +260,13 @@ fn new_unowned(previous: Option<&[String]>, now: &[String]) -> Vec<String> {
 
 fn ensure_identified(route: &unit::Route, id: &Identity, rom: &LocalRom) -> Result<()> {
     if unit::needs_game_id(&route.platform) && !id.has_id() {
+        if route.platform == "switch" {
+            return Err(Error::msg(format!(
+                "can't tell which game \"{}\" is, so its saves can't be located. Put your prod.keys in the emulator's keys folder, \
+                 or name the file with its title id (like \"Game [0100000000010000].nsp\")",
+                rom.stem
+            )));
+        }
         return Err(Error::msg(format!(
             "can't tell which game \"{}\" is: no game id could be read from the ROM or its file name, so its saves can't be located. \
              Naming the file with its id (like \"Daxter [ULUS10064].iso\") is enough",
@@ -260,6 +274,20 @@ fn ensure_identified(route: &unit::Route, id: &Identity, rom: &LocalRom) -> Resu
         )));
     }
     Ok(())
+}
+
+/// A Switch emulator only has somewhere to put a save once it has made a user, and Ryubing once it has a save index.
+/// An archive Sigil can't place is refused the same way, so the advice is only given while one of those is missing.
+fn restore_error(route: &unit::Route, e: unit::UnitError) -> Error {
+    let unready = match route.layout.as_str() {
+        "eden" => route.profile.is_none(),
+        "ryujinx" => route.profile.is_none() || !route.root.join("bis/system/save/8000000000000000/0/imkvdb.arc").is_file(),
+        _ => false,
+    };
+    if unready && e.kind == unit::ErrorKind::NoTarget {
+        return Error::msg(format!("{e}. Run the game once in the emulator and save, then sync again"));
+    }
+    e.into()
 }
 
 fn ensure_title_id<'a>(title_id: &'a str, game: &str) -> Result<&'a str> {
@@ -341,7 +369,7 @@ pub struct SaveView {
 }
 
 pub fn saves_overview(env: &EmuEnv, rom: &LocalRom, db: &State) -> Result<Vec<SaveView>> {
-    let id = cached_identity(db, rom).unwrap_or_else(|| unit::identify(&rom.launch_path, &rom.platform_slug));
+    let id = cached_identity(db, rom).unwrap_or_else(|| unit::identify_with_keys(&rom.launch_path, &rom.platform_slug, env.switch_keys().as_deref()));
     let Some(plan) = route::plan(env, rom, &id) else { return Ok(vec![]) };
     let Some(local) = gather_from_state(db, rom, &id, &plan)? else { return Ok(vec![]) };
     let status = match db.saves.get(&save_key(rom.rom_id, &plan.label)).and_then(|r| r.last_hash.as_deref()) {
@@ -384,20 +412,27 @@ pub(crate) struct Placed {
     pub(crate) marked: bool,
 }
 
-fn sd_card_present(route: &unit::Route) -> Result<()> {
+fn save_folders_present(route: &unit::Route) -> Result<()> {
     match route.missing_sd_card() {
         Some(dir) => Err(Error::msg(format!(
             "Azahar is set to keep its SD card in {}, which isn't there, so its saves were left alone. \
              Connect that drive or change the folder in Azahar, then sync again",
             dir.display()
         ))),
-        None => Ok(()),
+        None => match route.missing_moved_folder() {
+            Some(dir) => Err(Error::msg(format!(
+                "Eden is set to keep its saves or NAND in {}, which isn't there, so its saves were left alone. \
+                 Connect that drive or change the folder in Eden, then sync again",
+                dir.display()
+            ))),
+            None => Ok(()),
+        },
     }
 }
 
 pub(crate) fn precheck(plan: &Plan) -> Result<()> {
     if let Kind::Unit(route) = &plan.kind {
-        sd_card_present(route)?;
+        save_folders_present(route)?;
     }
     if let Kind::Xbox { image, .. } = &plan.kind {
         xbox::check_writable(image).map_err(|e| Error::msg(format!("the server's save was not applied: {e}. Close xemu and sync again")))?;
@@ -501,7 +536,7 @@ impl<'a> Syncer<'a> {
     /// On platforms whose saves aren't tied to one game (Sega CD, Dreamcast, Saturn) it also
     /// claims any saves nobody owns yet, for this ROM when a session just ended.
     fn plan_and_claim(&mut self, rom: &LocalRom, env: &EmuEnv, in_session: bool) -> (Identity, Option<Plan>) {
-        let id = identity_for(self.state, rom);
+        let id = identity_for(self.state, rom, env.switch_keys().as_deref());
         let plan = route::plan(env, rom, &id);
         if let Some(p @ Plan { kind: Kind::Unit(route), .. }) = &plan {
             if unit::has_unowned_saves(&route.platform) {
@@ -695,7 +730,8 @@ impl<'a> Syncer<'a> {
                     local.backup_to(&backup)?;
                 }
                 let blob = self.state.sigil_state(&route.state_key());
-                let restored = unit::restore(route, cx.id, &plan.content_name, bytes, Some(server_name), blob.as_deref())?;
+                let restored = unit::restore(route, cx.id, &plan.content_name, bytes, Some(server_name), blob.as_deref())
+                    .map_err(|e| restore_error(route, e))?;
                 self.state.set_sigil_state(&route.state_key(), &restored.state);
                 Ok(Placed { name: upload_name(&cx.rom.stem, &extension_of_unit(bytes)), marked: restored.hardcore_marker })
             }
@@ -715,7 +751,7 @@ impl<'a> Syncer<'a> {
     async fn download_legacy(&mut self, cx: &Cx<'_>, plan: &Plan, route: &unit::Route, bundle: LegacyBundle<'_>, report: &mut SyncReport) -> Result<()> {
         let LegacyBundle { save_id, bytes, hash: legacy_hash } = bundle;
         let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
-        sd_card_present(route)?;
+        save_folders_present(route)?;
         let dest = |rel: &str| unit::file_in(&cx.env.data_root, route.sd_card.as_deref(), rel);
         saves::unpack_bundle_with(bytes, dest, &backup)?;
         // The files are on disk. A converted save is stored again below, which records it too.

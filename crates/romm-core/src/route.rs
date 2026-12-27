@@ -5,7 +5,7 @@ use crate::profiles::{SaveMode, RETROARCH};
 use crate::retroarch;
 use crate::state::LocalRom;
 use crate::sync::EmuEnv;
-use crate::unit::{self, Identity, Route};
+use crate::unit::{self, Identity, Moved, Route};
 use crate::xbox;
 use crate::xenia;
 
@@ -88,20 +88,81 @@ fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
         ("pcsx2", "ps2") => ("pcsx2_standalone", pcsx2_options(&root)),
         ("azahar", "3ds") => ("azahar", vec![]),
         ("rpcs3", "ps3") => ("rpcs3", vec![]),
+        ("eden", "switch") => ("eden", vec![]),
+        ("ryujinx", "switch") => ("ryujinx", vec![]),
         _ => return None,
     };
     let sd_card = (layout == "azahar").then(|| azahar_sd_card(&root, env.xdg_config.as_deref())).flatten();
-    Some(Route { layout: layout.into(), platform, root, options, sd_card })
+    let (moved, profile) = match layout {
+        "eden" => eden_folders(&root, env.xdg_config.as_deref()),
+        "ryujinx" => (vec![], ryujinx_user(&root)),
+        _ => (vec![], None),
+    };
+    Some(Route { layout: layout.into(), platform, root, options, sd_card, profile, moved })
 }
 
-fn azahar_config_candidates(root: &Path, xdg_config: Option<&Path>) -> Vec<PathBuf> {
+/// Where an emulator that writes a `qt-config.ini` keeps it, for the data folder `root`.
+fn qt_config_candidates(root: &Path, xdg_config: Option<&Path>, app_dir: &str) -> Vec<PathBuf> {
     const FILE: &str = "qt-config.ini";
     if root.components().any(|c| c.as_os_str() == ".var") {
         let app = root.parent().and_then(Path::parent);
-        return app.map(|a| a.join("config/azahar-emu").join(FILE)).into_iter().collect();
+        return app.map(|a| a.join("config").join(app_dir).join(FILE)).into_iter().collect();
     }
     let own = Some(root.join("config").join(FILE));
-    [own, xdg_config.map(|c| c.join("azahar-emu").join(FILE))].into_iter().flatten().collect()
+    [own, xdg_config.map(|c| c.join(app_dir).join(FILE))].into_iter().flatten().collect()
+}
+
+/// Eden's NAND and save folders, where `[Data Storage]` puts them outside its data folder, and the
+/// user it is set to play as. Its profiles are listed in the NAND folder; saves go in the save
+/// folder, which is the NAND folder unless set apart.
+fn eden_folders(root: &Path, xdg_config: Option<&Path>) -> (Vec<Moved>, Option<String>) {
+    let text = qt_config_candidates(root, xdg_config, "eden").iter().find_map(|p| read(p)).unwrap_or_default();
+    let storage = ini_section(&text, "Data%20Storage");
+    let folder = |key: &str| storage.get(key).map(|v| PathBuf::from(v.trim_matches('"'))).filter(|p| p.is_absolute());
+    let own = root.join("nand");
+    let nand = folder("nand_directory").unwrap_or_else(|| own.clone());
+    let save = folder("save_directory").unwrap_or_else(|| nand.clone());
+
+    let mut moved = Vec::new();
+    if save != own {
+        moved.push(Moved { prefix: "nand/user", folder: save, sub: "user" });
+    }
+    if nand != own {
+        moved.push(Moved { prefix: "nand/system", folder: nand.clone(), sub: "system" });
+    }
+
+    let system = ini_section(&text, "System");
+    let index = system
+        .get("current_user")
+        .filter(|_| system.get("current_user\\default").is_none_or(|d| d != "true"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    (moved, eden_users(&nand).into_iter().nth(index))
+}
+
+/// The users in Eden's `profiles.dat`, in its order, each named as its save folder is.
+fn eden_users(nand: &Path) -> Vec<String> {
+    const HEADER: usize = 0x10;
+    const ENTRY: usize = 0xC8;
+    let data = std::fs::read(nand.join("system/save/8000000000000010/su/avators/profiles.dat")).unwrap_or_default();
+    data.get(HEADER..)
+        .unwrap_or_default()
+        .chunks_exact(ENTRY)
+        .map(|entry| &entry[..16])
+        .filter(|uuid| uuid.iter().any(|b| *b != 0))
+        .map(|uuid| uuid.iter().rev().map(|b| format!("{b:02X}")).collect())
+        .collect()
+}
+
+/// The user Ryubing last played as, from its `Profiles.json`.
+fn ryujinx_user(root: &Path) -> Option<String> {
+    let text = read(&root.join("system/Profiles.json"))?;
+    let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    json.get("last_opened")?.as_str().filter(|id| !id.is_empty()).map(str::to_string)
+}
+
+fn azahar_config_candidates(root: &Path, xdg_config: Option<&Path>) -> Vec<PathBuf> {
+    qt_config_candidates(root, xdg_config, "azahar-emu")
 }
 
 /// A value as Qt's INI writer leaves it: maybe quoted, with backslash escapes.
@@ -225,7 +286,7 @@ fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: Str
 
     if is_unit_core(&platform, &core) {
         let options = retroarch::core_options(layout, &core);
-        let mk = |root: &Path| Route { layout: core.clone(), platform: platform.clone(), root: root.to_path_buf(), options: options.clone(), sd_card: None };
+        let mk = |root: &Path| Route { layout: core.clone(), platform: platform.clone(), root: root.to_path_buf(), options: options.clone(), sd_card: None, profile: None, moved: vec![] };
         let existing: Vec<&PathBuf> = dirs.iter().filter(|d| d.is_dir()).collect();
         let root = if existing.len() > 1 {
             existing
@@ -293,6 +354,8 @@ mod tests {
             ("azahar", "3ds", "azahar", "3ds"),
             ("azahar", "new-nintendo-3ds", "azahar", "3ds"),
             ("rpcs3", "ps3", "rpcs3", "ps3"),
+            ("eden", "switch", "eden", "switch"),
+            ("ryujinx", "switch", "ryujinx", "switch"),
         ] {
             let p = plan(&env(emu, t.path()), &rom("g", platform), &Identity::default()).unwrap_or_else(|| panic!("{emu}/{platform}"));
             let r = unit_route(&p);

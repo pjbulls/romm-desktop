@@ -227,8 +227,18 @@ mod choice_tests {
     }
 
     #[test]
+    fn switch_offers_eden_first_and_ryubing_as_the_alternative() {
+        let offered: Vec<String> = choices_for("switch").into_iter().map(|c| c.emulator).collect();
+        assert_eq!(offered, ["eden", "ryujinx"]);
+        let mut o = Map::new();
+        assert_eq!(emulator_for("switch", &o).unwrap(), "eden");
+        o.insert("switch".into(), "ryujinx".into());
+        assert_eq!(emulator_for("switch", &o).unwrap(), "ryujinx");
+    }
+
+    #[test]
     fn unsupported_platforms_offer_nothing() {
-        assert!(choices_for("switch").is_empty());
+        assert!(choices_for("wiiu").is_empty());
         assert!(choices_for("not-a-platform").is_empty());
     }
 
@@ -298,8 +308,8 @@ mod choice_tests {
         assert_eq!(emulator_for("nds", &o).unwrap(), "retroarch");
         o.insert("psx".into(), "retroarch".into());
         assert_eq!(emulator_for("psx", &o).unwrap(), "retroarch");
-        o.insert("switch".into(), "dolphin".into());
-        assert!(emulator_for("switch", &o).is_none());
+        o.insert("wiiu".into(), "dolphin".into());
+        assert!(emulator_for("wiiu", &o).is_none());
     }
 
     #[test]

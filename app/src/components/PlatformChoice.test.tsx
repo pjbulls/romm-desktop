@@ -55,10 +55,10 @@ describe("PlatformChoice", () => {
   });
 
   it("shows a message instead of a dropdown when nothing can play the platform", () => {
-    const html = render({ ...base, slug: "switch", name: "Nintendo Switch" });
+    const html = render({ ...base, slug: "wiiu", name: "Wii U" });
     expect(html).not.toContain("<select");
     expect(html).toContain("No supported emulator yet");
-    expect(html).toContain('data-testid="no-emulator-switch"');
+    expect(html).toContain('data-testid="no-emulator-wiiu"');
   });
 
   it("explains a saved emulator that can't play the platform and is being ignored", () => {

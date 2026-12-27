@@ -99,7 +99,7 @@ A game that exists as several files on your server (USA / Europe / Japan, revisi
 
 RomM answers a download of more than one file with a zip, so that is what the app unpacks, whatever `has_multiple_files` says (it only counts the files at the top of the folder). A folder holding a single file is saved as that file, under its own name.
 
-The launch file is picked in `find_launch_file`. Documents lose to everything, and RomM's `dlc/`, `hack/`, `update/` and similar folders lose to the rest of the game. RomM adds a `.m3u` naming every file to a zip that has none, so a playlist is launched only if it starts on a disc and either names a second one or is for a cue or gdi dump. An installed game keeps the launch file chosen when it was installed, so one installed wrongly before needs uninstalling and installing again.
+The launch file is picked in `find_launch_file`. Documents lose to everything, and RomM's `dlc/`, `hack/`, `update/` and similar folders lose to the rest of the game, as does a Switch update or DLC lying beside it, told apart by the title id or tag in its name. RomM adds a `.m3u` naming every file to a zip that has none, so a playlist is launched only if it starts on a disc and either names a second one or is for a cue or gdi dump. An installed game keeps the launch file chosen when it was installed, so one installed wrongly before needs uninstalling and installing again.
 
 ## Save and state syncing
 
