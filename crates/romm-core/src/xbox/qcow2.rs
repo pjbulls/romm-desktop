@@ -38,7 +38,11 @@ fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(b[..8].try_into().unwrap())
 }
 
+/// A disk image: qcow2, or (opened with [`Qcow2::open`]) a raw one, where the file is the disk. Writes to
+/// either go through the same undo journal.
 pub struct Qcow2<R> {
+    /// No mapping: a disk offset is a file offset.
+    raw: bool,
     r: R,
     file_len: u64,
     version: u32,
@@ -87,6 +91,41 @@ impl BackingFile for Cursor<Vec<u8>> {
 }
 
 impl<R: Read + Seek> Qcow2<R> {
+    /// Opens a qcow2 image, or takes anything without the qcow2 magic as a raw one, which xemu also runs.
+    /// A file that isn't a disk at all is caught when no Xbox partition is found in it.
+    pub fn open(mut r: R) -> XboxResult<Self> {
+        let file_len = r.seek(SeekFrom::End(0))?;
+        r.seek(SeekFrom::Start(0))?;
+        let mut magic = [0u8; 4];
+        if file_len >= magic.len() as u64 {
+            r.read_exact(&mut magic)?;
+        }
+        if magic == MAGIC {
+            return Self::new(r);
+        }
+        if file_len <= super::E_OFFSET {
+            return Err(err("not a qcow2 image, and too small to be a raw Xbox hard disk"));
+        }
+        Ok(Qcow2 {
+            raw: true,
+            r,
+            file_len,
+            version: 0,
+            cluster_bits: 16,
+            size: file_len,
+            l1: Vec::new(),
+            l2: HashMap::new(),
+            decompressed: HashMap::new(),
+            dirty: false,
+            l1_off: 0,
+            rt_off: 0,
+            rt_entries: 0,
+            rt: Vec::new(),
+            cannot_write: None,
+            tx: None,
+        })
+    }
+
     pub fn new(mut r: R) -> XboxResult<Self> {
         let file_len = r.seek(SeekFrom::End(0))?;
         if file_len < 72 {
@@ -172,6 +211,7 @@ impl<R: Read + Seek> Qcow2<R> {
         };
 
         Ok(Qcow2 {
+            raw: false,
             r,
             file_len,
             version,
@@ -293,6 +333,11 @@ impl<R: Read + Seek> BlockRead for Qcow2<R> {
     fn read_at(&mut self, mut off: u64, mut buf: &mut [u8]) -> XboxResult<()> {
         if off.checked_add(buf.len() as u64).is_none_or(|e| e > self.size) {
             return Err(err("read past the end of the disk"));
+        }
+        if self.raw {
+            self.r.seek(SeekFrom::Start(off))?;
+            self.r.read_exact(buf)?;
+            return Ok(());
         }
         let cs = self.cluster_size();
         while !buf.is_empty() {
@@ -630,6 +675,9 @@ impl<R: BackingFile> BlockWrite for Qcow2<R> {
     fn write_at(&mut self, mut off: u64, mut data: &[u8]) -> XboxResult<()> {
         if off.checked_add(data.len() as u64).is_none_or(|e| e > self.size) {
             return Err(err("write past the end of the disk"));
+        }
+        if self.raw {
+            return self.raw_write(off, data);
         }
         let cs = self.cluster_size();
         while !data.is_empty() {

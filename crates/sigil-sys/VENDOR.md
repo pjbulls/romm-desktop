@@ -76,6 +76,18 @@ From `8a2ed92` (26 commits; libchdr and tiny-AES-c did not move).
   `write_from`) for saves too big for memory, `sigil_result_from_id`, and the new CD-i, ARMSX1 and mupen64plus
   goodname handling. None is routed in `route.rs`.
 
+## Notes from the `d65cddd` bump
+
+From `7d2e26b` (Argosy 3.12.0's pin).
+
+* **The result grew to V7.** `sigil_result` gained `xbox_signature_key` (kept in a game's identity), N64 names for
+  Gopher64, a header title, and Genesis backup-RAM and disc-number fields. Requests are unchanged.
+* **Xbox re-signing.** `src/xbox_seal_shim.c`, outside `vendor/`, wraps `sigil_xbox_reseal` from the internal header
+  `src/xbox_seal.h`, so check it compiles and that `xbox/seal.rs`'s tests pass after a bump. It guards one case the
+  function doesn't: with no destination drive key it would write an uninitialised value over locked signatures.
+* **Not used:** Sigil's Xbox units (`UDATA/<id>/...`), which are not the layout Argosy uploads for hakuX, and its
+  drive reader and writer; `xbox/` keeps its own.
+
 ## Notes from the `7d2e26b` bump
 
 From `8dab141` (77 commits, sigil 2.0; libchdr and tiny-AES-c did not move). Sigil's `docs/migrating-to-v2.md`

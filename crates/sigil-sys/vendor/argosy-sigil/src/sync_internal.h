@@ -183,8 +183,6 @@ bool sigil_sync_listed(const sigil_sync_request *req, const char *path);
 int sigil_sync_read_file(const sigil_sync_request *req, const char *path, size_t cap, uint8_t **out, size_t *len);
 /** `path` holds exactly `len` bytes of `data`. */
 bool sigil_sync_file_holds(const sigil_sync_request *req, const char *path, const uint8_t *data, size_t len);
-/** `path` lies under the save root: relative, with no ".." segment. */
-bool sigil_sync_path_inside(const char *path);
 /** Writes `path` through the request and reads it back; SIGIL_ERR_IO when
  *  either fails or `path` would leave the save root. */
 int sigil_sync_put(const sigil_sync_request *req, const char *path, const uint8_t *data, size_t len);
@@ -391,16 +389,21 @@ int sigil_sync_restore_cdi(sigil_sync_ctx *x, const uint8_t *unit, size_t len, s
 
 /* ---- the original Xbox's hard drive (sync_xbox.c) ------------------------------ */
 
-/** Collect on Xbox: a zip of the game's UDATA and TDATA folders off the drive image's E:. */
-int sigil_sync_collect_xbox(sigil_sync_ctx *x, sigil_sync_result *r);
 /**
- * Restore on Xbox: the unit's files replace the game's two folders on the
- * drive image, which is written back and read back: only the parts that
- * changed when the request can write part of a file, else the whole file.
- * SIGIL_ERR_NO_TARGET, naming the drive, when the save root holds none.
+ * Collect on Xbox: a zip of the game's UDATA and TDATA folders, off the drive
+ * image's E: or from the folder that stands for it, signed as a retail
+ * console signs them.
  */
-int sigil_sync_restore_xbox(sigil_sync_ctx *x, const uint8_t *unit, size_t len, sigil_sync_result *r,
-                            char local_identity[33]);
+int sigil_sync_collect_xbox(sigil_sync_ctx *x, const sigil_layout *layout, sigil_sync_result *r);
+/**
+ * Restore on Xbox: the unit's files, signed for the request's emulator,
+ * replace the game's two folders. A drive image is written back and read
+ * back: only the parts that changed when the request can write part of a
+ * file, else the whole file. SIGIL_ERR_NO_TARGET, naming the drive, when the
+ * save root holds none.
+ */
+int sigil_sync_restore_xbox(sigil_sync_ctx *x, const sigil_layout *layout, const uint8_t *unit, size_t len,
+                            sigil_sync_result *r, char local_identity[33]);
 
 /* Whose a save is. A carried save is another game's that the game's unit
  * holds beside the game's own: a companion's on collect, any id but the
@@ -537,6 +540,17 @@ int sigil_sync_gather_card_saves(const sigil_sync_ctx *x, sigil_sync_cards *s, s
 bool sigil_sync_cards_hold_id(const void *cards, const char *owner_id);
 /** The ids on the game's own card that are neither the game's nor a companion's, each with its save count. */
 int sigil_sync_other_ids(const sigil_sync_ctx *x, const sigil_sync_cards *cards, sigil_sync_result *r);
+/** Gives r->other_ids room for `most` ids. */
+int sigil_sync_other_ids_begin(sigil_sync_result *r, size_t most);
+/** Counts one save under `id` in r->other_ids, unless it is the game's, a companion's or empty. */
+void sigil_sync_other_ids_add(const sigil_sync_request *req, sigil_sync_result *r, const char *id);
+/** Sorts r->other_ids by id. */
+void sigil_sync_other_ids_end(sigil_sync_result *r);
+/**
+ * A unit holding none of the game's saves: r->other_ids gets the ids its
+ * saves carry that aren't a companion's. SIGIL_ERR_NOT_FOUND when there are none.
+ */
+int sigil_sync_unit_other_ids(const sigil_sync_ctx *x, const uint8_t *unit, size_t len, sigil_sync_result *r);
 int sigil_sync_place_on_cards(const sigil_sync_ctx *x, sigil_sync_cards *cards, sigil_sync_saves *incoming,
                               sigil_sync_result *r);
 

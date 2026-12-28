@@ -132,7 +132,10 @@ static const gpgx_cart GPGX_CARTS[] = {
 
 /* The core options template variables read, with the value each takes when
  * the request gives none: the emulator's own default. xemu has none for
- * hdd_path, so {xemu_hdd} has no value until the request sends it. Beetle
+ * hdd_path, so {xemu_hdd} has no value until the request sends it, and
+ * {xemu_eeprom} has none either: xemu makes the EEPROM beside xemu.toml,
+ * which need not be the save root, and writes its path in the setting
+ * (system/vl.c get_eeprom_path at v0.8.136). Beetle
  * PSX's card indexes take the build's prefix: beetle_psx_ on the software
  * core, beetle_psx_hw_ otherwise. */
 typedef struct {
@@ -152,6 +155,8 @@ static const variable_option VARIABLE_OPTIONS[] = {
     { "right_index", "memcard_right_index", "1", true, false },
     { "xemu_hdd", "hdd_path", NULL, false, true },
     { "x1box_hdd", "hdd_path", "hdd.img", false, true },
+    { "xemu_eeprom", "eeprom_path", NULL, false, true },
+    { "x1box_eeprom", "eeprom_path", "eeprom.bin", false, true },
 };
 
 const char *sigil_save_variable_option(const char *layout, const char *var, size_t len, char key[64],
@@ -221,6 +226,11 @@ typedef struct {
 /* The N64 fields of a result new enough to carry them, else NULL. */
 static const sigil_result *n64_result(const sigil_save_request *req) {
     return req->result && req->result->struct_version >= SIGIL_RESULT_V4 ? req->result : NULL;
+}
+
+/* The Gopher64 fields of a result new enough to carry them, else NULL. */
+static const sigil_result *n64_result_v5(const sigil_save_request *req) {
+    return req->result && req->result->struct_version >= SIGIL_RESULT_V5 ? req->result : NULL;
 }
 
 /* mupen64plus names a save with the MD5's first eight digits. */
@@ -355,6 +365,10 @@ static const char *variable_value(const expand_ctx *ctx, const char *name, size_
     if (len == 14 && strncmp(name, "m64p_save_name", 14) == 0) return ctx->m64p_save_name;
     if (len == 7 && strncmp(name, "n64_md5", 7) == 0) return n64_result(req) ? req->result->n64_md5 : NULL;
     if (len == 11 && strncmp(name, "n64_md5_n64", 11) == 0) return n64_result(req) ? req->result->n64_md5_n64 : NULL;
+    if (len == 10 && strncmp(name, "n64_sha256", 10) == 0) return n64_result_v5(req) ? req->result->n64_sha256 : NULL;
+    if (len == 17 && strncmp(name, "n64_gopher64_name", 17) == 0) {
+        return n64_result_v5(req) ? req->result->n64_gopher64_name : NULL;
+    }
     if (len == 9 && strncmp(name, "cart_size", 9) == 0) {
         const gpgx_cart *cart = gpgx_cart_for(req);
         return cart ? cart->name : NULL;
@@ -385,7 +399,28 @@ static bool expand_template(const expand_ctx *ctx, const char *template_, char *
     return n > 0;
 }
 
+bool sigil_save_expand(const sigil_save_request *req, const char *template_, char out[SIGIL_SAVE_PATH_MAX]) {
+    expand_ctx ctx;
+    expand_ctx_init(&ctx, req);
+    return expand_template(&ctx, template_, out, SIGIL_SAVE_PATH_MAX);
+}
+
 /* ---- listing --------------------------------------------------------------- */
+
+bool sigil_save_path_inside(const char *path) {
+    if (!path[0] || path[0] == '/' || path[0] == '\\' || path[1] == ':') return false;
+    for (const char *s = path; *s;) {
+        size_t n = strcspn(s, "/\\");
+        if (n == 2 && s[0] == '.' && s[1] == '.') return false;
+        s += n;
+        if (*s) s++;
+    }
+    return true;
+}
+
+sigil_io *sigil_save_open_raw(sigil_save_open_fn open, void *ctx, const char *path) {
+    return open && sigil_save_path_inside(path) ? open(ctx, path) : NULL;
+}
 
 bool sigil_save_listed(const sigil_save_request *req, const char *path) {
     size_t n = strlen(path);

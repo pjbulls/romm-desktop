@@ -21,7 +21,7 @@ pub const SIGIL_ERR_NO_TARGET: c_int = -15;
 pub const SIGIL_ERR_AMBIGUOUS: c_int = -16;
 pub const SIGIL_ERR_KEYS_INCOMPATIBLE: c_int = -17;
 
-pub const SIGIL_RESULT_V4: u32 = 4;
+pub const SIGIL_RESULT_V7: u32 = 7;
 pub const SIGIL_SAVE_REQUEST_V1: u32 = 1;
 pub const SIGIL_SYNC_REQUEST_V5: u32 = 5;
 pub const SIGIL_SYNC_RESULT_V4: u32 = 4;
@@ -64,6 +64,16 @@ pub struct sigil_result {
     pub n64_header: [c_char; 24],
     pub n64_md5: [c_char; 33],
     pub n64_md5_n64: [c_char; 33],
+    pub n64_sha256: [c_char; 65],
+    pub n64_gopher64_name: [c_char; 24],
+    /// Xbox: the XBE certificate's signature key as 32 hex digits, which a save's signatures are made from.
+    pub xbox_signature_key: [c_char; 33],
+    pub header_title: [c_char; 129],
+    pub genesis_ram_type: u32,
+    pub genesis_ram_start: u32,
+    pub genesis_ram_end: u32,
+    pub disc_number: u32,
+    pub disc_count: u32,
 }
 
 #[repr(C)]
@@ -235,7 +245,33 @@ pub struct sigil_sync_result {
     pub other_id_count: usize,
 }
 
+/// One save file handed to [`romm_xbox_reseal`], named as in a Sigil unit (`UDATA/<title id>/...`).
+#[repr(C)]
+pub struct romm_xbox_file {
+    pub name: *const c_char,
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+pub const SIGIL_XBOX_KEY: usize = 16;
+
 extern "C" {
+    /// The title key a retail Xbox gives the game whose XBE certificate holds `signature_key`.
+    pub fn sigil_xbox_title_key(signature_key: *const u8, key: *mut u8);
+    /// The hard-drive key in a 256-byte EEPROM image; false when no console's key opens it.
+    pub fn sigil_xbox_eeprom_key(eeprom: *const u8, len: usize, key: *mut u8) -> bool;
+    /// src/xbox_seal_shim.c. Key pointers are 16 bytes; a null `*_hd` is a console whose drive key isn't known.
+    pub fn romm_xbox_reseal(
+        files: *const romm_xbox_file,
+        count: usize,
+        from_title: *const u8,
+        from_hd: *const u8,
+        to_title: *const u8,
+        to_hd: *const u8,
+        locked: *mut usize,
+        loose: *mut u8,
+    ) -> c_int;
+
     pub fn sigil_extract_from_path(
         path: *const c_char,
         hint: sigil_platform,
@@ -282,11 +318,14 @@ mod layout_tests {
 
     #[test]
     fn result_layout() {
-        assert_eq!(size_of::<sigil_result>(), 220);
+        assert_eq!(size_of::<sigil_result>(), 492);
         assert_eq!(offset_of!(sigil_result, platform), 100);
         assert_eq!(offset_of!(sigil_result, features), 124);
         assert_eq!(offset_of!(sigil_result, n64_header), 128);
         assert_eq!(offset_of!(sigil_result, n64_md5_n64), 185);
+        assert_eq!(offset_of!(sigil_result, xbox_signature_key), 307);
+        assert_eq!(offset_of!(sigil_result, genesis_ram_type), 472);
+        assert_eq!(offset_of!(sigil_result, disc_count), 488);
     }
 
     #[test]

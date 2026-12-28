@@ -158,6 +158,20 @@ fn marked_form(l: &LocalUnit) -> Option<Hashes> {
     Some(Hashes { identity: h.clone(), content: h })
 }
 
+fn disk_hashes(l: &LocalUnit) -> Option<Hashes> {
+    let h = unit::content_hash(l.as_on_disk.as_deref()?);
+    Some(Hashes { identity: h.clone(), content: h })
+}
+
+/// Whether to compare a converted save as it sits on disk. Saves synced before the conversion are on the
+/// server in that form, so once the server has moved on, an untouched one must read as unchanged rather
+/// than conflict. While the server still holds it, the converted form is what differs, and is pushed.
+fn compare_as_on_disk(disk: &Hashes, converted: Option<&Hashes>, held: Option<&Point>, current: Option<&Point>) -> bool {
+    let Some(current) = current else { return false };
+    let is = |p: Option<&Point>| p.and_then(|p| p.save.as_ref()).is_some_and(|h| h.content == disk.content);
+    !is_current(converted, current) && held.is_none_or(|h| h.id != current.id) && (is(held) || is(Some(current)))
+}
+
 pub(crate) fn known_form(plain: Hashes, marked: impl FnOnce() -> Option<Hashes>, known: &[&str]) -> (Hashes, bool) {
     if known.contains(&plain.content.as_str()) {
         return (plain, false);
@@ -302,6 +316,10 @@ impl<'a> Syncer<'a> {
                 (Some(h), marked)
             }
             (_, h) => (h, false),
+        };
+        let local_h = match local.and_then(disk_hashes) {
+            Some(disk) if compare_as_on_disk(&disk, local_h.as_ref(), held.as_ref(), current.as_ref()) => Some(disk),
+            _ => local_h,
         };
         let held = held.or_else(|| {
             if location.is_some() || self.state.channels.contains_key(&channel_key(rom_id)) {
@@ -529,7 +547,7 @@ mod tests {
     fn only_a_plan_sigil_runs_takes_a_neutral_save() {
         let unit = plan_of(Kind::Unit(crate::unit::Route { layout: "gambatte".into(), platform: "gb".into(), root: PathBuf::new(), options: vec![], sd_card: None, profile: None, moved: vec![] }));
         let raw = plan_of(Kind::Raw { path: PathBuf::from("Game.srm"), exists: false });
-        let xbox = plan_of(Kind::Xbox { image: PathBuf::new(), save_id: String::new() });
+        let xbox = plan_of(Kind::Xbox { image: PathBuf::new(), save_id: String::new(), eeprom: PathBuf::new() });
         let folder = plan_of(Kind::Folder { content: PathBuf::new(), title_id: String::new() });
         let neutral = save_in(Some(FORMAT_NEUTRAL));
 
@@ -633,6 +651,23 @@ mod tests {
         assert_eq!(decide(None, Some(&cur), Some(&h("old"))), Decision::Conflict(6));
     }
 
+    #[test]
+    fn a_converted_save_synced_as_it_sits_on_disk_is_not_a_conflict() {
+        let point = |id, c: &str| Point { id, save: Some(Hashes { content: c.into(), identity: c.into() }) };
+        let hashes = |c: &str| Hashes { content: c.into(), identity: c.into() };
+        let (disk, converted) = (hashes("retail"), hashes("hakux"));
+        let (held, moved) = (point(5, "retail"), point(6, "theirs"));
+
+        // The server moved on and the device didn't touch its save: take the server's.
+        assert!(compare_as_on_disk(&disk, Some(&converted), Some(&held), Some(&moved)));
+        assert_eq!(decide(Some(&held), Some(&moved), Some(&disk)), Decision::Download(6));
+        // The server still holds the old form: the converted one is what differs, and is pushed.
+        assert!(!compare_as_on_disk(&disk, Some(&converted), Some(&held), Some(&held)));
+        assert_eq!(decide(Some(&held), Some(&held), Some(&converted)), Decision::Push { expected: Some(5), parent: Some(5) });
+        // A change made here and there is still a conflict.
+        assert!(!compare_as_on_disk(&hashes("played"), Some(&converted), Some(&held), Some(&moved)));
+    }
+
     fn hs(c: &str) -> Hashes {
         Hashes { content: c.into(), identity: c.into() }
     }
@@ -648,6 +683,7 @@ mod tests {
             hash: unit::content_hash(data),
             changed: false,
             marked: false,
+            as_on_disk: None,
         }
     }
 

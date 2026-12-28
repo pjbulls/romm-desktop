@@ -81,19 +81,8 @@ bool sigil_sync_file_holds(const sigil_sync_request *req, const char *path, cons
     return same;
 }
 
-bool sigil_sync_path_inside(const char *path) {
-    if (!path[0] || path[0] == '/' || path[0] == '\\' || path[1] == ':') return false;
-    for (const char *s = path; *s;) {
-        size_t n = strcspn(s, "/\\");
-        if (n == 2 && s[0] == '.' && s[1] == '.') return false;
-        s += n;
-        if (*s) s++;
-    }
-    return true;
-}
-
 int sigil_sync_put(const sigil_sync_request *req, const char *path, const uint8_t *data, size_t len) {
-    if (!sigil_sync_path_inside(path) || req->write(req->write_ctx, path, data, len) != 0 ||
+    if (!sigil_save_path_inside(path) || req->write(req->write_ctx, path, data, len) != 0 ||
         !sigil_sync_file_holds(req, path, data, len)) {
         return SIGIL_ERR_IO;
     }
@@ -113,7 +102,7 @@ static bool file_matches(const sigil_sync_request *req, const char *path, uint64
 
 int sigil_sync_put_from(const sigil_sync_request *req, const char *path, const sigil_io *src, uint64_t len,
                         const char md5[33], uint64_t cap) {
-    if (!sigil_sync_path_inside(path)) return SIGIL_ERR_IO;
+    if (!sigil_save_path_inside(path)) return SIGIL_ERR_IO;
     sigil_save_write_from_fn write_from = req->write_from;
     int rc = SIGIL_OK;
     if (write_from) {
@@ -130,11 +119,11 @@ int sigil_sync_put_from(const sigil_sync_request *req, const char *path, const s
 }
 
 int sigil_sync_drop(const sigil_sync_request *req, const char *path) {
-    return sigil_sync_path_inside(path) && req->remove(req->write_ctx, path) == 0 ? SIGIL_OK : SIGIL_ERR_IO;
+    return sigil_save_path_inside(path) && req->remove(req->write_ctx, path) == 0 ? SIGIL_OK : SIGIL_ERR_IO;
 }
 
 int sigil_sync_make_dir(const sigil_sync_request *req, const char *path) {
-    return sigil_sync_path_inside(path) && req->make_dir(req->write_ctx, path) == 0 ? SIGIL_OK : SIGIL_ERR_IO;
+    return sigil_save_path_inside(path) && req->make_dir(req->write_ctx, path) == 0 ? SIGIL_OK : SIGIL_ERR_IO;
 }
 
 /* The key the state keeps a game's sync under: the lowest of its ids, so
@@ -666,6 +655,20 @@ static int unit_saves(const sigil_sync_ctx *x, const uint8_t *unit, size_t len, 
     return rc;
 }
 
+int sigil_sync_unit_other_ids(const sigil_sync_ctx *x, const uint8_t *unit, size_t len, sigil_sync_result *r) {
+    sigil_sync_saves saves;
+    size_t sizes[SIGIL_DEVICE_COUNT] = { 0 };
+    sigil_sync_saves_init(&saves, x->kind);
+    int rc = unit_saves(x, unit, len, &saves, sizes);
+    if (rc == SIGIL_OK) rc = sigil_sync_other_ids_begin(r, saves.count);
+    for (size_t i = 0; i < saves.count && rc == SIGIL_OK; i++) {
+        if (saves.items[i].owner == SYNC_OWN_CARRIED) sigil_sync_other_ids_add(x->req, r, saves.items[i].owner_id);
+    }
+    if (rc == SIGIL_OK) sigil_sync_other_ids_end(r);
+    sigil_sync_saves_free(&saves);
+    return rc == SIGIL_OK && r->other_id_count == 0 ? SIGIL_ERR_NOT_FOUND : rc;
+}
+
 int sigil_sync_request_saves(const sigil_sync_ctx *x, const uint8_t *unit, size_t len, sigil_sync_saves *out,
                              size_t sizes[SIGIL_DEVICE_COUNT], sigil_sync_result *r) {
     sigil_sync_saves_init(out, x->kind);
@@ -708,7 +711,7 @@ int sigil_sync_write_and_verify(const sigil_sync_ctx *x, const char *path, int d
     free(image);
     if (rc != SIGIL_OK) return rc;
 
-    sigil_io *io = req->save.open(req->save.open_ctx, path);
+    sigil_io *io = sigil_save_open_raw(req->save.open, req->save.open_ctx, path);
     if (!io) return SIGIL_ERR_IO;
     void *back = NULL;
     int format = 0;

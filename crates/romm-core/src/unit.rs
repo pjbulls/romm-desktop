@@ -49,6 +49,9 @@ pub struct Identity {
     pub n64_md5: String,
     #[serde(default)]
     pub n64_md5_n64: String,
+    /// Xbox: the XBE certificate's signature key (32 hex digits), needed to move a save between emulators.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub xbox_signature_key: String,
 }
 
 pub fn needs_game_id(sigil_platform: &str) -> bool {
@@ -146,7 +149,7 @@ pub fn identify_with_keys(rom: &Path, romm_platform: &str, prod_keys: Option<&Pa
         opts.support = &support;
     }
     let mut out: ffi::sigil_result = unsafe { std::mem::zeroed() };
-    out.struct_version = ffi::SIGIL_RESULT_V4;
+    out.struct_version = ffi::SIGIL_RESULT_V7;
     let rc = unsafe { ffi::sigil_extract_from_path(path.as_ptr(), platform_enum(&platform), &opts, &mut out) };
     if rc != ffi::SIGIL_OK {
         tracing::debug!("sigil could not identify {}: {}", rom.display(), strerror(rc));
@@ -159,6 +162,7 @@ pub fn identify_with_keys(rom: &Path, romm_platform: &str, prod_keys: Option<&Pa
     id.n64_header = get(&out.n64_header);
     id.n64_md5 = get(&out.n64_md5);
     id.n64_md5_n64 = get(&out.n64_md5_n64);
+    id.xbox_signature_key = get(&out.xbox_signature_key);
     id
 }
 
@@ -638,7 +642,7 @@ impl Call {
         let claimed_ptrs: Vec<*const c_char> = claimed_c.iter().map(|c| c.as_ptr()).collect();
 
         let mut result: Box<ffi::sigil_result> = Box::new(unsafe { std::mem::zeroed() });
-        result.struct_version = ffi::SIGIL_RESULT_V4;
+        result.struct_version = ffi::SIGIL_RESULT_V7;
         put(&mut result.title_id, &id.title_id);
         put(&mut result.raw_serial, &id.raw_serial);
         put(&mut result.save_id, &id.save_id);

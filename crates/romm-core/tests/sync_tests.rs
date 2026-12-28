@@ -1180,6 +1180,82 @@ fn xemu_export(image: &Path, id: &str) -> Option<Vec<u8>> {
     romm_core::xbox::FileHdd::open(image).unwrap().export_zip(id).unwrap()
 }
 
+const SIGNATURE_KEY: &str = "101112131415161718191A1B1C1D1E1F";
+const PROGRESS: &[u8] = b"level 12, 40 gold, the bridge is down";
+// HMAC-SHA1 of PROGRESS under hakuX's all-zero title key, and under the retail key for SIGNATURE_KEY.
+const HAKUX_SIGNATURE: [u8; 20] = [0x44, 0xBB, 0xE7, 0x47, 0x3B, 0xA7, 0xD0, 0x5C, 0x5C, 0x34, 0x63, 0x73, 0xE9, 0xAA, 0x16, 0x6C, 0xD5, 0xB3, 0x02, 0xB8];
+const RETAIL_SIGNATURE: [u8; 20] = [0x39, 0xB4, 0x74, 0x98, 0x45, 0x2C, 0x11, 0x5D, 0x30, 0x0B, 0x4D, 0xB3, 0x11, 0xCD, 0xC4, 0x95, 0x2E, 0x48, 0xC4, 0x58];
+
+fn signed_zip(signature: [u8; 20]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    z.start_file("55550001/slot0/save.bin", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(PROGRESS).unwrap();
+    z.write_all(&signature).unwrap();
+    z.finish().unwrap().into_inner()
+}
+
+fn xemu_signed_setup(dir: &Path) -> Xemu {
+    let mut x = xemu_setup(dir, "55550001");
+    let id = Identity { platform: "xbox".into(), save_id: "55550001".into(), xbox_signature_key: SIGNATURE_KEY.into(), ..Default::default() };
+    with_identity(&mut x.st, &x.rom.clone(), id);
+    x
+}
+
+#[tokio::test]
+async fn xemu_saves_go_to_the_server_signed_as_hakux_signs_them() {
+    let server = MockServer::start().await;
+    let want = unit::content_hash(&signed_zip(HAKUX_SIGNATURE));
+    mock_negotiate(&server, vec![op("upload", None, "Halo.zip")]).await;
+    mock_save_upload(&server, &want).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let mut x = xemu_signed_setup(t.path());
+    romm_core::xbox::import_save(&x.image, "55550001", &signed_zip(RETAIL_SIGNATURE)).unwrap();
+    let on_disk = std::fs::read(&x.image).unwrap();
+
+    // A save synced before it was re-signed was recorded as it sits on disk: still unchanged.
+    let before = unit::content_hash(&xemu_export(&x.image, "55550001").unwrap());
+    x.st.save_record(7, "xemu").mark_synced(&before, Some(11), Some(SERVER_TIME.into()));
+    assert_eq!(saves_overview(&x.env, &x.rom, &x.st).unwrap()[0].status, SaveStatus::Synced);
+    x.st.saves.clear();
+
+    let c = client(&server);
+    let rep = syncer(&c, &mut x.st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&x.rom, &x.env, None).await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    let up = &reqs(&server, "POST", "/api/saves").await[0];
+    assert_eq!(query(up)["content_hash"], want);
+    assert_eq!(std::fs::read(&x.image).unwrap(), on_disk, "reading a save must not touch the disk image");
+}
+
+#[tokio::test]
+async fn xemu_restores_a_hakux_save_signed_for_the_retail_kernel() {
+    let server = MockServer::start().await;
+    let theirs = signed_zip(HAKUX_SIGNATURE);
+    let want = unit::content_hash(&theirs);
+    mock_negotiate_once(&server, vec![op("download", Some(99), "Halo.zip")]).await;
+    mock_negotiate(&server, vec![op("no_op", Some(99), "Halo.zip")]).await;
+    mock_save_content(&server, 99, theirs).await;
+    mock_complete(&server).await;
+
+    let t = tempfile::tempdir().unwrap();
+    let mut x = xemu_signed_setup(t.path());
+    let c = client(&server);
+    let rep = syncer(&c, &mut x.st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&x.rom, &x.env, None).await.unwrap();
+    assert!(rep.is_clean(), "{rep:?}");
+    assert_eq!(
+        unit::content_hash(&xemu_export(&x.image, "55550001").unwrap()),
+        unit::content_hash(&signed_zip(RETAIL_SIGNATURE)),
+        "the disk holds the save signed for xemu"
+    );
+
+    let rep = syncer(&c, &mut x.st, &t.path().join("bak"), ConflictPolicy::KeepBoth).sync_rom(&x.rom, &x.env, None).await.unwrap();
+    assert!(rep.is_clean() && rep.unchanged == 1, "{rep:?}");
+    let neg: Value = reqs(&server, "POST", "/api/sync/negotiate").await[1].body_json().unwrap();
+    assert_eq!(neg["saves"][0]["content_hash"], want.as_str(), "the disk still reads as the server's save");
+}
+
 #[tokio::test]
 async fn xemu_restores_a_server_save_into_the_disk_image_and_then_agrees_with_the_server() {
     let server = MockServer::start().await;

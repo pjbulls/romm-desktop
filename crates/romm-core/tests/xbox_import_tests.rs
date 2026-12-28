@@ -3,7 +3,7 @@ mod common;
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
-use std::io::{Cursor, Write};
+use std::io::{Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -11,7 +11,7 @@ use common::{qemu, Flaky, MemDisk};
 use romm_core::saves::md5_bytes;
 use romm_core::unit::content_hash;
 use romm_core::xbox::qcow2::{journal_path, recover_journal, Qcow2};
-use romm_core::xbox::{import_save, BlockRead, FileHdd, XboxHdd};
+use romm_core::xbox::{import_save, BlockRead, BlockWrite, FileHdd, XboxHdd};
 use serde_json::Value;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -100,6 +100,48 @@ fn check_qemu(img: &Path) {
     if qemu::require() {
         qemu::check(img).unwrap_or_else(|e| panic!("{e}"));
     }
+}
+
+/// The fixture's disk written out as a raw image, where the file is the disk.
+fn write_raw(qcow2: &Path, raw: &Path) {
+    let mut disk = Qcow2::new(std::fs::File::open(qcow2).unwrap()).unwrap();
+    let mut out = std::fs::File::create(raw).unwrap();
+    let (size, zeros) = (disk.size(), vec![0u8; 4 << 20]);
+    let mut buf = zeros.clone();
+    for off in (0..size).step_by(buf.len()) {
+        let n = buf.len().min((size - off) as usize);
+        disk.read_at(off, &mut buf[..n]).unwrap();
+        if buf[..n] != zeros[..n] {
+            out.seek(SeekFrom::Start(off)).unwrap();
+            out.write_all(&buf[..n]).unwrap();
+        }
+    }
+    out.set_len(size).unwrap();
+}
+
+#[test]
+fn a_raw_image_is_read_written_and_recovered_like_a_qcow2_one() {
+    let t = tempfile::tempdir().unwrap();
+    let qcow2 = copy_fixture(t.path(), "hdd-v3.qcow2");
+    let raw = t.path().join("xbox_hdd.img");
+    write_raw(&qcow2, &raw);
+    assert_eq!(tree_of(&raw), tree_of(&qcow2));
+
+    let zip = sample_save("4D530004");
+    import_save(&raw, "4D530004", &zip).unwrap();
+    let back = FileHdd::open(&raw).unwrap().export_zip("4D530004").unwrap().unwrap();
+    assert_eq!(content_hash(&back), content_hash(&zip));
+    assert!(!journal_path(&raw).exists());
+
+    // A write cut off before it was committed is undone by the next open.
+    let before = tree_of(&raw);
+    let file = OpenOptions::new().read(true).write(true).open(&raw).unwrap();
+    let mut disk = Qcow2::open(file).unwrap();
+    disk.begin(Some(&journal_path(&raw))).unwrap();
+    disk.write_at(romm_core::xbox::E_OFFSET, &[0u8; 4096]).unwrap();
+    drop(disk);
+    assert!(recover_journal(&raw).unwrap());
+    assert_eq!(tree_of(&raw), before);
 }
 
 #[test]

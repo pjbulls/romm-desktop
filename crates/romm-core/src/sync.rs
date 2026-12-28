@@ -45,10 +45,7 @@ impl EmuEnv {
 }
 
 pub fn identity_for(state: &mut State, rom: &LocalRom, prod_keys: Option<&Path>) -> Identity {
-    if let Some(id) = cached_identity(state, rom) {
-        return id;
-    }
-    let id = unit::identify_with_keys(&rom.launch_path, &rom.platform_slug, prod_keys);
+    let id = read_identity(cached_identity(state, rom), rom, prod_keys);
     let found = !id.title_id.is_empty() || !id.save_id.is_empty() || id.features != 0 || !id.n64_md5.is_empty();
     if found {
         if let Some(r) = state.roms.get_mut(&rom.rom_id) {
@@ -56,6 +53,19 @@ pub fn identity_for(state: &mut State, rom: &LocalRom, prod_keys: Option<&Path>)
         }
     }
     id
+}
+
+/// The cached identity, or a fresh read where there is none. An Xbox game identified before its signing key
+/// was kept is read again, but a disc that can't be read must not cost the id read from it before.
+fn read_identity(cached: Option<Identity>, rom: &LocalRom, prod_keys: Option<&Path>) -> Identity {
+    let stale = |id: &Identity| id.platform == "xbox" && id.xbox_signature_key.is_empty();
+    match cached {
+        Some(id) if !stale(&id) => id,
+        cached => {
+            let fresh = unit::identify_with_keys(&rom.launch_path, &rom.platform_slug, prod_keys);
+            cached.filter(|_| !fresh.has_id()).unwrap_or(fresh)
+        }
+    }
 }
 
 fn cached_identity(state: &State, rom: &LocalRom) -> Option<Identity> {
@@ -82,6 +92,9 @@ pub struct LocalUnit {
     pub hash: String,
     pub changed: bool,
     pub marked: bool,
+    /// The bytes as they are on this device, when the server is given another form of them: an xemu
+    /// save is re-signed for hakuX on the way out (see `xbox::seal`).
+    pub as_on_disk: Option<Vec<u8>>,
 }
 
 impl LocalUnit {
@@ -118,7 +131,11 @@ impl LocalUnit {
 
     fn backup_to(&self, dir: &Path) -> Result<()> {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(dir.join(&self.file_name), self.upload_bytes()?)?;
+        let dest = saves::unused_path(dir, &self.file_name);
+        match &self.as_on_disk {
+            Some(bytes) => std::fs::write(dest, bytes)?,
+            None => std::fs::write(dest, self.upload_bytes()?)?,
+        }
         Ok(())
     }
 
@@ -146,6 +163,9 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                 return Ok(None);
             }
             let meta = std::fs::metadata(path)?;
+            if holds_no_save(&rom.platform_slug, path, meta.len())? {
+                return Ok(None);
+            }
             let hash = saves::md5_file(path)?;
             let ext = path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
             let unchanged = last == Some(hash.as_str())
@@ -162,10 +182,11 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                 changed: !unchanged,
                 hash,
                 marked: false,
+                as_on_disk: None,
                 kind: LocalKind::Raw(path.clone()),
             }))
         }
-        Kind::Xbox { image, save_id } => {
+        Kind::Xbox { image, save_id, eeprom } => {
             if !saves::is_title_id(save_id) {
                 return Err(Error::msg(format!(
                     "can't tell which game \"{}\" is: no Xbox title id could be read from the ROM, so its save can't be found in xemu's disk image. \
@@ -189,8 +210,23 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                 )));
             }
             let Some(save) = hdd.export_save(save_id)? else { return Ok(None) };
-            let data = save.zip;
+            let (data, as_on_disk) = match xbox_keys(rom, id, eeprom) {
+                Some(keys) => {
+                    let out = xbox::seal::resign_zip(&save.zip, &keys.xemu, &keys.hakux)?;
+                    if !out.unaccounted.is_empty() {
+                        tracing::debug!("{}: no signature found over {:?}; sent as they are", rom.stem, out.unaccounted);
+                    }
+                    if out.changed {
+                        (out.zip, Some(save.zip))
+                    } else {
+                        (out.zip, None)
+                    }
+                }
+                None => (save.zip, None),
+            };
             let hash = unit::content_hash(&data);
+            // Saves synced before they were re-signed were recorded as they sit on disk.
+            let synced_as_on_disk = as_on_disk.as_deref().is_some_and(|b| last == Some(unit::content_hash(b).as_str()));
             Ok(Some(LocalUnit {
                 emulator: plan.label.clone(),
                 slot: SLOT.into(),
@@ -200,9 +236,10 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                     Some(t) => t,
                     None => std::fs::metadata(image)?.modified()?,
                 },
-                changed: last != Some(hash.as_str()),
+                changed: last != Some(hash.as_str()) && !synced_as_on_disk,
                 hash,
                 marked: false,
+                as_on_disk,
                 kind: LocalKind::Bytes(data),
             }))
         }
@@ -220,6 +257,7 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                 hash: u.content_hash.clone(),
                 changed: u.changed || rec.is_some_and(|r| r.dirty),
                 marked: false,
+                as_on_disk: None,
                 kind: LocalKind::Unit(u),
             }))
         }
@@ -236,10 +274,37 @@ pub fn gather(rom: &LocalRom, id: &Identity, plan: &Plan, rec: Option<&SaveRecor
                 changed: last != Some(c.content_hash.as_str()),
                 hash: c.content_hash.clone(),
                 marked: false,
+                as_on_disk: None,
                 kind: LocalKind::Folder(c),
             }))
         }
     }
+}
+
+/// Whether a plain save file is an untouched chip: empty, or erased to `0xFF` on the cartridge systems where
+/// Sigil (and so Argosy) reads that as no save. Uploaded, it would replace a real one.
+fn holds_no_save(romm_platform: &str, path: &Path, len: u64) -> Result<bool> {
+    if len == 0 {
+        return Ok(true);
+    }
+    if !matches!(unit::platform_slug(romm_platform).as_str(), "gb" | "gbc" | "gba" | "nds" | "genesis") {
+        return Ok(false);
+    }
+    Ok(std::fs::read(path)?.iter().all(|b| *b == 0xFF))
+}
+
+fn xbox_keys(rom: &LocalRom, id: &Identity, eeprom: &Path) -> Option<xbox::seal::Keys> {
+    let keys = xbox::seal::Keys::new(&id.xbox_signature_key, eeprom);
+    match &keys {
+        None => tracing::warn!("{}: no signing key could be read from the disc, so its save isn't re-signed", rom.stem),
+        Some(k) if k.xemu.hd.is_none() => tracing::warn!(
+            "{}: {} couldn't be read, so console-locked signatures aren't converted",
+            rom.stem,
+            eeprom.display()
+        ),
+        Some(_) => {}
+    }
+    keys
 }
 
 fn gather_from_state(state: &State, rom: &LocalRom, id: &Identity, plan: &Plan) -> Result<Option<LocalUnit>> {
@@ -369,7 +434,7 @@ pub struct SaveView {
 }
 
 pub fn saves_overview(env: &EmuEnv, rom: &LocalRom, db: &State) -> Result<Vec<SaveView>> {
-    let id = cached_identity(db, rom).unwrap_or_else(|| unit::identify_with_keys(&rom.launch_path, &rom.platform_slug, env.switch_keys().as_deref()));
+    let id = read_identity(cached_identity(db, rom), rom, env.switch_keys().as_deref());
     let Some(plan) = route::plan(env, rom, &id) else { return Ok(vec![]) };
     let Some(local) = gather_from_state(db, rom, &id, &plan)? else { return Ok(vec![]) };
     let status = match db.saves.get(&save_key(rom.rom_id, &plan.label)).and_then(|r| r.last_hash.as_deref()) {
@@ -695,11 +760,17 @@ impl<'a> Syncer<'a> {
     pub(crate) fn place(&mut self, cx: &Cx<'_>, plan: &Plan, bytes: &[u8], server_name: &str) -> Result<Placed> {
         let backup = saves::backup_dir_for(&self.backup_dir, &plan.label);
         match &plan.kind {
-            Kind::Xbox { image, save_id: title } => {
+            Kind::Xbox { image, save_id: title, eeprom } => {
                 let (body, marked) = hardcore::split(bytes);
                 if !saves::is_zip(body) {
                     return Err(Error::msg("the server's save for this game isn't a zip of its UDATA folder, so it wasn't applied to xemu"));
                 }
+                // The server holds hakuX's signatures; a save xemu signed earlier passes through unchanged.
+                let signed = match xbox_keys(cx.rom, cx.id, eeprom) {
+                    Some(keys) => Some(xbox::seal::resign_zip(body, &keys.hakux, &keys.xemu)?.zip),
+                    None => None,
+                };
+                let body = signed.as_deref().unwrap_or(body);
                 if let Some(local) = cx.local {
                     local.backup_to(&backup)?;
                 }
@@ -852,6 +923,19 @@ mod tests {
         let broken = play_time_failure(&status(500));
         assert!(broken.starts_with("reporting play time: ") && broken.contains("500") && !broken.contains("roms.user.write"), "{broken}");
         assert!(play_time_failure(&Error::msg("connection reset")).contains("connection reset"));
+    }
+
+    #[test]
+    fn an_empty_or_erased_plain_save_is_no_save() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("g.srm");
+        let none = |platform: &str, bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            holds_no_save(platform, &path, bytes.len() as u64).unwrap()
+        };
+        assert!(none("nds", &[0xFF; 512]) && none("genesis", &[0xFF; 64]) && none("snes", &[]));
+        assert!(!none("nds", &[0xFF, 0x00, 0xFF]));
+        assert!(!none("snes", &[0xFF; 512]), "only where Sigil reads an erased chip that way");
     }
 
     fn state_with(identity: Identity) -> State {

@@ -16,6 +16,8 @@ pub enum Kind {
     Xbox {
         image: PathBuf,
         save_id: String,
+        /// The console's EEPROM, whose drive key some games lock their saves to.
+        eeprom: PathBuf,
     },
     Folder { content: PathBuf, title_id: String },
 }
@@ -66,7 +68,11 @@ fn xbox_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String) 
     if unit::platform_slug(&rom.platform_slug) != "xbox" {
         return None;
     }
-    let kind = Kind::Xbox { image: xbox::xemu_hdd_path(&env.data_root), save_id: id.save_id.to_ascii_uppercase() };
+    let kind = Kind::Xbox {
+        image: xbox::xemu_hdd_path(&env.data_root),
+        save_id: id.save_id.to_ascii_uppercase(),
+        eeprom: xbox::xemu_eeprom_path(&env.data_root),
+    };
     Some(Plan { label: env.profile.id.clone(), kind, content_name })
 }
 
@@ -380,7 +386,7 @@ mod tests {
         let p = plan(&env("xemu", t.path()), &rom("g", "xbox"), &id).unwrap();
         assert_eq!(p.label, "xemu");
         match &p.kind {
-            Kind::Xbox { image, save_id } => {
+            Kind::Xbox { image, save_id, .. } => {
                 assert_eq!(image, &t.path().join("xbox_hdd.qcow2"));
                 assert_eq!(save_id, "4D530004", "the title id is upper-case, as the zip's root folder is");
             }

@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -51,7 +51,8 @@ enum XboxCmd {
         /// The xemu HDD image (a .qcow2). Close xemu first: the image is read without any lock
         image: PathBuf,
     },
-    /// Write one title's save as Argosy's zip (<ID>/...), the same bytes RomM would store
+    /// Write one title's save as Argosy's zip (<ID>/...). With --disc, signed as hakuX signs it, which is
+    /// how RomM stores it; without, the files are copied as xemu signed them
     Export {
         image: PathBuf,
         /// Eight hex digits, e.g. 4D530004
@@ -59,6 +60,8 @@ enum XboxCmd {
         /// Where to write the zip (default: <ID>.zip here)
         #[arg(short, long)]
         output: Option<PathBuf>,
+        #[command(flatten)]
+        signing: XboxSigning,
     },
     /// Say whether an image can be read and written right now (is xemu holding it open?)
     Status { image: PathBuf },
@@ -72,7 +75,38 @@ enum XboxCmd {
         /// The title id it is for (default: the zip's root folder)
         #[arg(long)]
         title: Option<String>,
+        #[command(flatten)]
+        signing: XboxSigning,
     },
+}
+
+/// What it takes to re-sign a save for the other side of the xemu boundary.
+#[derive(clap::Args)]
+struct XboxSigning {
+    /// The game's XISO or default.xbe: re-sign between xemu's keys and hakuX's
+    #[arg(long)]
+    disc: Option<PathBuf>,
+    /// xemu's EEPROM (default: eeprom.bin beside the image)
+    #[arg(long, requires = "disc")]
+    eeprom: Option<PathBuf>,
+}
+
+impl XboxSigning {
+    /// `None` without --disc.
+    fn keys(&self, image: &Path, title: &str) -> Result<Option<xbox::seal::Keys>> {
+        let Some(disc) = &self.disc else { return Ok(None) };
+        let id = unit::identify(disc, "xbox");
+        if !id.save_id.eq_ignore_ascii_case(title) {
+            return Err(anyhow!("{} is not the disc of title {title}", disc.display()));
+        }
+        let eeprom = self.eeprom.clone().unwrap_or_else(|| image.with_file_name("eeprom.bin"));
+        let keys = xbox::seal::Keys::new(&id.xbox_signature_key, &eeprom)
+            .ok_or_else(|| anyhow!("no signing key could be read from {}", disc.display()))?;
+        if keys.xemu.hd.is_none() {
+            eprintln!("warning: {} couldn't be read, so console-locked signatures aren't converted", eeprom.display());
+        }
+        Ok(Some(keys))
+    }
 }
 
 #[derive(Subcommand)]
@@ -229,11 +263,15 @@ fn print_report(r: &TransferReport, kind: Kind) {
 }
 
 fn xbox_cmd(cmd: XboxCmd) -> Result<()> {
-    if let XboxCmd::Import { image, zip, title } = &cmd {
+    if let XboxCmd::Import { image, zip, title, signing } = &cmd {
         let bytes = std::fs::read(zip).with_context(|| format!("reading {}", zip.display()))?;
         let id = match title {
             Some(t) => t.to_ascii_uppercase(),
             None => xbox::zip_title_id(&bytes).ok_or_else(|| anyhow!("can't tell which game this zip is for, provide --title"))?,
+        };
+        let bytes = match signing.keys(image, &id)? {
+            Some(keys) => xbox::seal::resign_zip(&bytes, &keys.hakux, &keys.xemu)?.zip,
+            None => bytes,
         };
         let s = xbox::import_save(image, &id, &bytes).with_context(|| format!("importing into {}", image.display()))?;
         println!("{id}: {} file(s), {} folder(s), {} bytes written", s.files, s.dirs, s.bytes);
@@ -278,9 +316,12 @@ fn xbox_cmd(cmd: XboxCmd) -> Result<()> {
             }
             println!("{} title folder(s)", titles.len());
         }
-        XboxCmd::Export { title, output, .. } => {
+        XboxCmd::Export { image, title, output, signing } => {
             let id = title.to_ascii_uppercase();
-            let zip = hdd.export_zip(&id)?.ok_or_else(|| anyhow!("{id} has no save files on this disk"))?;
+            let mut zip = hdd.export_zip(&id)?.ok_or_else(|| anyhow!("{id} has no save files on this disk"))?;
+            if let Some(keys) = signing.keys(&image, &id)? {
+                zip = xbox::seal::resign_zip(&zip, &keys.xemu, &keys.hakux)?.zip;
+            }
             let out = output.unwrap_or_else(|| PathBuf::from(format!("{id}.zip")));
             std::fs::write(&out, &zip).with_context(|| format!("writing {}", out.display()))?;
             println!("{}  {} bytes  content_hash {}", out.display(), zip.len(), unit::content_hash(&zip));

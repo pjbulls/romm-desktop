@@ -391,12 +391,25 @@ int sigil_extract_saturn(const sigil_io *io, const char *filename_hint,
                          const sigil_options *opts, sigil_result *out);
 int sigil_extract_segacd(const sigil_io *io, const char *filename_hint,
                          const sigil_options *opts, sigil_result *out);
+int sigil_extract_genesis(const sigil_io *io, const char *filename_hint,
+                          const sigil_options *opts, sigil_result *out);
 
 /* A fixed-width ASCII product field from a Sega disc header, trimmed of
  * trailing whitespace and then cut at its first NUL. SIGIL_ERR_NOT_FOUND
  * when what is left is empty, holds a byte that isn't printable ASCII, has
  * no letter or digit, or doesn't fit `cap`. */
 int sigil_sega_product_field(const uint8_t *field, size_t field_len, char *out, size_t cap);
+
+/* A fixed-width title field from a Sega disc header, trimmed of trailing
+ * whitespace and then cut at its first NUL, into `out`; "" when what is
+ * left holds a byte that isn't printable ASCII or doesn't fit `cap`. */
+void sigil_sega_title_field(const uint8_t *field, size_t field_len, char *out, size_t cap);
+
+/* A Sega disc header's place in its set, written `<n>/<m>` with up to 3
+ * digits each and then spaces or NULs to the end of the field: `n` into
+ * `*number` and `m` into `*count`. Both 0 when the field holds anything
+ * else, or n is 0 or past m. */
+void sigil_sega_disc_field(const uint8_t *field, size_t field_len, uint32_t *number, uint32_t *count);
 
 typedef struct {
     uint32_t state[4];
@@ -414,7 +427,7 @@ void sigil_md5_hex(const uint8_t digest[16], char out[33]);
 void sigil_md5_of(const void *data, size_t len, char out[33]);
 
 /* SHA-1 (FIPS 180-4) and HMAC-SHA1 (RFC 2104), for the PSP and Vita PS1
- * card signature. */
+ * card signature and the signatures Xbox games put on their saves. */
 typedef struct {
     uint32_t state[5];
     uint64_t length;
@@ -477,6 +490,9 @@ size_t sigil_save_shared_paths(const sigil_save_request *req, char (*out)[SIGIL_
  */
 bool sigil_save_unset_option(const sigil_save_request *req, char key[64]);
 
+/** `template_` with its variables filled in from the request; false when one has no value. */
+bool sigil_save_expand(const sigil_save_request *req, const char *template_, char out[SIGIL_SAVE_PATH_MAX]);
+
 /** The request's value for option `key`, or NULL when it gives none. */
 const char *sigil_save_option_value(const sigil_save_request *req, const char *key);
 
@@ -493,6 +509,16 @@ size_t sigil_gpgx_cart_values(const char **out, size_t cap);
 
 /** A layout region option's values, the default first, at most `cap`; returns how many. */
 size_t sigil_region_option_values(const char **out, size_t cap);
+
+/** `path` lies under the save root: relative, with no ".." segment and no drive letter. */
+bool sigil_save_path_inside(const char *path);
+
+/**
+ * `path` opened through the caller's `open` as it is, with no RZIP
+ * decoding; NULL when `open` gives none or `path` would leave the save
+ * root, which no request value can make sigil read.
+ */
+sigil_io *sigil_save_open_raw(sigil_save_open_fn open, void *ctx, const char *path);
 
 /** File `path` is in the request's listing; false for a folder path, one ending in '/'. */
 bool sigil_save_listed(const sigil_save_request *req, const char *path);
@@ -581,6 +607,12 @@ int sigil_zip_set_stamps(uint8_t *zip, size_t len, const sigil_zip_stamp *stamps
 
 /** The time and date of each file entry of `zip`, in the order sigil_zip_read_mem gives the files; `*out` is malloc'd. */
 int sigil_zip_get_stamps(const uint8_t *zip, size_t len, sigil_zip_stamp **out, size_t *count);
+
+/** Gives `*zip`, a malloc'd zip sigil_zip_store made, the archive comment `text`. No hash reads it. */
+int sigil_zip_set_comment(uint8_t **zip, size_t *len, const char *text);
+
+/** The archive comment of `zip`, its length in `*n`; not terminated. NULL when it has none. */
+const char *sigil_zip_comment(const uint8_t *zip, size_t len, size_t *n);
 
 /* ---- units as streams (zip_stream.c) ---------------------------------------- */
 
@@ -789,7 +821,7 @@ void sigil_default_save_id(sigil_result *out);
 
 static inline void sigil_result_init(sigil_result *r) {
     memset(r, 0, sizeof(*r));
-    r->struct_version = SIGIL_RESULT_V4;
+    r->struct_version = SIGIL_RESULT_V7;
 }
 
 #endif

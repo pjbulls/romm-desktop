@@ -8,6 +8,7 @@
 int main(void) {
     printf("// result\n");
     SZ(result); OFF(result, platform); OFF(result, features); OFF(result, n64_header); OFF(result, n64_md5_n64);
+    OFF(result, xbox_signature_key); OFF(result, genesis_ram_type); OFF(result, disc_count);
     printf("// save_request\n");
     SZ(save_request); OFF(save_request, result); OFF(save_request, options); OFF(save_request, listing);
     OFF(save_request, open); OFF(save_request, root_path); OFF(save_request, profile);

@@ -1,6 +1,7 @@
 pub mod fatx;
 pub mod lock;
 pub mod qcow2;
+pub mod seal;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
@@ -60,14 +61,23 @@ impl<T: BlockWrite + ?Sized> BlockWrite for &mut T {
 pub const DEFAULT_HDD_NAME: &str = "xbox_hdd.qcow2";
 
 pub fn xemu_hdd_path(data_root: &Path) -> PathBuf {
+    xemu_file(data_root, "hdd_path", DEFAULT_HDD_NAME)
+}
+
+/// The EEPROM xemu uses: `[sys.files] eeprom_path` in `xemu.toml`, else `eeprom.bin` beside it.
+pub fn xemu_eeprom_path(data_root: &Path) -> PathBuf {
+    xemu_file(data_root, "eeprom_path", "eeprom.bin")
+}
+
+fn xemu_file(data_root: &Path, key: &str, fallback: &str) -> PathBuf {
     let configured = std::fs::read_to_string(data_root.join("xemu.toml"))
         .ok()
         .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|t| t.get("sys")?.get("files")?.get("hdd_path")?.as_str().map(str::to_owned))
+        .and_then(|t| t.get("sys")?.get("files")?.get(key)?.as_str().map(str::to_owned))
         .filter(|p| !p.trim().is_empty());
     match configured {
         Some(p) => data_root.join(p),
-        None => data_root.join(DEFAULT_HDD_NAME),
+        None => data_root.join(fallback),
     }
 }
 
@@ -92,7 +102,7 @@ pub type FileHdd = XboxHdd<Qcow2<BufReader<File>>>;
 impl FileHdd {
     pub fn open(path: &Path) -> XboxResult<Self> {
         qcow2::recover_journal(path)?;
-        let disk = Qcow2::new(BufReader::new(File::open(path)?))?;
+        let disk = Qcow2::open(BufReader::new(File::open(path)?))?;
         Self::open_e(disk)
     }
 }
@@ -470,7 +480,7 @@ pub fn zip_title_id(zip: &[u8]) -> Option<String> {
 pub fn import_save(image: &Path, save_id: &str, zip: &[u8]) -> XboxResult<ImportSummary> {
     qcow2::recover_journal(image)?;
     let file = lock::open_exclusive(image)?;
-    let mut hdd = XboxHdd::open_e(Qcow2::new(file)?)?;
+    let mut hdd = XboxHdd::open_e(Qcow2::open(file)?)?;
     hdd.device_mut().begin(Some(&qcow2::journal_path(image)))?;
     match hdd.import_zip(save_id, zip) {
         Ok(summary) => {

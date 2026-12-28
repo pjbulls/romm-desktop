@@ -169,6 +169,20 @@ static const sigil_layout_shared FLYCAST_STANDALONE_SHARED[] = {
     S_OPT_DEV("vmu_save_D2.bin", NULL, NULL, false, VMU_D2, 0),
 };
 
+/* redream (inolen/redream at ffb7302, src/guest/maple/vmu.c vmu_create and
+ * vmu_write_bin) keeps one VMU image per controller port, vmu{port}.bin in
+ * its app folder, which every game shares; it has no setting for them.
+ * maple.c maple_create plugs each into unit 0 of its port, the controller's
+ * first slot. That commit is the last public source: v1.5.0-1240 creates the
+ * same four files, and a game's save in one is read on the sample
+ * crazy-taxi-redream. */
+static const sigil_layout_shared REDREAM_SHARED[] = {
+    S_OPT_DEV("vmu0.bin", NULL, NULL, false, VMU_A1, 0),
+    S_OPT_DEV("vmu1.bin", NULL, NULL, false, VMU_B1, 0),
+    S_OPT_DEV("vmu2.bin", NULL, NULL, false, VMU_C1, 0),
+    S_OPT_DEV("vmu3.bin", NULL, NULL, false, VMU_D1, 0),
+};
+
 /* Dolphin (dolphin-emu Config/MainSettings.cpp GetGCIFolderPath,
  * GetMemcardPath): slot A is the GCI folder {User}/GC/{region}/Card A by
  * default (SlotA = 8 in Dolphin.ini), a raw card {User}/GC/MemoryCardA.{region}.raw
@@ -632,6 +646,23 @@ static const sigil_layout_member PROJECT64_MEMBERS[] = {
 };
 static const char *const PROJECT64_SUBDIRS[] = { "Save" };
 
+/* Gopher64 (src/ui/storage.rs init at 922368c): saves/{name}-{hash}.eep,
+ * .sra, .fla and one .mpk holding all four controller paks, in its data
+ * folder (src/ui/android.rs get_dirs: Android/data/io.github.gopher64.gopher64/
+ * files/data). {hash} is the .z64-order ROM's SHA-256 in uppercase hex
+ * (src/device/cart/rom.rs calculate_hash), so the suffix is what sigil
+ * matches; a new file is named in full from {n64_gopher64_name}. */
+#define M_G64(ext, r) \
+    { .template_ = "saves/*-{n64_sha256}" ext, .role = SIGIL_SAVE_ROLE_##r, \
+      .new_name = "saves/{n64_gopher64_name}-{n64_sha256}" ext }
+static const sigil_layout_member GOPHER64_MEMBERS[] = {
+    M_G64(".eep", PRIMARY),
+    M_G64(".sra", PRIMARY),
+    M_G64(".fla", PRIMARY),
+    M_G64(".mpk", SIDECAR),
+};
+static const char *const GOPHER64_SUBDIRS[] = { "saves" };
+
 /* PSP games on PPSSPP (Core/Dialog/SavedataParam.cpp, ms0:/PSP/SAVEDATA/),
  * whose libretro core makes the frontend's save folder the memory stick
  * (libretro/libretro.cpp), and on a PSP or a Vita's PSP emulator (ux0:pspemu/).
@@ -653,10 +684,29 @@ static const char *const PSP_SUBDIRS[] = { "PSP/SAVEDATA" };
  * attaches no drive when it is empty). X1 BOX (izzy2lost/xemu at 57bc6d6,
  * SetupWizardActivity.kt), xemu on Android, copies the image the user picks,
  * raw or qcow2, into its files folder as hdd.img. The save root is the
- * folder holding the image. */
+ * folder holding the image. The console's EEPROM is the file `eeprom_path`
+ * names; X1 BOX keeps it as eeprom.bin beside the image
+ * (SettingsActivity.kt resolveEepromFile). */
 static const sigil_layout_shared XEMU_SHARED[] = { S("{xemu_hdd}") };
 static const sigil_layout_shared X1BOX_SHARED[] = { S("{x1box_hdd}") };
-#define ROW_XBOX_DRIVE(l, s) { l, "xbox", NULL, 0, s, COUNT(s), NULL, 0, NULL, NULL, true }
+static const sigil_layout_xbox XEMU_CONSOLE = { true, false, "{xemu_eeprom}" };
+static const sigil_layout_xbox X1BOX_CONSOLE = { true, false, "{x1box_eeprom}" };
+#define ROW_XBOX_DRIVE(l, s, c) { l, "xbox", NULL, 0, s, COUNT(s), NULL, 0, NULL, NULL, c }
+
+/* xbased (crazyriddler/xbased at e560959) runs games on a kernel of its own
+ * that keeps the hard disk as a folder, the save root: `hdd` in its data
+ * folder, or the one its `hdd` setting names. native/kernel/io.c part_dir
+ * puts partition 1, E:, in Partition1/, name_to_host spells the names in it,
+ * and native/kernel/ex.c keeps the EEPROM as eeprom.bin. */
+static const sigil_layout_area XBASED_AREAS[] = {
+    { "Partition1/UDATA/{save_id}/", "UDATA/{save_id}/", SIGIL_SAVE_AREA_DEVICE, false, NULL },
+    { "Partition1/TDATA/{save_id}/", "TDATA/{save_id}/", SIGIL_SAVE_AREA_DEVICE, false, NULL },
+};
+static const sigil_layout_profiles XBASED_FOLDERS = {
+    .top = "Partition1", .areas = XBASED_AREAS, .area_count = COUNT(XBASED_AREAS), .fatx_names = true,
+};
+static const char *const XBASED_SUBDIRS[] = { "Partition1/UDATA", "Partition1/TDATA" };
+static const sigil_layout_xbox XBASED_CONSOLE = { false, true, "eeprom.bin" };
 
 #define ROW_PROFILES(l, p, d, pr) { l, p, NULL, 0, NULL, 0, d, COUNT(d), NULL, &pr }
 
@@ -674,6 +724,10 @@ static const sigil_layout LAYOUTS[] = {
     ROW("vbam_standalone", NULL, SAV_MEMBERS),
     ROW("sameboy_standalone", NULL, SAV_MEMBERS),
     ROW("gearboy_standalone", NULL, SAV_MEMBERS),
+    /* Pizza Boy SC writes {stem}.sav in its save folder, beside its own
+     * {stem}.sav.backup, which isn't part of the save (real files:
+     * tests/fixtures/saves/genesis/manifest.tsv, pizzaboy-sf-*). */
+    ROW("pizzaboysc_standalone", NULL, SAV_MEMBERS),
     ROW("gpsp", NULL, SRM_ONLY_MEMBERS),
     ROW("bsnes", "snes", BSNES_SNES_MEMBERS),
     ROW_REGION("genesis_plus_gx", "segacd", GPGX_SEGACD_MEMBERS, GPGX_SEGACD_SHARED, "genesis_plus_gx_region_detect"),
@@ -694,6 +748,7 @@ static const sigil_layout LAYOUTS[] = {
       DOLPHIN_STANDALONE_SUBDIRS, COUNT(DOLPHIN_STANDALONE_SUBDIRS), NULL },
     ROW_SHARED("flycast", "dreamcast", FLYCAST_MEMBERS, FLYCAST_SHARED),
     ROW_SHARED("flycast_standalone", "dreamcast", FLYCAST_STANDALONE_MEMBERS, FLYCAST_STANDALONE_SHARED),
+    { "redream", "dreamcast", NULL, 0, REDREAM_SHARED, COUNT(REDREAM_SHARED), NULL, 0, NULL },
     ROW("yabause", "saturn", YABAUSE_MEMBERS),
     { "yabasanshiro", "saturn", NULL, 0, YABASANSHIRO_SHARED, COUNT(YABASANSHIRO_SHARED),
       YABASANSHIRO_SUBDIRS, COUNT(YABASANSHIRO_SUBDIRS), NULL },
@@ -716,6 +771,7 @@ static const sigil_layout LAYOUTS[] = {
     ROW("mupen64plus_standalone", "n64", MUPEN64PLUS_MEMBERS),
     ROW_DIRS("m64plus_fz", "n64", M64PLUS_FZ_MEMBERS, M64PLUS_FZ_SUBDIRS),
     ROW_DIRS("project64", "n64", PROJECT64_MEMBERS, PROJECT64_SUBDIRS),
+    ROW_DIRS("gopher64", "n64", GOPHER64_MEMBERS, GOPHER64_SUBDIRS),
     ROW_PROFILES("eden", "switch", YUZU_SUBDIRS, YUZU_PROFILES),
     ROW_PROFILES("citron", "switch", YUZU_SUBDIRS, YUZU_PROFILES),
     ROW_PROFILES("sudachi", "switch", YUZU_SUBDIRS, YUZU_PROFILES),
@@ -743,8 +799,9 @@ static const sigil_layout LAYOUTS[] = {
     ROW_PROFILES("ppsspp", "psp", PSP_SUBDIRS, PSP_FOLDERS),
     ROW_PROFILES("ppsspp_standalone", "psp", PSP_SUBDIRS, PSP_FOLDERS),
     ROW_PROFILES("psp_console", "psp", PSP_SUBDIRS, PSP_FOLDERS),
-    ROW_XBOX_DRIVE("xemu", XEMU_SHARED),
-    ROW_XBOX_DRIVE("x1box", X1BOX_SHARED),
+    ROW_XBOX_DRIVE("xemu", XEMU_SHARED, &XEMU_CONSOLE),
+    ROW_XBOX_DRIVE("x1box", X1BOX_SHARED, &X1BOX_CONSOLE),
+    { "xbased", "xbox", NULL, 0, NULL, 0, XBASED_SUBDIRS, COUNT(XBASED_SUBDIRS), NULL, &XBASED_FOLDERS, &XBASED_CONSOLE },
 };
 
 const char *sigil_layout_platform(const char *slug) {
@@ -878,6 +935,7 @@ static void describe(const sigil_layout *row, sigil_layout_info *info) {
         if (p->areas[i].area == SIGIL_SAVE_AREA_ACCOUNT && !p->fixed_profile) info->profiles = 1;
         note_variables(info, p->areas[i].template_);
     }
+    if (row->xbox) note_variables(info, row->xbox->eeprom);
     if (p && p->index) {
         info->profiles = 1;
         info->needs_existing = 1;

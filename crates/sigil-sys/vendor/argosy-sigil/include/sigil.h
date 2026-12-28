@@ -32,6 +32,9 @@ extern "C" {
 #define SIGIL_RESULT_V2   2u
 #define SIGIL_RESULT_V3   3u
 #define SIGIL_RESULT_V4   4u
+#define SIGIL_RESULT_V5   5u
+#define SIGIL_RESULT_V6   6u
+#define SIGIL_RESULT_V7   7u
 #define SIGIL_SAVE_REQUEST_V1 1u
 #define SIGIL_SAVE_UNIT_V1    1u
 #define SIGIL_CARD_LISTING_V1 1u
@@ -127,7 +130,12 @@ typedef enum {
     /* raw_serial is the disc header's type and product field as it is
      * spelled (`GM G-6005  -00`); title_id is that product field without
      * its spaces (`G-6005-00`). */
-    SIGIL_PLATFORM_SEGACD
+    SIGIL_PLATFORM_SEGACD,
+    /* Mega Drive / Genesis carts. Saves key on the content file's stem;
+     * extraction reads the ROM header only for its backup RAM entry
+     * (genesis_ram_type, genesis_ram_start, genesis_ram_end). title_id and
+     * save_id stay empty. */
+    SIGIL_PLATFORM_GENESIS
 } sigil_platform;
 
 /* Cart facts read from the ROM header that change what a save unit holds.
@@ -238,6 +246,51 @@ typedef struct {
     char           n64_header[24];
     char           n64_md5[33];
     char           n64_md5_n64[33];
+    /* N64 only (struct_version >= SIGIL_RESULT_V5); empty elsewhere.
+     * n64_sha256: the ROM's SHA-256 in big-endian (.z64) byte order,
+     * uppercase hex, as Gopher64 computes it. n64_gopher64_name: the name
+     * Gopher64 puts before that hash in a save's file name: the header name
+     * at 0x20 with every character but ASCII letters, digits, '_', ' ' and
+     * '-' dropped and spaces trimmed at both ends, or, when that leaves
+     * nothing or the header isn't UTF-8, the three bytes at 0x3B, or "UNK"
+     * when they hold a NUL. Empty when Gopher64 would stop on the ROM (those
+     * three bytes aren't UTF-8) or the name would hold a '/'. */
+    char           n64_sha256[65];
+    char           n64_gopher64_name[24];
+    /* Xbox only (struct_version >= SIGIL_RESULT_V5); empty elsewhere. The
+     * XBE certificate's signature key, 32 uppercase hex digits: a game signs
+     * its saves with a key made from it, so moving them between emulators
+     * that sign differently needs it (docs/platforms/xbox.md, "Signatures").
+     * Store it with the result. */
+    char           xbox_signature_key[33];
+    /* Dreamcast, Saturn and Sega CD (struct_version >= SIGIL_RESULT_V6);
+     * empty elsewhere. The game's name as the disc header spells it, trailing
+     * spaces dropped, or "" when it holds a byte that isn't printable ASCII:
+     * the Dreamcast IP.BIN's software name (0x80, 128 bytes), the Saturn
+     * header's game name (0x60, 112 bytes), the Sega CD header's overseas
+     * name (0x150, 48 bytes) or, when that is empty, its domestic name
+     * (0x120). Unrelated discs can share a product number, so title_id alone
+     * doesn't tell games apart on these platforms; title_id with
+     * header_title does (docs/identification.md). */
+    char           header_title[129];
+    /* Genesis only (struct_version >= SIGIL_RESULT_V7); 0 elsewhere, and 0
+     * on a cart whose header has no backup RAM entry ("RA" at 0x1B0). The
+     * entry as the header writes it: genesis_ram_type is the two bytes at
+     * 0x1B2 (0x1B2 << 8 | 0x1B3), genesis_ram_start and genesis_ram_end the
+     * big-endian addresses at 0x1B4 and 0x1B8. Some emulators keep a save
+     * in a form that depends on it (docs/platforms/genesis.md), so pass the
+     * result in the save request. */
+    uint32_t       genesis_ram_type;
+    uint32_t       genesis_ram_start;
+    uint32_t       genesis_ram_end;
+    /* Which disc of a set this is, counted from 1, and how many discs the set
+     * has, as the disc's own header says (struct_version >= SIGIL_RESULT_V7);
+     * 0 when it doesn't say. Never read from the file name. Saturn and
+     * Dreamcast give both; GameCube and Wii discs give the number alone;
+     * other platforms give neither. A header can disagree with the file
+     * name (docs/identification.md, "Disc numbers"). */
+    uint32_t       disc_number;
+    uint32_t       disc_count;
 } sigil_result;
 
 typedef struct sigil_io sigil_io;
@@ -739,7 +792,9 @@ typedef struct {
     void                 *write_ctx;
     const char *const    *claimed;          /* Saturn, Sega CD, Dreamcast: names of saves with no known owner that
                                                the user said belong to this game, as collect reported them in `unowned`
-                                               or restore in `problem` with SIGIL_ERR_EXISTS */
+                                               or restore in `problem` with SIGIL_ERR_EXISTS. Xbox: names of
+                                               files the user said to copy as they are, as collect or restore
+                                               reported them in `problem` with SIGIL_ERR_CRYPTO */
     size_t                claimed_count;
     sigil_save_remove_fn  remove;           /* restore: removes a file of the save root, called with write_ctx.
                                                Needed where saves are files of their own (Dolphin's GCI folder,
@@ -832,6 +887,11 @@ typedef struct {
                                                   the unit's stored name; with
                                                   SIGIL_ERR_NO_TARGET, the unit member with no file; with
                                                   SIGIL_ERR_AMBIGUOUS, the candidate files, one per line;
+                                                  with SIGIL_ERR_CRYPTO on Xbox, the files whose signature
+                                                  sigil can't make again, one per line; with
+                                                  SIGIL_ERR_NEEDS_KEY on Xbox, what holds the key it lacks:
+                                                  `xbox_signature_key`, the result's field, `eeprom_path`,
+                                                  the option, or `eeprom.bin`, the file;
                                                   with SIGIL_ERR_INVALID_ARG, the key of the option the
                                                   request lacks, or empty for any other bad request */
     uint32_t  blocks_short;                    /* SIGIL_ERR_NO_SPACE: blocks the save lacked, in the card's block
@@ -861,7 +921,10 @@ typedef struct {
                                                   the game's, one of game_ids, nor a companion's, sorted, each
                                                   with its save count. Saves whose name carries no id (PS2's
                                                   BADATA-SYSTEM, BWNETCNF) aren't listed. Pass one in
-                                                  `companions` to carry its saves in the game's unit */
+                                                  `companions` to carry its saves in the game's unit.
+                                                  Restore, card platforms: when the unit held none of the
+                                                  game's saves, the ids of the saves it restored as the
+                                                  game's (sigil_restore) */
     size_t    other_id_count;
 } sigil_sync_result;
 
@@ -890,8 +953,11 @@ SIGIL_API int  sigil_collect_to(const sigil_sync_request *req, const sigil_unit_
  * cards carries that id, whatever req->companions lists. Carried saves are left out of
  * identity_hash and the conflict check. A volume platform's unit is the game's saves alone,
  * injected into the volumes as they are. The result describes the unit as received: its
- * content_hash and shape, with `artifact` empty. A unit holding none of the game's saves is
- * SIGIL_ERR_NOT_FOUND. Each of these refusals writes nothing:
+ * content_hash and shape, with `artifact` empty. On a card platform, a unit holding none of the
+ * game's saves restores the saves it holds under ids that aren't a companion's as the game's, as
+ * a re-release's saves carry its first release's id, and names those ids in `other_ids`: ask the
+ * user whose they are and pass each in game_ids or companions next time. A unit holding none of
+ * the game's saves and none of those is SIGIL_ERR_NOT_FOUND. Each of these refusals writes nothing:
  *   SIGIL_ERR_CONFLICT     the saves on disk changed since the last sync and req->overwrite_local is 0.
  *   SIGIL_ERR_UNCOLLECTED  a shared Saturn, Sega CD or Dreamcast volume changed since the last collect
  *                          or restore saw it: call collect for the game that ran last, then restore
@@ -931,6 +997,13 @@ SIGIL_API int  sigil_collect_to(const sigil_sync_request *req, const sigil_unit_
  *                          give the game has the name of a unit save, so the unit's can't go beside
  *                          it; `problem` names each such save, one per line. Ask the user whether it
  *                          is the game's and pass it in req->claimed: restore then replaces it.
+ *   SIGIL_ERR_CRYPTO       Xbox, between consoles that sign differently: a file holds bytes no
+ *                          signature sigil finds accounts for, so the game may refuse it there, or
+ *                          never signed it; `problem` names each such file, one per line. Ask the
+ *                          user and pass them in req->claimed: they are then copied as they are.
+ *                          Collect refuses the same way.
+ *   SIGIL_ERR_NEEDS_KEY    Xbox: the saves have to be signed again and a key for it is missing;
+ *                          `problem` names what holds it. Collect refuses the same way.
  *   SIGIL_ERR_INVALID_ARG  a file the layout row names comes from an option the request doesn't
  *                          send, or sends empty, and the emulator has no default for (xemu's
  *                          hdd_path); `problem` names the option's key. Collect refuses the same

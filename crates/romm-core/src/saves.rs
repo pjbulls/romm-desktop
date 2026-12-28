@@ -211,9 +211,28 @@ pub fn is_legacy_bundle(bytes: &[u8]) -> bool {
     is_zip(bytes) && ZipArchive::new(Cursor::new(bytes)).is_ok_and(|mut z| z.by_name(MANIFEST).is_ok())
 }
 
+/// Where to back `rel` up under `dir` without writing over an earlier backup: the folder is named to the
+/// second, so two made within one second share it.
+pub(crate) fn unused_path(dir: &Path, rel: &str) -> PathBuf {
+    let first = dir.join(rel);
+    if !first.exists() {
+        return first;
+    }
+    let stem = first.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let ext = first.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut n = 2;
+    loop {
+        let next = first.with_file_name(format!("{stem} ({n}){ext}"));
+        if !next.exists() {
+            return next;
+        }
+        n += 1;
+    }
+}
+
 pub fn backup_file(path: &Path, backup_dir: &Path, rel: &str) -> std::io::Result<()> {
     if path.is_file() {
-        let dest = backup_dir.join(rel);
+        let dest = unused_path(backup_dir, rel);
         if let Some(p) = dest.parent() {
             fs::create_dir_all(p)?;
         }
@@ -323,6 +342,18 @@ mod tests {
         let stamp_part = n.strip_prefix("Zelda.state1.conflict-").unwrap_or_else(|| panic!("{n}"));
         assert_eq!(stamp_part.len(), 15, "{n}");
         assert!(n.contains(CONFLICT_MARK), "what the state sync filters out must be what is written: {n}");
+    }
+
+    #[test]
+    fn a_second_backup_in_the_same_folder_keeps_the_first() {
+        let t = tempfile::tempdir().unwrap();
+        let (save, dir) = (t.path().join("g.srm"), t.path().join("bak"));
+        for content in ["first", "second", "third"] {
+            fs::write(&save, content).unwrap();
+            backup_file(&save, &dir, "g.srm").unwrap();
+        }
+        let read = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
+        assert_eq!([read("g.srm"), read("g (2).srm"), read("g (3).srm")], ["first", "second", "third"]);
     }
 
     #[test]
