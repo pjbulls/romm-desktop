@@ -8,7 +8,7 @@ use romm_core::paths::{Os, PathCtx};
 use romm_core::resolve::Resolver;
 use romm_core::saves::md5_bytes;
 use serde_json::json;
-use wiremock::matchers::{method, path, query_param, path_regex};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn client(s: &MockServer) -> RommClient {
@@ -67,7 +67,6 @@ async fn multi_disc_rom_is_extracted_and_launches_the_playlist() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/roms/9/content/Final%20Fantasy%20VII"))
-        .and(query_param("file_ids", "11,12"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(zip_bytes))
         .mount(&server)
         .await;

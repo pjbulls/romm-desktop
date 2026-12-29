@@ -14,8 +14,6 @@ flatpak_id = "dev.eden_emu.eden"
 [launch]
 args = ["-g", "{rom}"]
 
-# On Linux, Eden's portable `user` folder is looked for in the working directory, not beside the
-# program, so a game launched from here doesn't use one.
 [data]
 linux = ["{xdg_data}/eden"]
 flatpak = ["{home}/.var/app/dev.eden_emu.eden/data/eden"]
@@ -33,7 +31,6 @@ dir = "keys"
 [[settings]]
 id = "fullscreen"
 label = "Screen mode"
-help = "Eden opens games in a window when they are launched from here, unless this is set."
 choices = [
   { value = "on", label = "Fullscreen", apply = [{ type = "args", args = ["-f"] }] },
 ]

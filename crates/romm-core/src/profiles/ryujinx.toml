@@ -1,5 +1,3 @@
-# Ryubing is the maintained fork of Ryujinx. The id stays `ryujinx`: it is the save layout's name
-# and the label Argosy gives these saves on the server.
 id = "ryujinx"
 name = "Ryubing"
 platforms = ["switch"]

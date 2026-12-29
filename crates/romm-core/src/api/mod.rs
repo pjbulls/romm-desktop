@@ -551,11 +551,9 @@ impl RommClient {
         progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> Result<()> {
         let id = rom.id.to_string();
-        let mut url = self.url(&["roms", &id, "content", &rom.fs_name])?;
-        let ids: Vec<String> = rom.files.iter().map(|f| f.id.to_string()).collect();
-        if rom.has_multiple_files && !ids.is_empty() {
-            url.query_pairs_mut().append_pair("file_ids", &ids.join(","));
-        }
+        // No `file_ids`: RomM then sends every file. Naming them all made a URL too long for its
+        // nginx (414) once a folder held a couple of thousand.
+        let url = self.url(&["roms", &id, "content", &rom.fs_name])?;
         self.download_url(url, dest, progress).await
     }
 

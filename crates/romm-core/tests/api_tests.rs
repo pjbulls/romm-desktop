@@ -325,23 +325,24 @@ async fn download_streams_to_file_and_leaves_no_part_file_on_failure() {
 }
 
 #[tokio::test]
-async fn multi_file_download_requests_specific_file_ids() {
+async fn a_folder_game_is_asked_for_whole_however_many_files_it_has() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path("/api/roms/9/content/Final%20Fantasy%20VII"))
-        .and(query_param("file_ids", "11,12"))
+        .and(path("/api/roms/9/content/Big%20Game"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"zip".to_vec()))
         .expect(1)
         .mount(&server)
         .await;
+    let files: Vec<Value> = (0..5000).map(|i| json!({"id": 100_000 + i, "rom_id": 9, "file_name": format!("{i}.dat")})).collect();
     let rom: romm_core::api::types::Rom = serde_json::from_value(json!({
-        "id": 9, "name": "FF7", "fs_name": "Final Fantasy VII", "fs_name_no_ext": "Final Fantasy VII", "platform_id": 5,
-        "platform_slug": "psx", "platform_fs_slug": "psx", "has_multiple_files": true,
-        "files": [{"id": 11, "rom_id": 9, "file_name": "d1.cue"}, {"id": 12, "rom_id": 9, "file_name": "d2.cue"}]
+        "id": 9, "name": "Big Game", "fs_name": "Big Game", "fs_name_no_ext": "Big Game", "platform_id": 5,
+        "platform_slug": "dos", "platform_fs_slug": "dos", "has_multiple_files": true, "files": files
     })).unwrap();
     let c = RommClient::new(&server.uri(), Some("rmm_t".into()), false).unwrap();
     let t = tempfile::tempdir().unwrap();
-    c.download_rom(&rom, &t.path().join("ff7.zip"), &mut |_, _| {}).await.unwrap();
+    c.download_rom(&rom, &t.path().join("big.zip"), &mut |_, _| {}).await.unwrap();
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(sent[0].url.query(), None, "a list of file ids makes the URL too long for RomM's nginx");
 }
 
 #[tokio::test]
