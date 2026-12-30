@@ -130,7 +130,7 @@ A game's save is not "whatever changed while you played". It is what [argosy-sig
 
 | Emulator | What travels (`<game>.zip` unless noted) |
 |---|---|
-| PPSSPP | every `SAVEDATA/<disc id>*` folder of the game, each under its own name (`ULUS10064DATA00/PARAM.SFO`, …); installed game data is not a save |
+| PPSSPP | every `SAVEDATA/<disc id>*` folder of the game, each under its own name (`ULUS10064DATA00/PARAM.SFO`, …); installed game data is not a save (two exceptions need a [temporary guard](#temporary-psp-install-guard)) <!-- REMOVE-WITH-SIGIL-bce368c --> |
 | Dolphin (GameCube) | the game's `.gci` files, flat, whether Dolphin keeps a GCI folder or a raw card |
 | Dolphin (Wii) | the title's `data/` folder under its code |
 | DuckStation | the game's own 128 KiB card (`.mcd`), cut out of a shared card if need be |
@@ -140,6 +140,22 @@ A game's save is not "whatever changed while you played". It is what [argosy-sig
 | RetroArch | `<rom>.srm` / `.sav` as it is; Game Boy / N64 / Dreamcast / Mega-CD cores as units |
 
 The `emulator` RomM records is what Argosy records: the libretro core's name for RetroArch (`snes9x`), the emulator's id otherwise. Saves use RomM's `autosave` slot. No emulator filter is sent when syncing, so a save another client wrote under a different label is found. Each save is one file named `<rom>.<ext>`, as Argosy names it.
+
+### Temporary PSP install guard
+
+> **REMOVE-WITH-SIGIL-bce368c: remove the guard and its tests when `crates/sigil-sys` vendors Sigil `bce368c` or later.**
+
+Monster Hunter Freedom Unite (`ULES01213DAT`) and Peace Walker (`ULUS10509DAT`) write installed game data the way they write saves. Sigil `d65cddd` counts it as part of the save, and restoring a folder save removes what the incoming unit lacks, so the install can be deleted. Restore therefore hides those two folders from Sigil (`hide_psp_installs` in `crates/romm-core/src/unit.rs`). Only restore does: uploads still carry the install, because a save without it makes another device on `d65cddd` delete its own.
+
+**When to remove:** in the same change that vendors `bce368c` or later. That is due once Argosy pins it, which the weekly `sigil-drift` job reports. Don't let it lag: a device on the new Sigil and this app with the guard would likely keep re-uploading to each other (reasoned, not tested).
+
+**What to remove** (`git grep -n REMOVE-WITH-SIGIL-bce368c` finds each place):
+
+1. In `crates/romm-core/src/unit.rs`: the marked block, the `if` in `restore` that calls it, and the `mut` on `call` there.
+2. The whole file `crates/romm-core/tests/psp_install_guard_tests.rs`. One of its tests fails on the new Sigil on purpose; delete the file rather than changing the test.
+3. This section, the link to it in the table above, its line under "What has and hasn't been verified", and the note in `crates/sigil-sys/VENDOR.md`.
+
+**What the bump changes for players:** uploads for these two games stop carrying the install, and a device still on `d65cddd` that restores one deletes its install.
 
 **Sigil reads a game's id from its ROM** (disc id, title id, cart header) once and keeps it in the state file. A ROM it can't read falls back to the id in the file name (`Daxter [ULUS10064].iso`). With neither, a game whose saves are found by id (PSP, GameCube/Wii, PS1/PS2, 3DS, Xbox 360) can't have its saves located, and that game's sync reports the problem (naming the file with its id fixes it) instead of guessing; playtime is still recorded.
 
@@ -233,6 +249,7 @@ tests/smoke/states_smoke.sh                               # save states, two dev
 - Token storage on Linux: the keychain logic is unit-tested against an in-memory stand-in (fallbacks, migration, sign-out), a real round trip passed against GNOME Keyring in a private D-Bus session, and the real `romm` binary was run against it and a mock server: login into the keychain, upgrade from an old token file, sign-out, no D-Bus session at all, a keyring locked with no prompter available (it fails fast and falls back with a warning rather than hanging), and the opt-out.
 
 **Not verified, so please test**
+- REMOVE-WITH-SIGIL-bce368c: the temporary PSP install guard is checked with made-up save folders only, not with either game's real install or inside Argosy.
 - **RomM 5.5 end to end.** The 5.5 engine is tested against a mock server in the core tests and through the CLI smoke script against a fake 5.5 (`FAKE_ROMM_PROTOCOL=snapshots`), but the fake is modelled on what the client sends and accepts, not run against a real 5.5 server. The e2e journeys that drive the app use the pre-5.5 protocol only.
 - **The Windows keychain backend** (Credential Manager, `persistence = Local`) has not been compiled or run; only the code shared with Linux has. `cargo test -p romm-core real_os_keychain -- --ignored` on a Windows desktop session runs a real round trip.
 - KWallet and KeePassXC as the Secret Service provider (only GNOME Keyring was tried), and a Linux desktop session where an unlock dialog really appears.

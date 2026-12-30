@@ -793,12 +793,45 @@ pub fn collect_claiming(route: &Route, id: &Identity, content_name: &str, state:
     Ok(Collected { unit: Some(unit), unowned })
 }
 
+// =====================================================================================================
+// REMOVE-WITH-SIGIL-bce368c: TEMPORARY PSP INSTALL GUARD
+//
+// DELETE THIS, AND ITS TESTS, WHEN `crates/sigil-sys` VENDORS SIGIL `bce368c` OR LATER.
+// That Sigil protects these installs itself. `crates/sigil-sys/vendor/PINNED` says which one is vendored.
+//
+// Remove all of it, in the same change as the bump:
+//   1. this block;
+//   2. the `if` in `restore` that calls `hide_psp_installs`, and the `mut` on `call` there;
+//   3. the whole file `crates/romm-core/tests/psp_install_guard_tests.rs`;
+//   4. the notes in `DESIGN.md` and `crates/sigil-sys/VENDOR.md`.
+// `git grep -n REMOVE-WITH-SIGIL-bce368c` finds each place.
+//
+// Why it exists: Monster Hunter Freedom Unite and Peace Walker write installed game data the way they
+// write saves. Sigil `d65cddd` counts it as part of the save, so restoring a save that lacks it deletes
+// it. This hides those folders from restore ONLY. Collect must keep uploading them: a save without them
+// makes another device on `d65cddd` delete its own.
+// =====================================================================================================
+impl Call {
+    fn hide_psp_installs(&mut self) {
+        let is_install = |rel: &str| {
+            rel.split('/').any(|part| ["ULES01213DAT", "ULUS10509DAT"].iter().any(|name| part.eq_ignore_ascii_case(name)))
+        };
+        self.listing.retain(|p| !p.to_str().is_ok_and(is_install));
+        self.listing_ptrs = self.listing.iter().map(|c| c.as_ptr()).chain([ptr::null()]).collect();
+    }
+}
+// ============================== END REMOVE-WITH-SIGIL-bce368c ========================================
+
 /// `unit_name` is the file name the server stored the unit under. A one-file unit's bytes say what kind of save it
 /// is but not always where it goes (which N64 controller pak, say), so Sigil reads that from the name.
 pub fn restore(route: &Route, id: &Identity, content_name: &str, unit: &[u8], unit_name: Option<&str>, state: Option<&[u8]>) -> Result<Restored, UnitError> {
-    let Some(call) = Call::new(route, id, content_name, state, &[]) else {
+    let Some(mut call) = Call::new(route, id, content_name, state, &[]) else {
         return Err(UnitError::from_code(ffi::SIGIL_ERR_INVALID_ARG, "unusable path or name".into(), 0));
     };
+    // REMOVE-WITH-SIGIL-bce368c: delete this `if`, and the `mut` on `call` above.
+    if route.platform == "psp" {
+        call.hide_psp_installs();
+    }
     let unit_name = unit_name.and_then(|n| CString::new(n).ok());
     let mut req = call.request();
     req.overwrite_local = 1;

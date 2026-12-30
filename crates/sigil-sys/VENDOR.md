@@ -24,6 +24,10 @@ crates/sigil-sys/scripts/check-sigil-layout.sh      # prints the struct sizes/of
 cargo test -p sigil-sys -p romm-core
 ```
 
+**REMOVE-WITH-SIGIL-bce368c:** when bumping to `bce368c` or later, remove the temporary PSP install
+guard and its tests in the same change. The steps are in `DESIGN.md`, under "Temporary PSP install
+guard". `cargo test` fails on `psp_install_guard_tests` until you do.
+
 `check-sigil-layout.sh` compiles a C probe against the vendored `sigil.h`. If any number differs from
 the asserts in `src/lib.rs`, the header changed shape: update the Rust structs to match *first*. The
 reference hashes in `crates/romm-core/tests/` (`PSP_HASH`, `GC_HASH`, ...) are what Sigil's `collect`
