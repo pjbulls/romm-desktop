@@ -433,7 +433,7 @@ async fn main() -> Result<()> {
                     Ok((env, inst)) => {
                         println!("✓ {:<12} {}\n    data: {}", p.name, inst.describe(), env.data_root.display());
                         if let Some(l) = &env.retroarch {
-                            if l.sort_saves_by_core || l.sort_saves_by_content {
+                            if l.sort_saves_by_core == Some(true) || l.sort_saves_by_content {
                                 println!("    note: RetroArch sorts saves into subfolders");
                             }
                         }

@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
-use walkdir::WalkDir;
 
 use crate::paths::{Os, PathCtx};
 
@@ -126,9 +124,11 @@ pub struct Layout {
     pub system: PathBuf,
     pub core_dirs: Vec<PathBuf>,
     pub info_dirs: Vec<PathBuf>,
-    pub sort_saves_by_core: bool,
+    /// `None` when `retroarch.cfg` doesn't say.
+    pub sort_saves_by_core: Option<bool>,
     pub sort_saves_by_content: bool,
-    pub sort_states_by_core: bool,
+    /// `None` when `retroarch.cfg` doesn't say.
+    pub sort_states_by_core: Option<bool>,
     pub sort_states_by_content: bool,
     pub config_dir: PathBuf,
     pub global_options: PathBuf,
@@ -173,9 +173,9 @@ pub fn layout(root: &Path, os: Os, ctx: &PathCtx) -> Layout {
         system: resolve_dir(cfg.get("system_directory"), root, "system", ctx),
         core_dirs,
         info_dirs,
-        sort_saves_by_core: flag("sort_savefiles_enable"),
+        sort_saves_by_core: cfg.get("sort_savefiles_enable").map(|v| v == "true"),
         sort_saves_by_content: flag("sort_savefiles_by_content_enable"),
-        sort_states_by_core: flag("sort_savestates_enable"),
+        sort_states_by_core: cfg.get("sort_savestates_enable").map(|v| v == "true"),
         sort_states_by_content: flag("sort_savestates_by_content_enable"),
         config_dir: resolve_dir(cfg.get("rgui_config_directory"), root, "config", ctx),
         global_options: match cfg.get("core_options_path").map(|v| v.trim()).filter(|v| !v.is_empty()) {
@@ -194,19 +194,9 @@ pub fn find_core(layout: &Layout, core: &str, os: Os) -> Option<PathBuf> {
     layout.core_dirs.iter().map(|d| d.join(&file)).find(|p| p.is_file())
 }
 
-pub fn find_save(layout: &Layout, stem: &str, ext: &str) -> Option<PathBuf> {
-    let want = format!("{stem}.{ext}");
-    WalkDir::new(&layout.saves)
-        .max_depth(3)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file() && e.file_name().to_str() == Some(want.as_str()))
-        .max_by_key(|e| e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH))
-        .map(|e| e.into_path())
-}
-
-pub fn find_raw_save(layout: &Layout, stem: &str, extensions: &[String]) -> Option<PathBuf> {
-    extensions.iter().find_map(|ext| find_save(layout, stem, ext))
+/// The first `<stem>.<ext>` in `dir`, in the order of `extensions`.
+pub fn find_save(dir: &Path, stem: &str, extensions: &[String]) -> Option<PathBuf> {
+    extensions.iter().map(|ext| dir.join(format!("{stem}.{ext}"))).find(|p| p.is_file())
 }
 
 pub fn core_dir_name(layout: &Layout, core: &str) -> String {
@@ -219,21 +209,53 @@ pub fn core_dir_name(layout: &Layout, core: &str) -> String {
     core_label(core)
 }
 
-pub fn save_dirs(layout: &Layout, core: &str, content: &Path) -> Vec<PathBuf> {
-    let mut sorted = layout.saves.clone();
-    if layout.sort_saves_by_core {
-        sorted = sorted.join(core_dir_name(layout, core));
-    }
-    if layout.sort_saves_by_content {
-        if let Some(dir) = content.parent().and_then(|p| p.file_name()) {
-            sorted = sorted.join(dir);
+/// The folder RetroArch keeps `core`'s saves for `content` in. A save of the same name anywhere else may be another
+/// system's game, or another core's, so it is not looked for (nor does Argosy).
+pub fn save_dir(layout: &Layout, core: &str, content: &Path) -> PathBuf {
+    sorted_dir(layout, &layout.saves, layout.sort_saves_by_core, layout.sort_saves_by_content, core, content)
+}
+
+/// [`save_dir`], for save states.
+pub fn state_dir(layout: &Layout, core: &str, content: &Path) -> PathBuf {
+    sorted_dir(layout, &layout.states, layout.sort_states_by_core, layout.sort_states_by_content, core, content)
+}
+
+/// The content's folder, then the core's, under `base`, as far as the config sorts: the order of RetroArch's
+/// `runloop_path_set_redirect`.
+fn sorted_dir(layout: &Layout, base: &Path, by_core: Option<bool>, by_content: bool, core: &str, content: &Path) -> PathBuf {
+    let mut dir = base.to_path_buf();
+    if by_content {
+        if let Some(name) = content.parent().and_then(|p| p.file_name()) {
+            dir.push(name);
         }
     }
-    let mut dirs = vec![sorted];
-    if !dirs.contains(&layout.saves) {
-        dirs.push(layout.saves.clone());
+    if by_core == Some(false) || core.is_empty() {
+        return dir;
     }
-    dirs
+    let name = core_dir_name(layout, core);
+    match existing_folder(&dir, &name) {
+        Some(made) => made,
+        None if by_core == Some(true) => dir.join(name),
+        // The config doesn't say: a core folder is used only if there is one, as Argosy does.
+        None => dir,
+    }
+}
+
+/// A folder in `parent` called `name` but for case, spaces, hyphens and underscores (Argosy's matching), the exact
+/// one first.
+fn existing_folder(parent: &Path, name: &str) -> Option<PathBuf> {
+    let exact = parent.join(name);
+    if exact.is_dir() {
+        return Some(exact);
+    }
+    let key = |s: &str| s.chars().filter(|c| !matches!(c, ' ' | '-' | '_')).flat_map(char::to_lowercase).collect::<String>();
+    let want = key(name);
+    std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_str().is_some_and(|n| key(n) == want) && e.path().is_dir())
+        .map(|e| e.path())
+        .min()
 }
 
 pub fn core_options(layout: &Layout, core: &str) -> Vec<(String, String)> {
@@ -292,25 +314,17 @@ pub fn is_state_name(file_name: &str, stem: &str) -> bool {
     rest.is_empty() || rest == ".auto" || rest.chars().all(|c| c.is_ascii_digit())
 }
 
-pub fn find_state_files(layout: &Layout, stem: &str) -> Vec<(String, PathBuf)> {
-    let mut best: BTreeMap<String, (SystemTime, PathBuf)> = BTreeMap::new();
-    for e in WalkDir::new(&layout.states).max_depth(3).into_iter().filter_map(|e| e.ok()) {
-        if !e.file_type().is_file() {
-            continue;
-        }
-        let Some(name) = e.file_name().to_str() else { continue };
-        if !is_state_name(name, stem) {
-            continue;
-        }
-        let m = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-        match best.get(name) {
-            Some((t, _)) if *t >= m => {}
-            _ => {
-                best.insert(name.to_string(), (m, e.into_path()));
-            }
-        }
-    }
-    best.into_iter().map(|(n, (_, p))| (n, p)).collect()
+/// `stem`'s save states in `dir` (see [`state_dir`]), by name.
+pub fn find_state_files(dir: &Path, stem: &str) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file())
+        .filter_map(|e| Some((e.file_name().to_str()?.to_string(), e.path())))
+        .filter(|(name, _)| is_state_name(name, stem))
+        .collect();
+    found.sort();
+    found
 }
 
 #[cfg(test)]
@@ -329,7 +343,7 @@ mod tests {
         assert_eq!(l.saves, t.path().join("mysaves"));
         assert_eq!(l.system, t.path().join("system"));
         assert_eq!(l.states, t.path().join("states"));
-        assert!(l.sort_saves_by_core && !l.sort_saves_by_content);
+        assert!(l.sort_saves_by_core == Some(true) && !l.sort_saves_by_content);
         assert_eq!(l.core_dirs[0], PathBuf::from("/opt/cores"));
     }
 
@@ -341,19 +355,55 @@ mod tests {
         assert!(l.core_dirs.contains(&PathBuf::from("/usr/lib/libretro")));
     }
 
+    fn put(root: &Path, file: &str, text: &str) {
+        let p = root.join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn srm() -> Vec<String> {
+        vec!["srm".to_string(), "sav".to_string()]
+    }
+
     #[test]
-    fn finds_core_and_newest_save_even_when_sorted_into_subfolders() {
+    fn finds_an_installed_core() {
         let t = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(t.path().join("cores")).unwrap();
-        std::fs::write(t.path().join("cores/snes9x_libretro.dll"), "").unwrap();
+        put(t.path(), "cores/snes9x_libretro.dll", "");
         let l = layout(t.path(), Os::Windows, &PathCtx::default());
         assert!(find_core(&l, "snes9x", Os::Windows).is_some());
         assert!(find_core(&l, "mgba", Os::Windows).is_none());
+    }
 
+    #[test]
+    fn a_game_of_the_same_name_in_another_cores_folder_is_not_this_games_save() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "retroarch.cfg", "sort_savefiles_enable = \"true\"\n");
+        put(t.path(), "saves/Genesis Plus GX/Zelda.srm", "genesis");
+        put(t.path(), "saves/Zelda.srm", "left from before sorting was on");
+        let l = layout(t.path(), Os::Linux, &PathCtx::default());
+        let dir = save_dir(&l, "snes9x", Path::new("/roms/snes/Zelda.sfc"));
+        assert_eq!(dir, t.path().join("saves/Snes9x"));
+        assert!(find_save(&dir, "Zelda", &srm()).is_none());
+    }
+
+    #[test]
+    fn a_config_that_doesnt_say_uses_the_cores_folder_only_if_there_is_one() {
+        let t = tempfile::tempdir().unwrap();
+        let l = layout(t.path(), Os::Linux, &PathCtx::default());
+        let content = Path::new("/roms/snes/Zelda.sfc");
+        put(t.path(), "saves/Genesis Plus GX/Zelda.srm", "genesis");
+        assert_eq!(save_dir(&l, "snes9x", content), t.path().join("saves"));
         std::fs::create_dir_all(t.path().join("saves/Snes9x")).unwrap();
-        std::fs::write(t.path().join("saves/Snes9x/Zelda.srm"), "x").unwrap();
-        assert_eq!(find_save(&l, "Zelda", "srm").unwrap(), t.path().join("saves/Snes9x/Zelda.srm"));
-        assert!(find_save(&l, "Metroid", "srm").is_none());
+        assert_eq!(save_dir(&l, "snes9x", content), t.path().join("saves/Snes9x"));
+    }
+
+    #[test]
+    fn a_core_folder_is_matched_whatever_its_case_and_separators() {
+        let t = tempfile::tempdir().unwrap();
+        put(t.path(), "retroarch.cfg", "sort_savefiles_enable = \"true\"\n");
+        std::fs::create_dir_all(t.path().join("saves/genesis_plus_gx")).unwrap();
+        let l = layout(t.path(), Os::Linux, &PathCtx::default());
+        assert_eq!(save_dir(&l, "genesis_plus_gx", Path::new("/r/g.md")), t.path().join("saves/genesis_plus_gx"));
     }
 
     #[test]
@@ -367,15 +417,13 @@ mod tests {
     }
 
     #[test]
-    fn finds_state_files_including_sorted_subfolders() {
+    fn state_files_are_those_of_the_one_folder() {
         let t = tempfile::tempdir().unwrap();
-        let l = layout(t.path(), Os::Linux, &PathCtx::default());
-        std::fs::create_dir_all(t.path().join("states/Snes9x")).unwrap();
-        for f in ["states/Zelda.state1", "states/Snes9x/Zelda.state2", "states/Zelda.state1.png", "states/Other.state1"] {
-            std::fs::write(t.path().join(f), "x").unwrap();
+        for f in ["states/Zelda.state1", "states/Zelda.state1.png", "states/Other.state1", "states/Snes9x/Zelda.state2"] {
+            put(t.path(), f, "x");
         }
-        let names: Vec<_> = find_state_files(&l, "Zelda").into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, ["Zelda.state1", "Zelda.state2"]);
+        let names: Vec<_> = find_state_files(&t.path().join("states"), "Zelda").into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["Zelda.state1"]);
     }
 
     #[test]
@@ -474,35 +522,31 @@ mod tests {
     #[test]
     fn raw_save_prefers_srm_over_a_newer_sav() {
         let t = tempfile::tempdir().unwrap();
-        let l = layout(t.path(), Os::Linux, &PathCtx::default());
-        std::fs::create_dir_all(t.path().join("saves")).unwrap();
-        std::fs::write(t.path().join("saves/Zelda.srm"), "old").unwrap();
+        put(t.path(), "Zelda.srm", "old");
         std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(t.path().join("saves/Zelda.sav"), "new").unwrap();
-        let exts = vec!["srm".to_string(), "sav".to_string()];
-        assert_eq!(find_raw_save(&l, "Zelda", &exts).unwrap(), t.path().join("saves/Zelda.srm"));
-        std::fs::remove_file(t.path().join("saves/Zelda.srm")).unwrap();
-        assert_eq!(find_raw_save(&l, "Zelda", &exts).unwrap(), t.path().join("saves/Zelda.sav"));
+        put(t.path(), "Zelda.sav", "new");
+        assert_eq!(find_save(t.path(), "Zelda", &srm()).unwrap(), t.path().join("Zelda.srm"));
+        std::fs::remove_file(t.path().join("Zelda.srm")).unwrap();
+        assert_eq!(find_save(t.path(), "Zelda", &srm()).unwrap(), t.path().join("Zelda.sav"));
     }
 
     #[test]
-    fn saves_are_sorted_the_way_retroarch_sorts_them() {
+    fn saves_and_states_are_sorted_the_way_retroarch_sorts_them() {
         let t = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(t.path().join("info")).unwrap();
-        std::fs::write(t.path().join("info/snes9x_libretro.info"), "display_name = \"Nintendo - SNES (Snes9x)\"\ncorename = \"Snes9x\"\n").unwrap();
-        std::fs::write(
-            t.path().join("retroarch.cfg"),
-            "sort_savefiles_enable = \"true\"\nsort_savefiles_by_content_enable = \"true\"\n",
-        )
-        .unwrap();
+        put(t.path(), "info/snes9x_libretro.info", "display_name = \"Nintendo - SNES (Snes9x)\"\ncorename = \"Snes9x\"\n");
+        put(
+            t.path(),
+            "retroarch.cfg",
+            "sort_savefiles_enable = \"true\"\nsort_savefiles_by_content_enable = \"true\"\nsort_savestates_enable = \"true\"\nsort_savestates_by_content_enable = \"true\"\n",
+        );
         let l = layout(t.path(), Os::Linux, &PathCtx::default());
-        let dirs = save_dirs(&l, "snes9x", Path::new("/roms/snes/Zelda.sfc"));
-        assert_eq!(dirs[0], t.path().join("saves/Snes9x/snes"));
-        assert_eq!(dirs[1], t.path().join("saves"), "older, unsorted saves are still found");
+        let content = Path::new("/roms/snes/Zelda.sfc");
+        assert_eq!(save_dir(&l, "snes9x", content), t.path().join("saves/snes/Snes9x"), "the content's folder comes first");
+        assert_eq!(state_dir(&l, "snes9x", content), t.path().join("states/snes/Snes9x"));
 
         let t2 = tempfile::tempdir().unwrap();
         let l2 = layout(t2.path(), Os::Linux, &PathCtx::default());
-        assert_eq!(save_dirs(&l2, "snes9x", Path::new("/roms/Zelda.sfc")), [t2.path().join("saves")]);
+        assert_eq!(save_dir(&l2, "snes9x", content), t2.path().join("saves"));
         assert_eq!(core_dir_name(&l2, "mgba"), "mGBA");
     }
 

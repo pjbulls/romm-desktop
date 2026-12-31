@@ -130,6 +130,27 @@ fn moved_location(plan: &Plan) -> Option<String> {
     }
 }
 
+/// The folder RetroArch's save for this game is in, as this sync reads it.
+fn retroarch_folder(env: &EmuEnv, plan: &Plan) -> Option<String> {
+    env.retroarch.as_ref()?;
+    let dir = match &plan.kind {
+        Kind::Raw { path, .. } => path.parent()?,
+        Kind::Unit(route) => &route.root,
+        Kind::Xbox { .. } | Kind::Folder { .. } => return None,
+    };
+    Some(dir.to_string_lossy().into_owned())
+}
+
+/// Whether the save here is read from where the held one was. One found elsewhere (another core's folder, say) is not
+/// progress on it, as Argosy treats a save on another memory card. A record from before the folder was kept counts
+/// unless its save was exchanged by another emulator or core.
+fn held_here(db: &State, rom_id: i64, label: &str, held: &ChannelRecord, folder: Option<&str>) -> bool {
+    match held.folder.as_deref() {
+        Some(then) => folder == Some(then),
+        None => !held.held_content_hash.as_deref().is_some_and(|h| db.exchanged_only_by_another(rom_id, label, h)),
+    }
+}
+
 fn is_empty_save(s: &SnapshotSave) -> bool {
     s.content_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&saves::md5_bytes(b"")))
 }
@@ -286,13 +307,16 @@ impl<'a> Syncer<'a> {
         let channels = self.client.channels(&[file.id]).await?;
         let stored = self.state.channels.get(&channel_key(rom_id)).filter(|c| c.rom_file_id == file.id).cloned();
         let location = moved_location(plan);
+        let folder = retroarch_folder(cx.env, plan);
         let found = sync_target(&channels, stored.as_ref());
         let view = View {
             file_id: file.id,
             channel_id: found.map_or_else(|| uuid::Uuid::new_v4().to_string(), |c| c.id.clone()),
             is_new: found.is_none(),
             current: found.and_then(|c| c.current.clone()),
-            held: stored.filter(|s| found.is_some_and(|c| c.id == s.channel_id) && s.location == location),
+            held: stored.filter(|s| {
+                found.is_some_and(|c| c.id == s.channel_id) && s.location == location && held_here(self.state, rom_id, &plan.label, s, folder.as_deref())
+            }),
         };
 
         let local = cx.local;
@@ -339,6 +363,11 @@ impl<'a> Syncer<'a> {
             Decision::Nothing => {
                 if local.is_some() || current.is_some() || held.is_some() {
                     report.unchanged += 1;
+                }
+                if view.held.is_some() {
+                    if let Some(record) = self.state.channels.get_mut(&channel_key(rom_id)) {
+                        record.folder = folder;
+                    }
                 }
                 self.commit_sigil(plan, local);
             }
@@ -513,6 +542,7 @@ impl<'a> Syncer<'a> {
             held_hardcore: snap.is_hardcore || marked,
             pending_hardcore: false,
             location: moved_location(plan),
+            folder: retroarch_folder(cx.env, plan),
         };
         let saved = hashes.as_ref().map(|h| (h.content.as_str(), snap.save.as_ref().map(|s| s.id), snap.created_at.clone()));
         self.state.snapshot_held(cx.rom.rom_id, &plan.label, held, saved);

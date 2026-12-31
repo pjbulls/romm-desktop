@@ -70,6 +70,9 @@ pub struct StateRecord {
     pub local_size: u64,
     #[serde(default)]
     pub local_mtime_ns: u128,
+    /// The folder the synced state was in here.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -147,6 +150,10 @@ pub struct ChannelRecord {
     /// says nothing about the save in another.
     #[serde(default)]
     pub location: Option<String>,
+    /// The RetroArch save folder the held save was read from. RetroArch can keep one per core, so a save found in
+    /// another is no progress on this one.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 pub fn state_key(rom_id: i64, emulator: &str, name: &str) -> String {
@@ -217,6 +224,13 @@ impl State {
 
     pub fn last_synced_hash(&self, rom_id: i64, emulator: &str) -> Option<&str> {
         self.saves.get(&save_key(rom_id, emulator)).and_then(|r| r.last_hash.as_deref()).filter(|h| !h.is_empty())
+    }
+
+    /// Whether the save `hash` names was exchanged by another emulator or core than `emulator`, and not by it.
+    pub fn exchanged_only_by_another(&self, rom_id: i64, emulator: &str, hash: &str) -> bool {
+        let prefix = save_key(rom_id, "");
+        self.last_synced_hash(rom_id, emulator) != Some(hash)
+            && self.saves.iter().any(|(k, r)| k.starts_with(&prefix) && r.last_hash.as_deref() == Some(hash))
     }
 
     pub fn sigil_state(&self, key: &str) -> Option<Vec<u8>> {

@@ -2108,6 +2108,7 @@ fn holding(st: &mut State, snapshot_id: i64, hash: &str) {
             held_hardcore: false,
             pending_hardcore: false,
             location: None,
+            folder: None,
         },
     );
 }
@@ -3772,4 +3773,88 @@ async fn a_waiting_confirmation_is_dropped_once_the_server_save_has_changed_or_g
     let changed = stored_json(99, "Zelda.srm", &saves::md5_bytes(b"NEWER"));
     assert_eq!(confirmations_after_a_failed_one(ResponseTemplate::new(200).set_body_json(changed)).await, [1, 1, 1]);
     assert_eq!(confirmations_after_a_failed_one(ResponseTemplate::new(404)).await, [1, 1, 1]);
+}
+
+/// A RetroArch that sorts saves by core, with a Genesis game's save under the same name as the SNES game's.
+fn snes_beside_a_genesis_save(t: &Path) -> (EmuEnv, PathBuf) {
+    let ra = t.join("ra");
+    std::fs::create_dir_all(ra.join("saves/Genesis Plus GX")).unwrap();
+    std::fs::write(ra.join("retroarch.cfg"), "sort_savefiles_enable = \"true\"\n").unwrap();
+    std::fs::write(ra.join("saves/Genesis Plus GX/Zelda.srm"), b"GENESIS-SAVE").unwrap();
+    (retroarch_env(&ra, "snes9x"), ra)
+}
+
+#[tokio::test]
+async fn another_systems_save_of_the_same_name_is_neither_sent_nor_overwritten() {
+    let snes = unit::content_hash(b"SNES-SERVER-SAVE");
+    for held in [true, false] {
+        let server = snapshot_server().await;
+        mock_rom_7(&server).await;
+        mock_channels(&server, vec![channel_json(Some(snap_json(5, &snes, false)), false)]).await;
+        mock_get_snapshot(&server, snap_json(5, &snes, false)).await;
+        mock_save_content(&server, 55, b"SNES-SERVER-SAVE".to_vec()).await;
+        let t = tempfile::tempdir().unwrap();
+        let (env, ra) = snes_beside_a_genesis_save(t.path());
+        let mut st = State::default();
+        if held {
+            holding(&mut st, 5, &snes);
+        }
+        let r = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::KeepBoth, None, &t.path().join("bak")).await;
+        assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty(), "held {held}: nothing is sent");
+        assert!(r.failed.is_empty(), "held {held}: {:?}", r.failed);
+        assert_eq!(std::fs::read(ra.join("saves/Genesis Plus GX/Zelda.srm")).unwrap(), b"GENESIS-SAVE");
+        assert_eq!(std::fs::read(ra.join("saves/Snes9x/Zelda.srm")).unwrap(), b"SNES-SERVER-SAVE");
+        assert_eq!(st.channels[&channel_key(7)].folder.as_deref(), Some(ra.join("saves/Snes9x").to_str().unwrap()));
+    }
+}
+
+/// Synced with Snes9x, then launched with bsnes, whose folder has a save from long ago.
+#[tokio::test]
+async fn a_save_left_in_another_cores_folder_is_not_sent_over_the_newer_one() {
+    let newer = unit::content_hash(b"NEWER-PROGRESS");
+    for folder_recorded in [true, false] {
+        let server = snapshot_server().await;
+        mock_rom_7(&server).await;
+        mock_channels(&server, vec![channel_json(Some(snap_json(5, &newer, false)), false)]).await;
+        let t = tempfile::tempdir().unwrap();
+        let ra = t.path().join("ra");
+        std::fs::create_dir_all(ra.join("saves/bsnes")).unwrap();
+        std::fs::write(ra.join("retroarch.cfg"), "sort_savefiles_enable = \"true\"\n").unwrap();
+        std::fs::write(ra.join("saves/bsnes/Zelda.srm"), b"OLD-STALE").unwrap();
+        let mut st = State::default();
+        holding(&mut st, 5, &newer);
+        st.save_exchanged(7, "snes9x", &newer, Some(55), None, false);
+        if folder_recorded {
+            st.channels.get_mut(&channel_key(7)).unwrap().folder = Some(ra.join("saves/Snes9x").to_string_lossy().into_owned());
+        }
+        let env = retroarch_env(&ra, "bsnes");
+        let r = run_snapshot_sync(&server, &mut st, &env, ConflictPolicy::Ask, None, &t.path().join("bak")).await;
+        assert_eq!(r.conflicts.len(), 1, "folder recorded {folder_recorded}: the user decides");
+        assert!(reqs(&server, "POST", "/api/snapshots").await.is_empty(), "folder recorded {folder_recorded}");
+        assert_eq!(std::fs::read(ra.join("saves/bsnes/Zelda.srm")).unwrap(), b"OLD-STALE");
+    }
+}
+
+#[tokio::test]
+async fn a_server_save_is_placed_in_a_core_folder_retroarch_has_not_made_yet() {
+    let hash = unit::content_hash(&[7u8; 8192]);
+    for (platform, core, folder) in [("snes", "snes9x", "Snes9x"), ("gb", "gambatte", "Gambatte")] {
+        let server = snapshot_server().await;
+        mock_rom_7(&server).await;
+        mock_channels(&server, vec![channel_json(Some(snap_json(5, &hash, false)), false)]).await;
+        mock_get_snapshot(&server, snap_json(5, &hash, false)).await;
+        mock_save_content(&server, 55, vec![7u8; 8192]).await;
+        let t = tempfile::tempdir().unwrap();
+        let ra = t.path().join("ra");
+        std::fs::create_dir_all(ra.join("saves")).unwrap();
+        std::fs::write(ra.join("retroarch.cfg"), "sort_savefiles_enable = \"true\"\n").unwrap();
+        let mut st = State::default();
+        let c = client(&server);
+        let r = syncer(&c, &mut st, &t.path().join("bak"), ConflictPolicy::KeepBoth)
+            .sync_rom(&rom("Zelda", platform), &retroarch_env(&ra, core), None)
+            .await
+            .unwrap();
+        assert!(r.failed.is_empty(), "{core}: {:?}", r.failed);
+        assert_eq!(std::fs::read(ra.join("saves").join(folder).join("Zelda.srm")).unwrap(), vec![7u8; 8192], "{core}");
+    }
 }

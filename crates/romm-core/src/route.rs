@@ -52,7 +52,7 @@ pub fn plan(env: &EmuEnv, rom: &LocalRom, id: &Identity) -> Option<Plan> {
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| rom.stem.clone());
     if env.profile.id == RETROARCH {
-        return retroarch_plan(env, rom, id, content_name);
+        return retroarch_plan(env, rom, content_name);
     }
     if env.profile.saves.as_ref().is_some_and(|r| r.mode == SaveMode::Hdd) {
         return xbox_plan(env, rom, id, content_name);
@@ -284,35 +284,25 @@ fn dolphin_options(root: &Path, xdg_config: Option<&Path>) -> Vec<(String, Strin
     )
 }
 
-fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String) -> Option<Plan> {
+fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, content_name: String) -> Option<Plan> {
     let layout = env.retroarch.as_ref()?;
     let core = env.core.clone().or_else(|| retroarch::default_core(&rom.platform_slug).map(str::to_string))?;
     let platform = unit::platform_slug(&rom.platform_slug);
-    let dirs = retroarch::save_dirs(layout, &core, &rom.launch_path);
+    let dir = retroarch::save_dir(layout, &core, &rom.launch_path);
 
     if is_unit_core(&platform, &core) {
         let options = retroarch::core_options(layout, &core);
-        let mk = |root: &Path| Route { layout: core.clone(), platform: platform.clone(), root: root.to_path_buf(), options: options.clone(), sd_card: None, profile: None, moved: vec![] };
-        let existing: Vec<&PathBuf> = dirs.iter().filter(|d| d.is_dir()).collect();
-        let root = if existing.len() > 1 {
-            existing
-                .iter()
-                .find(|d| matches!(unit::collect(&mk(d), id, &content_name, None), Ok(Some(_))))
-                .copied()
-                .unwrap_or(existing[0])
-        } else {
-            existing.first().copied().unwrap_or(&dirs[0])
-        };
-        return Some(Plan { label: core.clone(), kind: Kind::Unit(mk(root)), content_name });
+        let route = Route { layout: core.clone(), platform, root: dir, options, sd_card: None, profile: None, moved: vec![] };
+        return Some(Plan { label: core, kind: Kind::Unit(route), content_name });
     }
 
     let exts = env.profile.saves.as_ref().map(|r| r.extensions.clone()).filter(|e| !e.is_empty()).unwrap_or_else(|| vec!["srm".into()]);
-    let (path, exists) = match retroarch::find_raw_save(layout, &rom.stem, &exts) {
+    let (path, exists) = match retroarch::find_save(&dir, &rom.stem, &exts) {
         Some(p) => {
             let holds_data = std::fs::metadata(&p).map_or(true, |m| m.len() > 0);
             (p, holds_data)
         }
-        None => (dirs[0].join(format!("{}.{}", rom.stem, exts[0])), false),
+        None => (dir.join(format!("{}.{}", rom.stem, exts[0])), false),
     };
     Some(Plan { label: core, kind: Kind::Raw { path, exists }, content_name })
 }

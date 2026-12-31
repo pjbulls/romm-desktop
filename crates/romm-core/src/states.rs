@@ -106,21 +106,24 @@ impl EmuEnv {
         self.profile.states.as_ref().is_some_and(|r| r.ignore_extensions.iter().any(|i| i.eq_ignore_ascii_case(&ext)))
     }
 
-    fn state_destination(&self, name: &str) -> Result<PathBuf> {
+    fn core_for(&self, rom: &LocalRom) -> String {
+        self.core.clone().or_else(|| retroarch::default_core(&rom.platform_slug).map(str::to_string)).unwrap_or_default()
+    }
+
+    fn state_destination(&self, rom: &LocalRom, name: &str) -> Result<PathBuf> {
         if let Some(l) = &self.retroarch {
-            if l.sort_states_by_core || l.sort_states_by_content {
-                // Sorted by core alone, a folder RetroArch has already made for this core is where it looks.
-                let made = self.core.as_deref().filter(|_| !l.sort_states_by_content)
-                    .map(|c| l.states.join(retroarch::core_dir_name(l, c)))
-                    .filter(|d| d.is_dir());
-                return made.map(|d| d.join(name)).ok_or_else(|| {
-                    Error::msg(
-                        "RetroArch sorts save states into subfolders, so a new state can't be placed correctly. \
-                         Save a state with this core once so that its folder exists, or turn off Settings → Directory → \
-                         Sort Save States into Folders",
-                    )
-                });
+            let core = self.core_for(rom);
+            let dir = retroarch::state_dir(l, &core, &rom.launch_path);
+            // Sorted by core alone, a folder RetroArch has already made for this core is where it looks.
+            let unplaceable = l.sort_states_by_content || (l.sort_states_by_core == Some(true) && (core.is_empty() || !dir.is_dir()));
+            if unplaceable {
+                return Err(Error::msg(
+                    "RetroArch sorts save states into subfolders, so a new state can't be placed correctly. \
+                     Save a state with this core once so that its folder exists, or turn off Settings → Directory → \
+                     Sort Save States into Folders",
+                ));
             }
+            return Ok(dir.join(name));
         }
         let dir = self.states_dir().ok_or_else(|| Error::msg("this emulator has no save-state folder"))?;
         Ok(dir.join(name))
@@ -133,7 +136,13 @@ pub fn local_states(env: &EmuEnv, rom: &LocalRom, db: &State) -> BTreeMap<String
         SaveMode::Stem => env
             .retroarch
             .as_ref()
-            .map(|l| retroarch::find_state_files(l, &rom.stem).into_iter().collect())
+            .map(|l| {
+                let dir = retroarch::state_dir(l, &env.core_for(rom), &rom.launch_path);
+                retroarch::find_state_files(&dir, &rom.stem)
+                    .into_iter()
+                    .filter(|(name, path)| !left_behind(path, db.states.get(&state_key(rom.rom_id, &env.profile.id, name))))
+                    .collect()
+            })
             .unwrap_or_default(),
         SaveMode::Diff => {
             let (Some(dir), Some(names)) = (env.states_dir(), db.state_names.get(&save_key(rom.rom_id, &env.profile.id)))
@@ -146,7 +155,23 @@ pub fn local_states(env: &EmuEnv, rom: &LocalRom, db: &State) -> BTreeMap<String
     }
 }
 
+/// Whether the state at `path` was left behind in a folder that wasn't in use at the last sync: it isn't in the folder
+/// synced, differs from that state and is older. It is not sent over the newer one.
+fn left_behind(path: &Path, base: Option<&StateRecord>) -> bool {
+    let Some(b) = base.filter(|b| !b.local_hash.is_empty()) else { return false };
+    if b.folder.as_deref().is_some_and(|f| path.parent() == Some(Path::new(f))) {
+        return false;
+    }
+    let older = std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|m| mtime_ns(m) < b.local_mtime_ns);
+    older && md5_file(path).is_ok_and(|h| h != b.local_hash)
+}
+
+fn folder_of(path: &Path) -> Option<String> {
+    path.parent().map(|d| d.to_string_lossy().into_owned())
+}
+
 struct Hashed {
+    folder: Option<String>,
     hash: String,
     size: u64,
     mtime_ns: u128,
@@ -164,10 +189,10 @@ fn hash_local(path: &Path, base: Option<&StateRecord>) -> Result<Hashed> {
     let (size, mt) = (meta.len(), mtime_ns(meta.modified()?));
     if let Some(b) = base {
         if !b.local_hash.is_empty() && b.local_size == size && b.local_mtime_ns == mt {
-            return Ok(Hashed { hash: b.local_hash.clone(), size, mtime_ns: mt });
+            return Ok(Hashed { folder: folder_of(path), hash: b.local_hash.clone(), size, mtime_ns: mt });
         }
     }
-    Ok(Hashed { hash: md5_file(path)?, size, mtime_ns: mt })
+    Ok(Hashed { folder: folder_of(path), hash: md5_file(path)?, size, mtime_ns: mt })
 }
 
 struct Ctx<'a> {
@@ -291,7 +316,14 @@ async fn sync_one(
     let p = plan(hashed.as_ref().map(|h| h.hash.as_str()), server, base.as_ref());
 
     match p {
-        Plan::Unchanged | Plan::Forget => report.unchanged += 1,
+        Plan::Unchanged | Plan::Forget => {
+            if let (Some(record), Some(h)) = (db.states.get_mut(&key), hashed.as_ref()) {
+                if record.local_hash == h.hash {
+                    record.folder.clone_from(&h.folder);
+                }
+            }
+            report.unchanged += 1;
+        }
         Plan::Upload | Plan::Update => {
             let (path, h) = (local.expect("plan implies local"), hashed.as_ref().expect("plan implies local"));
             if p == Plan::Update && server.is_some_and(StateInfo::is_channel_managed) {
@@ -423,7 +455,7 @@ async fn place_argosy_state(
     let key = state_key(ctx.rom.rom_id, &ctx.emu, name);
     let target = match local {
         Some((p, _)) => p.to_path_buf(),
-        None => ctx.env.state_destination(name)?,
+        None => ctx.env.state_destination(ctx.rom, name)?,
     };
     let tmp = temp_path(&target);
     ctx.client.download_state(found.info.id, &tmp, &mut |_, _| {}).await?;
@@ -471,6 +503,7 @@ fn record(db: &mut State, key: &str, s: &StateInfo, h: &Hashed) {
             server_hash: s.content_hash.clone().unwrap_or_default(),
             local_size: h.size,
             local_mtime_ns: h.mtime_ns,
+            folder: h.folder.clone(),
         },
     );
 }
@@ -535,7 +568,7 @@ async fn adopt_server(
 ) -> Result<()> {
     let target = match local {
         Some((p, _)) => p.to_path_buf(),
-        None => ctx.env.state_destination(name)?,
+        None => ctx.env.state_destination(ctx.rom, name)?,
     };
     if already_downloaded.is_none() && s.file_size_bytes > ctx.opts.max_bytes {
         report.skipped.push(name.to_string());

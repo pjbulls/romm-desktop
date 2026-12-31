@@ -1161,3 +1161,41 @@ async fn a_new_state_goes_into_the_core_folder_retroarch_already_made() {
     assert_eq!(rep.downloaded, ["Zelda.state1"], "{rep:?}");
     assert!(root.join("states/Snes9x/Zelda.state1").is_file());
 }
+
+fn sorted_states(root: &Path) -> EmuEnv {
+    write(&root.join("retroarch.cfg"), b"sort_savestates_enable = \"true\"\n");
+    let mut env = ra_env(root);
+    env.core = Some("snes9x".into());
+    env
+}
+
+#[tokio::test]
+async fn another_systems_state_of_the_same_name_is_not_uploaded() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![]).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = sorted_states(&t.path().join("ra"));
+    write(&t.path().join("ra/states/Genesis Plus GX/Zelda.state1"), b"GENESIS-STATE");
+    let mut db = State::default();
+    let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    assert!(reqs(&server, "POST", "/api/states").await.is_empty(), "{rep:?}");
+}
+
+#[tokio::test]
+async fn a_state_left_in_another_cores_folder_is_neither_sent_nor_replaced() {
+    let server = MockServer::start().await;
+    mock_list(&server, vec![st(1, "Zelda.state1", 5, "T1", "retroarch")]).await;
+    let t = tempfile::tempdir().unwrap();
+    let env = sorted_states(&t.path().join("ra"));
+    let left = t.path().join("ra/states/Snes9x/Zelda.state1");
+    write(&left, b"old");
+    let mut db = State::default();
+    baseline(&mut db, "Zelda.state1", b"newer", "T1", 5, 1);
+    let record = db.states.get_mut(&state_key(7, "retroarch", "Zelda.state1")).unwrap();
+    record.local_mtime_ns = u128::MAX;
+    record.folder = Some(t.path().join("ra/states/bsnes").to_string_lossy().into_owned());
+    let rep = sync_states(&client(&server), &mut db, &t.path().join("bak"), &rom("Zelda"), &env, ConflictPolicy::KeepBoth, &opts()).await.unwrap();
+    assert_eq!(rep.unchanged, 1, "{rep:?}");
+    assert!(reqs(&server, "POST", "/api/states").await.is_empty() && reqs(&server, "PUT", "/api/states/1").await.is_empty());
+    assert_eq!(std::fs::read(&left).unwrap(), b"old");
+}
