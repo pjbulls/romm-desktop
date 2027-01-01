@@ -288,6 +288,7 @@ struct GameDto {
     cover_path: Option<String>,
     versions: Vec<VersionDto>,
     version_label: Option<String>,
+    unavailable: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -305,6 +306,7 @@ struct VersionSizeDto {
     id: i64,
     size_bytes: u64,
     multi_file: bool,
+    unavailable: Option<&'static str>,
 }
 
 #[derive(Serialize, Clone)]
@@ -353,6 +355,7 @@ fn game_dto(r: &Rom, db: &State) -> GameDto {
         cover_path: r.path_cover_small.clone(),
         versions,
         version_label: None,
+        unavailable: r.no_file_reason(),
     }
 }
 
@@ -615,6 +618,7 @@ async fn games(app: AppHandle, st: TauriState<'_, AppState>, args: GamesArgs) ->
                 cover_path: r.cover_path.clone(),
                 versions: vec![],
                 version_label,
+                unavailable: None,
             })
             .collect();
         let total = Some(items.len() as i64);
@@ -636,7 +640,7 @@ async fn games(app: AppHandle, st: TauriState<'_, AppState>, args: GamesArgs) ->
 #[tauri::command]
 async fn version_sizes(st: TauriState<'_, AppState>, ids: Vec<i64>) -> CmdResult<Vec<VersionSizeDto>> {
     let client = st.client().await?;
-    Ok(client.rom_sizes(&ids).await.into_iter().map(|r| VersionSizeDto { id: r.id, size_bytes: r.bytes, multi_file: r.multi_file }).collect())
+    Ok(client.rom_sizes(&ids).await.into_iter().map(|r| VersionSizeDto { id: r.id, size_bytes: r.bytes, multi_file: r.multi_file, unavailable: r.unavailable }).collect())
 }
 
 #[tauri::command]

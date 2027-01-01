@@ -478,6 +478,9 @@ pub(crate) struct Placed {
 }
 
 fn save_folders_present(route: &unit::Route) -> Result<()> {
+    if let Some(why) = &route.cards.unclear {
+        return Err(Error::msg(why.clone()));
+    }
     match route.missing_sd_card() {
         Some(dir) => Err(Error::msg(format!(
             "Azahar is set to keep its SD card in {}, which isn't there, so its saves were left alone. \
@@ -485,11 +488,18 @@ fn save_folders_present(route: &unit::Route) -> Result<()> {
             dir.display()
         ))),
         None => match route.missing_moved_folder() {
-            Some(dir) => Err(Error::msg(format!(
-                "Eden is set to keep its saves or NAND in {}, which isn't there, so its saves were left alone. \
-                 Connect that drive or change the folder in Eden, then sync again",
-                dir.display()
-            ))),
+            Some(dir) => {
+                let (emulator, what) = match route.layout.as_str() {
+                    "duckstation" => ("DuckStation", "memory cards"),
+                    "pcsx2_standalone" => ("PCSX2", "memory cards"),
+                    _ => ("Eden", "saves or NAND"),
+                };
+                Err(Error::msg(format!(
+                    "{emulator} is set to keep its {what} in {}, which isn't there, so its saves were left alone. \
+                     Connect that drive or change the folder in {emulator}, then sync again",
+                    dir.display()
+                )))
+            }
             None => Ok(()),
         },
     }

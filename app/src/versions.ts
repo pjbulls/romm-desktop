@@ -30,12 +30,13 @@ export function versionOptionText(v: Version, installed: boolean): string {
 export interface CopyInfo {
   sizeBytes: number;
   multiFile: boolean;
+  unavailable?: string | null;
 }
 
 export function copyInfo(game: Game, id: number, fetched: Record<number, VersionSize>): CopyInfo | null {
-  if (id === game.id) return { sizeBytes: game.sizeBytes, multiFile: game.multiFile };
+  if (id === game.id) return { sizeBytes: game.sizeBytes, multiFile: game.multiFile, unavailable: game.unavailable };
   const got = fetched[id];
-  return got ? { sizeBytes: got.sizeBytes, multiFile: got.multiFile } : null;
+  return got ? { sizeBytes: got.sizeBytes, multiFile: got.multiFile, unavailable: got.unavailable } : null;
 }
 
 export function otherCopyIds(game: Game): number[] {

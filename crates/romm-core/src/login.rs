@@ -97,6 +97,10 @@ pub async fn connect(server: &str, credentials: Credentials<'_>, insecure: bool)
     };
     let client = RommClient::new(server, Some(token.clone()), insecure)?;
     client.platforms().await.map_err(|e| Error::msg(format!("The server accepted the token but listing platforms failed: {e}")))?;
-    let missing_scopes = scopes.map(|s| missing_scopes(&s)).unwrap_or_default();
+    let mut missing_scopes = scopes.map(|s| missing_scopes(&s)).unwrap_or_default();
+    // Only the older save API asks for `devices.read`. If the server can't say which one it speaks, the warning stays.
+    if missing_scopes.contains(&"devices.read") && client.capabilities().await.is_ok_and(|c| c.snapshots) {
+        missing_scopes.retain(|s| *s != "devices.read");
+    }
     Ok(Connected { client, token, missing_scopes })
 }

@@ -85,6 +85,28 @@ pub struct sigil_io {
 }
 
 #[repr(C)]
+pub struct sigil_card_entry {
+    pub name: [c_char; SIGIL_CARD_NAME_MAX],
+    pub owner_id: [c_char; SIGIL_CARD_OWNER_MAX],
+    pub blocks: u32,
+    pub first_block: u32,
+}
+
+#[repr(C)]
+pub struct sigil_card_listing {
+    pub struct_version: u32,
+    pub format: c_int,
+    pub total_blocks: u32,
+    pub free_blocks: u32,
+    pub free_slots: u32,
+    pub corrupt_count: u32,
+    pub entries: *mut sigil_card_entry,
+    pub entry_count: usize,
+    pub corrupt_entries: *mut sigil_card_entry,
+    pub corrupt_entry_count: usize,
+}
+
+#[repr(C)]
 pub struct sigil_support {
     pub struct_version: u32,
     pub switch_header_key: *const u8,
@@ -284,6 +306,9 @@ extern "C" {
     pub fn sigil_io_open_file(path: *const c_char) -> *mut sigil_io;
     pub fn sigil_io_close(io: *mut sigil_io);
 
+    pub fn sigil_card_list(io: *const sigil_io, out: *mut *mut sigil_card_listing) -> c_int;
+    pub fn sigil_card_listing_free(listing: *mut sigil_card_listing);
+
     pub fn sigil_save_resolve(req: *const sigil_save_request, out: *mut *mut sigil_save_unit) -> c_int;
     pub fn sigil_save_unit_free(unit: *mut sigil_save_unit);
     pub fn sigil_save_layout_subdirs(layout: *const c_char, out: *mut *const c_char, cap: usize) -> usize;
@@ -406,5 +431,11 @@ mod layout_tests {
         assert_eq!(size_of::<sigil_io>(), 32);
         assert_eq!(size_of::<sigil_support>(), 40);
         assert_eq!(size_of::<sigil_options>(), 24);
+        assert_eq!(size_of::<sigil_card_entry>(), 88);
+        assert_eq!(offset_of!(sigil_card_entry, owner_id), 64);
+        assert_eq!(offset_of!(sigil_card_entry, blocks), 80);
+        assert_eq!(size_of::<sigil_card_listing>(), 56);
+        assert_eq!(offset_of!(sigil_card_listing, entries), 24);
+        assert_eq!(offset_of!(sigil_card_listing, entry_count), 32);
     }
 }

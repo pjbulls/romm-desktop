@@ -5,9 +5,11 @@ use crate::profiles::{SaveMode, RETROARCH};
 use crate::retroarch;
 use crate::state::LocalRom;
 use crate::sync::EmuEnv;
-use crate::unit::{self, Identity, Moved, Route};
+use crate::unit::{self, Cards, Identity, Moved, Route};
 use crate::xbox;
 use crate::xenia;
+
+mod memcards;
 
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -60,7 +62,7 @@ pub fn plan(env: &EmuEnv, rom: &LocalRom, id: &Identity) -> Option<Plan> {
     if env.profile.saves.as_ref().is_some_and(|r| r.mode == SaveMode::Folder) {
         return xenia_plan(env, rom, id, content_name);
     }
-    let route = standalone_route(env, rom)?;
+    let route = standalone_route(env, rom, id, &content_name)?;
     Some(Plan { label: env.profile.id.clone(), kind: Kind::Unit(route), content_name })
 }
 
@@ -84,14 +86,14 @@ fn xenia_plan(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: String)
     Some(Plan { label: env.profile.id.clone(), kind, content_name })
 }
 
-fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
+fn standalone_route(env: &EmuEnv, rom: &LocalRom, id: &Identity, content_name: &str) -> Option<Route> {
     let platform = unit::platform_slug(&rom.platform_slug);
     let root = env.data_root.clone();
     let (layout, options) = match (env.profile.id.as_str(), platform.as_str()) {
         ("ppsspp", "psp") => ("ppsspp_standalone", vec![]),
         ("dolphin", "gamecube" | "wii") => ("dolphin_standalone", dolphin_options(&root, env.xdg_config.as_deref())),
-        ("duckstation", "psx") => ("duckstation", duckstation_options(&root)),
-        ("pcsx2", "ps2") => ("pcsx2_standalone", pcsx2_options(&root)),
+        ("duckstation", "psx") => ("duckstation", vec![]),
+        ("pcsx2", "ps2") => ("pcsx2_standalone", vec![]),
         ("azahar", "3ds") => ("azahar", vec![]),
         ("rpcs3", "ps3") => ("rpcs3", vec![]),
         ("eden", "switch") => ("eden", vec![]),
@@ -104,7 +106,16 @@ fn standalone_route(env: &EmuEnv, rom: &LocalRom) -> Option<Route> {
         "ryujinx" => (vec![], ryujinx_user(&root)),
         _ => (vec![], None),
     };
-    Some(Route { layout: layout.into(), platform, root, options, sd_card, profile, moved })
+    let mut route = Route { layout: layout.into(), platform, root, options, sd_card, profile, moved, cards: Cards::default() };
+    let setup = match layout {
+        "duckstation" => Some(memcards::duckstation(&route.root, id, content_name)),
+        "pcsx2_standalone" => Some(memcards::pcsx2(&route.root, id)),
+        _ => None,
+    };
+    if let Some(setup) = setup {
+        (route.options, route.moved, route.cards) = (setup.options, setup.moved, setup.cards);
+    }
+    Some(route)
 }
 
 /// Where an emulator that writes a `qt-config.ini` keeps it, for the data folder `root`.
@@ -247,18 +258,6 @@ fn read(p: &Path) -> Option<String> {
     std::fs::read_to_string(p).ok()
 }
 
-const CARD_TYPES: &[&str] = &["PerGameTitle", "PerGame", "PerGameFileTitle", "Shared"];
-
-fn duckstation_options(root: &Path) -> Vec<(String, String)> {
-    let Some(text) = read(&root.join("settings.ini")) else { return vec![] };
-    settings(&text, "MemoryCards", &[("Card1Type", Some(CARD_TYPES)), ("Card2Type", Some(CARD_TYPES))])
-}
-
-fn pcsx2_options(root: &Path) -> Vec<(String, String)> {
-    let Some(text) = read(&root.join("inis/PCSX2.ini")) else { return vec![] };
-    settings(&text, "MemoryCards", &[("Slot1_Filename", None), ("Slot2_Filename", None)])
-}
-
 pub fn dolphin_config_candidates(root: &Path, file: &str, xdg_config: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = vec![root.join("Config").join(file)];
     if let (Some(parent), Some(name)) = (root.parent(), root.file_name()) {
@@ -292,7 +291,7 @@ fn retroarch_plan(env: &EmuEnv, rom: &LocalRom, content_name: String) -> Option<
 
     if is_unit_core(&platform, &core) {
         let options = retroarch::core_options(layout, &core);
-        let route = Route { layout: core.clone(), platform, root: dir, options, sd_card: None, profile: None, moved: vec![] };
+        let route = Route { layout: core.clone(), platform, root: dir, options, sd_card: None, profile: None, moved: vec![], cards: Cards::default() };
         return Some(Plan { label: core, kind: Kind::Unit(route), content_name });
     }
 
@@ -526,7 +525,7 @@ mod tests {
         std::fs::create_dir_all(xdg.join("dolphin-emu")).unwrap();
         std::fs::write(xdg.join("dolphin-emu/Dolphin.ini"), "[Core]\nSlotA = 8\nMemoryCardSize = 2\n").unwrap();
         let mut e = env("dolphin", &t.path().join("share/dolphin-emu"));
-        let options = |e: &EmuEnv| standalone_route(e, &rom("Melee", "gamecube")).unwrap().options;
+        let options = |e: &EmuEnv| standalone_route(e, &rom("Melee", "gamecube"), &Identity::default(), "Melee.iso").unwrap().options;
 
         assert!(options(&e).is_empty());
         e.xdg_config = Some(xdg);

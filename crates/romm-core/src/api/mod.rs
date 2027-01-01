@@ -538,7 +538,7 @@ impl RommClient {
         let mut out = Vec::new();
         for &id in ids.iter().filter(|id| seen.insert(**id)).take(MAX) {
             if let Ok(rom) = self.rom(id).await {
-                out.push(RomSize { id, bytes: rom.fs_size_bytes, multi_file: rom.has_multiple_files });
+                out.push(RomSize { id, bytes: rom.fs_size_bytes, multi_file: rom.has_multiple_files, unavailable: rom.no_file_reason() });
             }
         }
         out
@@ -550,6 +550,9 @@ impl RommClient {
         dest: &Path,
         progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> Result<()> {
+        if let Some(why) = rom.no_file_reason() {
+            return Err(Error::msg(why));
+        }
         let id = rom.id.to_string();
         // No `file_ids`: RomM then sends every file. Naming them all made a URL too long for its
         // nginx (414) once a folder held a couple of thousand.

@@ -52,6 +52,8 @@ pub struct RomSize {
     pub id: i64,
     pub bytes: u64,
     pub multi_file: bool,
+    /// See [`Rom::no_file_reason`].
+    pub unavailable: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -87,11 +89,35 @@ pub struct Rom {
     pub path_cover_small: Option<String>,
     #[serde(default)]
     pub sibling_roms: Vec<SiblingRom>,
+    /// Whether a file on the server backs this game. RomM 5.5+ says so; before that there are only the flags below.
+    #[serde(default)]
+    pub has_file_on_disk: Option<bool>,
+    #[serde(default)]
+    pub missing_from_fs: bool,
+    #[serde(default)]
+    pub is_physical: bool,
+    /// RomM 5.6+: listed from a store library, with no file and no physical copy.
+    #[serde(default)]
+    pub is_metadata_only: bool,
 }
 
 impl Rom {
     pub fn title(&self) -> &str {
         self.name.as_deref().unwrap_or(&self.fs_name_no_ext)
+    }
+
+    /// Why there is nothing to download, in words for the user; `None` when there is a file.
+    pub fn no_file_reason(&self) -> Option<&'static str> {
+        if self.has_file_on_disk.unwrap_or(!(self.missing_from_fs || self.is_physical || self.is_metadata_only)) {
+            return None;
+        }
+        Some(if self.is_physical {
+            "This is a physical copy, so RomM has no file to download."
+        } else if self.missing_from_fs {
+            "This game's file is missing on the RomM server."
+        } else {
+            "RomM lists this game without a file to download."
+        })
     }
 }
 

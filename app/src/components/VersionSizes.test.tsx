@@ -156,3 +156,28 @@ describe("sizes of the other versions", () => {
     expect(errors).toEqual([]);
   });
 });
+
+describe("a copy with no file on the server", () => {
+  const WHY = "This is a physical copy, so RomM has no file to download.";
+  const install = () => q<HTMLButtonElement>("[data-testid=install]")!;
+
+  it("can't be installed, and says why", async () => {
+    await mount(game({ unavailable: WHY }));
+    expect(install().disabled).toBe(true);
+    expect(q(".drawer .banner-warn")?.textContent).toBe(WHY);
+  });
+
+  it("leaves the other versions installable", async () => {
+    await mount(game({ unavailable: WHY }));
+    await pick("11");
+    expect(install().disabled).toBe(false);
+    expect(q(".drawer .banner-warn")).toBeNull();
+  });
+
+  it("is known for another version once the server has described it", async () => {
+    sizes = () => Promise.resolve([{ ...size(11, 0), unavailable: WHY }]);
+    await mount(game());
+    await pick("11");
+    expect(install().disabled).toBe(true);
+  });
+});

@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn only_a_plan_sigil_runs_takes_a_neutral_save() {
-        let unit = plan_of(Kind::Unit(crate::unit::Route { layout: "gambatte".into(), platform: "gb".into(), root: PathBuf::new(), options: vec![], sd_card: None, profile: None, moved: vec![] }));
+        let unit = plan_of(Kind::Unit(crate::unit::Route { layout: "gambatte".into(), platform: "gb".into(), root: PathBuf::new(), options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() }));
         let raw = plan_of(Kind::Raw { path: PathBuf::from("Game.srm"), exists: false });
         let xbox = plan_of(Kind::Xbox { image: PathBuf::new(), save_id: String::new(), eeprom: PathBuf::new() });
         let folder = plan_of(Kind::Folder { content: PathBuf::new(), title_id: String::new() });

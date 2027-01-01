@@ -26,6 +26,7 @@ export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
   const isInstalled = isCopyInstalled(game, id, installed);
   const [sizes, setSizes] = useState<Record<number, VersionSize>>({});
   const info = copyInfo(game, id, sizes);
+  const unavailable = isInstalled ? null : info?.unavailable;
 
   useEffect(() => {
     const others = otherCopyIds(game);
@@ -107,7 +108,7 @@ export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
 
         <div className="actions">
           {!isInstalled ? (
-            <button className="btn btn-primary" disabled={!!job} onClick={run("Couldn't start the download", () => api.installGame(id))} data-testid="install">
+            <button className="btn btn-primary" disabled={!!job || !!unavailable} onClick={run("Couldn't start the download", () => api.installGame(id))} data-testid="install">
               {job?.kind === "install" ? (pct != null ? `Downloading… ${pct}%` : "Downloading…") : "Install"}
             </button>
           ) : (
@@ -134,6 +135,7 @@ export function GameDrawer({ game, platform, onClose, onGoEmulators }: Props) {
         {job?.kind === "install" && <div className="progress wide"><div style={{ width: `${pct ?? 5}%` }} /></div>}
         {job?.kind === "install" && job.total ? <div className="muted small">{formatBytes(job.done ?? 0)} of {formatBytes(job.total)}</div> : null}
         {emu && !emu.installed && emu.problem && <div className="banner banner-warn">{emu.problem}</div>}
+        {unavailable && <div className="banner banner-warn">{unavailable}</div>}
         {loadErr && <div className="banner banner-error" role="alert">{loadErr}</div>}
 
         {isInstalled && details && (

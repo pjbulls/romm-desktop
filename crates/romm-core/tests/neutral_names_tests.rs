@@ -145,7 +145,7 @@ fn a_game_boy_cart_with_and_without_a_clock_is_taken_by_romm() {
             std::fs::write(saves.join("Game.rtc"), [3u8; 48]).unwrap();
         }
         let id = unit::identify(&rom, slug);
-        let route = Route { layout: "gambatte".into(), platform: slug.into(), root: saves, options: vec![], sd_card: None, profile: None, moved: vec![] };
+        let route = Route { layout: "gambatte".into(), platform: slug.into(), root: saves, options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() };
         let u = unit::collect(&route, &id, &format!("Game.{slug}"), None).unwrap().expect(label);
 
         assert_eq!(u.shape, if clock { Shape::Multi } else { Shape::Single }, "{label}");
@@ -163,7 +163,7 @@ fn a_dreamcast_vmu_save_is_taken_by_romm() {
     let t = tempfile::tempdir().unwrap();
     write(t.path(), "vmu_save_A1.bin", &vmu_with_both());
     let id = Identity { platform: "dreamcast".into(), ..Default::default() };
-    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![] };
+    let r = Route { layout: "flycast".into(), platform: "dreamcast".into(), root: t.path().to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() };
     let u = unit::collect_claiming(&r, &id, "Some Game.gdi", None, &["MYGAME_SAV".to_string()]).unwrap().unit.expect("the claimed save");
 
     let members = members_romm_sees("dc", &u, "Some Game.bin");
@@ -182,7 +182,7 @@ fn an_n64_unit_holds_only_the_names_romm_allows() {
     file[..2048].fill(7); // an EEPROM game
     std::fs::write(saves.join("Game.srm"), &file).unwrap();
     let id = Identity { platform: "n64".into(), ..Default::default() };
-    let route = Route { layout: "mupen64plus_next".into(), platform: "n64".into(), root: saves, options: vec![], sd_card: None, profile: None, moved: vec![] };
+    let route = Route { layout: "mupen64plus_next".into(), platform: "n64".into(), root: saves, options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() };
     let Some(u) = unit::collect(&route, &id, "Game.z64", None).unwrap() else { panic!("no N64 unit from a save with an EEPROM's worth of data") };
 
     let members = members_romm_sees("n64", &u, "Game.zip");

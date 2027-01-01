@@ -6,6 +6,9 @@
 #define OFF(t, f)   printf("        assert_eq!(offset_of!(sigil_%s, %s), %zu);\n", #t, #f, offsetof(sigil_##t, f))
 
 int main(void) {
+    printf("// cards\n");
+    SZ(card_entry); OFF(card_entry, owner_id); OFF(card_entry, blocks);
+    SZ(card_listing); OFF(card_listing, entries); OFF(card_listing, entry_count);
     printf("// result\n");
     SZ(result); OFF(result, platform); OFF(result, features); OFF(result, n64_header); OFF(result, n64_md5_n64);
     OFF(result, xbox_signature_key); OFF(result, genesis_ram_type); OFF(result, disc_count);

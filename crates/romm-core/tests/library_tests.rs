@@ -666,3 +666,47 @@ async fn a_file_an_earlier_version_left_under_the_folders_name_is_replaced() {
         assert!(l.launch_path.is_file());
     }
 }
+
+fn listed_rom(extra: serde_json::Value) -> Rom {
+    let mut v = json!({
+        "id": 11, "name": "Okami", "fs_name": "Okami.iso", "fs_name_no_ext": "Okami", "fs_size_bytes": 7,
+        "platform_id": 4, "platform_slug": "ps2", "platform_fs_slug": "ps2"
+    });
+    v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(v).unwrap()
+}
+
+#[test]
+fn a_game_with_nothing_behind_it_on_the_server_says_why() {
+    let why = |extra| listed_rom(extra).no_file_reason();
+    assert_eq!(why(json!({})), None);
+    assert_eq!(why(json!({"has_file_on_disk": true})), None);
+    assert!(why(json!({"has_file_on_disk": false, "is_physical": true})).unwrap().contains("physical"));
+    assert!(why(json!({"has_file_on_disk": false, "missing_from_fs": true})).unwrap().contains("missing"));
+    assert!(why(json!({"has_file_on_disk": false, "is_metadata_only": true})).is_some());
+    // An older server has only the flags.
+    assert!(why(json!({"missing_from_fs": true})).is_some());
+    assert!(why(json!({"is_physical": true})).is_some());
+}
+
+#[tokio::test]
+async fn a_game_without_a_file_is_refused_before_asking_for_it() {
+    let server = MockServer::start().await;
+    let t = tempfile::tempdir().unwrap();
+    let rom = listed_rom(json!({"has_file_on_disk": false, "is_physical": true, "fs_size_bytes": 0}));
+    let err = install_rom(&client(&server), &rom, t.path(), &mut |_, _| {}).await.unwrap_err().to_string();
+    assert!(err.contains("physical"), "{err}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0, "nothing is left behind");
+}
+
+#[tokio::test]
+async fn an_intact_copy_already_on_disk_is_still_picked_up_when_the_server_lost_its_file() {
+    let server = MockServer::start().await;
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(t.path().join("ps2")).unwrap();
+    std::fs::write(t.path().join("ps2/Okami.iso"), b"ROMDATA").unwrap();
+    let rom = listed_rom(json!({"has_file_on_disk": false, "missing_from_fs": true}));
+    let local = install_rom(&client(&server), &rom, t.path(), &mut |_, _| {}).await.unwrap();
+    assert_eq!(local.launch_path, t.path().join("ps2/Okami.iso"));
+}

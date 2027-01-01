@@ -47,6 +47,8 @@ export interface VersionSize {
   id: number;
   sizeBytes: number;
   multiFile: boolean;
+  /** Why this copy can't be downloaded, when it can't. */
+  unavailable?: string | null;
 }
 
 export interface Game {
@@ -58,6 +60,7 @@ export interface Game {
   sizeBytes: number;
   multiFile: boolean;
   coverPath: string | null;
+  unavailable?: string | null;
   versions: Version[];
   versionLabel: string | null;
 }

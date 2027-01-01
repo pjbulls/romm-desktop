@@ -145,7 +145,7 @@ fn body_text(r: &Request) -> String {
 }
 
 fn psp_route(root: &Path) -> Route {
-    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![] }
+    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: root.to_path_buf(), options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() }
 }
 
 #[tokio::test]
@@ -533,7 +533,7 @@ impl Dc {
         write(&self.t.path().join("ra"), "saves/vmu_save_A1.bin", vmu);
     }
     fn key(&self) -> String {
-        Route { layout: "flycast".into(), platform: "dreamcast".into(), root: self.t.path().join("ra/saves"), options: vec![], sd_card: None, profile: None, moved: vec![] }.state_key()
+        Route { layout: "flycast".into(), platform: "dreamcast".into(), root: self.t.path().join("ra/saves"), options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() }.state_key()
     }
 }
 

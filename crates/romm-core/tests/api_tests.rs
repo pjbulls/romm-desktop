@@ -269,8 +269,8 @@ async fn rom_sizes_reads_each_rom_once_in_order_and_skips_the_ones_that_fail() {
     assert_eq!(
         got,
         [
-            romm_core::api::types::RomSize { id: 3, bytes: 300, multi_file: true },
-            romm_core::api::types::RomSize { id: 1, bytes: 100, multi_file: false },
+            romm_core::api::types::RomSize { id: 3, bytes: 300, multi_file: true, unavailable: None },
+            romm_core::api::types::RomSize { id: 1, bytes: 100, multi_file: false, unavailable: None },
         ]
     );
 }

@@ -250,6 +250,20 @@ pub struct Route {
     pub profile: Option<String>,
     /// Parts of the layout the emulator is set to keep outside its data folder.
     pub moved: Vec<Moved>,
+    /// The memory cards this game uses, where the layout's own names don't say.
+    pub cards: Cards,
+}
+
+/// Which memory cards a game uses, for an emulator whose settings or saves have to be read to know.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cards {
+    /// The content name to give Sigil in place of the game's, for a card the emulator named its own way.
+    pub content_name: Option<String>,
+    /// What this game uses instead of the emulator's usual cards. What was synced from one card says nothing
+    /// about another, so this is part of where the save lives.
+    pub own: Vec<String>,
+    /// Why the card the game uses can't be told, in words for the user. Its saves are then left alone.
+    pub unclear: Option<String>,
 }
 
 /// The layout's `prefix/`, which is really `folder/sub/`.
@@ -264,12 +278,12 @@ impl Route {
     pub fn state_key(&self) -> String {
         let key = format!("{}|{}|{}", self.platform, self.layout, self.root.to_string_lossy());
         let folders = self.sd_card.iter().chain(self.moved.iter().map(|m| &m.folder)).map(|d| d.to_string_lossy().into_owned());
-        std::iter::once(key).chain(folders).chain(self.profile.clone()).collect::<Vec<_>>().join("|")
+        std::iter::once(key).chain(folders).chain(self.profile.clone()).chain(self.cards.own.iter().cloned()).collect::<Vec<_>>().join("|")
     }
 
-    /// Whether the saves are somewhere other than the root's own tree for one user.
+    /// Whether the saves are somewhere other than the root's own tree for one user, or on cards of the game's own.
     pub fn is_relocated(&self) -> bool {
-        self.sd_card.is_some() || self.profile.is_some() || !self.moved.is_empty()
+        self.sd_card.is_some() || self.profile.is_some() || !self.moved.is_empty() || !self.cards.own.is_empty()
     }
 
     /// A folder the emulator is set to keep part of its saves in, if it isn't there.
@@ -620,7 +634,7 @@ impl Call {
     fn new(route: &Route, id: &Identity, content_name: &str, state: Option<&[u8]>, claimed: &[String]) -> Option<Call> {
         let layout = CString::new(route.layout.as_str()).ok()?;
         let platform = CString::new(route.platform.as_str()).ok()?;
-        let content = CString::new(content_name).ok()?;
+        let content = CString::new(route.cards.content_name.as_deref().unwrap_or(content_name)).ok()?;
 
         let (root, implied_profile) = save_base(&layout, &route.root);
         let root_c = path_cstring(&root)?;
@@ -734,6 +748,28 @@ fn bytes(p: *const u8, len: usize) -> Vec<u8> {
 fn error_from(rc: c_int, out: &Out) -> UnitError {
     let (problem, blocks) = out.result().map_or((String::new(), 0), |r| (get(&r.problem), r.blocks_short));
     UnitError::from_code(rc, problem, blocks)
+}
+
+/// The game ids carried by the saves on a memory card; none for a file Sigil can't read as one.
+pub(crate) fn card_owners(card: &Path) -> Vec<String> {
+    let Some(path) = path_cstring(card) else { return Vec::new() };
+    let io = unsafe { ffi::sigil_io_open_file(path.as_ptr()) };
+    if io.is_null() {
+        return Vec::new();
+    }
+    let mut listing: *mut ffi::sigil_card_listing = ptr::null_mut();
+    let rc = unsafe { ffi::sigil_card_list(io, &mut listing) };
+    let owners = match unsafe { listing.as_ref() } {
+        Some(l) if rc == ffi::SIGIL_OK && !l.entries.is_null() => {
+            unsafe { std::slice::from_raw_parts(l.entries, l.entry_count) }.iter().map(|e| get(&e.owner_id)).collect()
+        }
+        _ => Vec::new(),
+    };
+    unsafe {
+        ffi::sigil_card_listing_free(listing);
+        ffi::sigil_io_close(io);
+    }
+    owners
 }
 
 pub fn has_unowned_saves(sigil_platform: &str) -> bool {

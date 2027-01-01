@@ -351,3 +351,24 @@ fn a_token_that_cannot_be_removed_is_a_warning_and_the_configuration_is_signed_o
     assert!(warning.contains("revoke the token in RomM"), "{warning}");
     assert!(cfg.server_url.is_none() && Config::load(&d).unwrap().server_url.is_none());
 }
+
+async fn paired_without_devices_read(heartbeat: ResponseTemplate) -> Connected {
+    let server = MockServer::start().await;
+    let granted: Vec<&str> = REQUIRED_SCOPES.iter().copied().filter(|s| *s != "devices.read").collect();
+    exchange_ok(&granted).mount(&server).await;
+    platforms_ok("rmm_abc").mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/heartbeat")).respond_with(heartbeat).mount(&server).await;
+    connect(&server.uri(), Credentials::PairCode("12345678"), false).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_server_with_snapshot_sync_does_not_need_devices_read() {
+    let c = paired_without_devices_read(ResponseTemplate::new(200).set_body_json(json!({"SAVE_SYNC": {}}))).await;
+    assert!(c.scope_warning().is_none(), "{:?}", c.scope_warning());
+}
+
+#[tokio::test]
+async fn an_older_server_still_needs_devices_read() {
+    let c = paired_without_devices_read(ResponseTemplate::new(200).set_body_json(json!({"SYSTEM": {}}))).await;
+    assert_eq!(c.missing_scopes, ["devices.read"]);
+}

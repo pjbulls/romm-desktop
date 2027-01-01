@@ -16,7 +16,7 @@ fn identity(id: &str) -> Identity {
 }
 
 fn route(stick: &std::path::Path) -> Route {
-    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: stick.join("PSP"), options: vec![], sd_card: None, profile: None, moved: vec![] }
+    Route { layout: "ppsspp_standalone".into(), platform: "psp".into(), root: stick.join("PSP"), options: vec![], sd_card: None, profile: None, moved: vec![], cards: Default::default() }
 }
 
 fn put_folder(stick: &std::path::Path, folder: &str, file: &str, data: &[u8]) {
